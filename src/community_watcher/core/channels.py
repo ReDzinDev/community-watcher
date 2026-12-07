@@ -341,10 +341,20 @@ def _select_first_read_window(
 class ChannelWatcher:
     """Manages per-channel watermarks, usual-sender learning/checking, and async locking."""
 
-    def __init__(self, *, store: Store, watcher_user_id: str) -> None:
+    def __init__(
+        self,
+        *,
+        store: Store,
+        watcher_user_id: str | Callable[[], str],
+    ) -> None:
         self._store = store
-        self._watcher_user_id = watcher_user_id
+        self._watcher_user_id_fn: Callable[[], str] = (
+            (lambda: watcher_user_id) if isinstance(watcher_user_id, str) else watcher_user_id
+        )
         self._locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+
+    def _current_watcher_user_id(self) -> str:
+        return self._watcher_user_id_fn()
 
     def lock_for(self, channel_id: str) -> asyncio.Lock:
         """Return the per-channel asyncio lock shared by first-read, sweep, and live paths."""
@@ -413,9 +423,10 @@ class ChannelWatcher:
 
         # Aggregate the newest learned timestamp per sender so an older >183d post from the
         # 50-message floor never overwrites a real within-183d post timestamp with `now`.
+        watcher_uid = self._current_watcher_user_id()
         latest_learned: dict[str, dt.datetime] = {}
         for msg in to_learn:
-            sender = resolve_sender(msg, watcher_user_id=self._watcher_user_id)
+            sender = resolve_sender(msg, watcher_user_id=watcher_uid)
             if sender is None:
                 continue
             prev = latest_learned.get(sender.key)
@@ -442,7 +453,7 @@ class ChannelWatcher:
                 self._store.upsert_usual_sender(channel.channel_id, sender_key, effective_ts)
 
             for msg in to_check:
-                sender = resolve_sender(msg, watcher_user_id=self._watcher_user_id)
+                sender = resolve_sender(msg, watcher_user_id=watcher_uid)
                 if sender is None:
                     continue
                 if not self._store.is_usual_sender(channel.channel_id, sender.key, now=now):
@@ -494,8 +505,9 @@ class ChannelWatcher:
             alerted_in_batch: set[str] = set()
             latest_ts_by_sender: dict[str, dt.datetime] = {}
 
+            watcher_uid = self._current_watcher_user_id()
             for msg in ordered:
-                sender = resolve_sender(msg, watcher_user_id=self._watcher_user_id)
+                sender = resolve_sender(msg, watcher_user_id=watcher_uid)
                 if sender is None:
                     continue
                 if sender.key not in alerted_in_batch and not self._store.is_usual_sender(

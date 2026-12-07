@@ -1,0 +1,1646 @@
+"""Discord gateway I/O shell (sole module importing discord.py) and runtime orchestrator."""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import json
+import logging
+import time
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from enum import Enum
+from typing import Protocol, cast
+from urllib.parse import urlparse
+
+import aiohttp
+import discord
+
+from community_watcher.alerts.model import Alert, AlertLink
+from community_watcher.config import (
+    AppConfig,
+    ModulesConfig,
+    ServerConfig,
+    Severity,
+    WatchedBotConfig,
+)
+from community_watcher.core.channels import (
+    READ_MESSAGE_HISTORY_BIT,
+    VIEW_AUDIT_LOG_BIT,
+    VIEW_CHANNEL_BIT,
+    ChannelKind,
+    ChannelMessage,
+    ChannelSnapshot,
+    ChannelWatcher,
+    MessageKind,
+    PermissionOverwrite,
+    SenderKind,
+    UnusualSenderFinding,
+    compute_watched_channels,
+    should_continue_first_read,
+    watcher_can_read_channel,
+    watcher_has_audit_log,
+)
+from community_watcher.core.grading import combine_role_permissions, grade_bot_permissions
+from community_watcher.core.incidents import (
+    IncidentKind,
+    IncidentPost,
+    IncidentTracker,
+    PollObservation,
+    ServerPollObservation,
+)
+from community_watcher.delivery.base import HTTP_TIMEOUT_SECONDS, MAX_RESPONSE_BYTES, read_capped
+from community_watcher.delivery.discord_dm import DmSendError
+from community_watcher.store import Store
+
+logger = logging.getLogger(__name__)
+
+DISCORD_EPOCH_MS = 1_420_070_400_000
+DISCORD_STATUS_URL = "https://discordstatus.com"
+POLL_INTERVAL_SECONDS = 120.0
+AUDIT_CATCHUP_LIMIT = 500
+AUDIT_FIRST_START_LOOKBACK = dt.timedelta(minutes=10)
+AUDIT_REMOVAL_SEARCH_LIMIT = 50
+BOT_ADD_SETTLE_SECONDS = 5.0
+QUERY_MEMBERS_BATCH_SIZE = 100
+SEEN_AUDIT_IDS_MAX = 2_000
+EX_CONFIG = 78
+
+UNUSUAL_SENDER_NOTE = (
+    "Usual senders are this channel's posters over the last 6 months. "
+    "If this post isn't expected, delete it, then check the sender's account and roles, "
+    "and the audit log for new webhooks or role changes."
+)
+
+_REMOVAL_ACTIONS = ("kick", "ban", "integration_delete")
+
+
+class PresenceState(Enum):
+    """Simplified presence status for watched bots."""
+
+    ONLINE = "online"
+    OFFLINE = "offline"
+
+
+class MemberLookupStatus(Enum):
+    """Outcome of a REST member fetch."""
+
+    FOUND = "found"
+    NOT_FOUND = "not_found"
+    ERROR = "error"
+
+
+@dataclass(frozen=True, slots=True)
+class SelfMemberSnapshot:
+    """REST-fetched snapshot of the watcher's own member roles in a guild."""
+
+    user_id: str
+    role_ids: tuple[str, ...]
+    is_owner: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class MemberDetails:
+    """Member details fetched over REST for alerts and permission grading."""
+
+    user_id: str
+    username: str
+    display_name: str
+    is_bot: bool
+    role_ids: tuple[str, ...]
+    role_names: tuple[str, ...]
+    joined_at: dt.datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class MemberLookupOutcome:
+    """Result of a REST member lookup."""
+
+    status: MemberLookupStatus
+    member: MemberDetails | None = None
+    error: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class GuildSnapshot:
+    """Plain snapshot of cached guild metadata (roles and channel overwrites)."""
+
+    guild_id: str
+    name: str
+    available: bool
+    everyone_role_id: str
+    role_permissions: dict[str, int]
+    channels: tuple[ChannelSnapshot, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class AuditEntry:
+    """Plain audit-log entry (including action='other' for cursor advancement)."""
+
+    entry_id: str
+    action: str
+    target_id: str
+    created_at: dt.datetime
+    target_name: str = ""
+    actor_id: str | None = None
+    actor_name: str = ""
+    application_id: str | None = None
+    account_id: str | None = None
+
+
+class DiscordBackend(Protocol):
+    """Abstract gateway + REST interface for DiscordPyClient and FakeDiscordBackend."""
+
+    @property
+    def watcher_user_id(self) -> str: ...
+
+    def is_connected(self) -> bool: ...
+
+    def get_guild(self, server_id: str) -> GuildSnapshot | None: ...
+
+    async def fetch_self_member(self, server_id: str) -> SelfMemberSnapshot: ...
+
+    async def query_members_with_presences(
+        self, server_id: str, user_ids: Sequence[str]
+    ) -> dict[str, PresenceState]: ...
+
+    async def fetch_member(self, server_id: str, user_id: str) -> MemberLookupOutcome: ...
+
+    async def fetch_audit_logs(
+        self,
+        server_id: str,
+        *,
+        after_id: str | None = None,
+        after_time: dt.datetime | None = None,
+        actions: Sequence[str] | None = None,
+        limit: int = 50,
+    ) -> list[AuditEntry]: ...
+
+    async def fetch_channel_history_first_read(
+        self,
+        server_id: str,
+        channel_id: str,
+        *,
+        now: dt.datetime,
+    ) -> list[ChannelMessage]: ...
+
+    async def fetch_channel_messages_after(
+        self,
+        server_id: str,
+        channel_id: str,
+        *,
+        after_id: str,
+    ) -> list[ChannelMessage]: ...
+
+
+def build_intents(modules: ModulesConfig) -> discord.Intents:
+    """Build exact minimum Discord gateway intents from enabled modules (spec section 4)."""
+    intents = discord.Intents.none()
+    intents.guilds = True
+    if modules.bot_watch.enabled or modules.bot_added:
+        intents.moderation = True
+    if modules.bot_watch.offline_enabled:
+        intents.presences = True
+    if modules.channel_watch:
+        intents.guild_messages = True
+    return intents
+
+
+def required_intent_names(modules: ModulesConfig) -> tuple[str, ...]:
+    """Human-readable names of the gateway intents required by `modules`."""
+    names = ["Guilds"]
+    if modules.bot_watch.enabled or modules.bot_added:
+        names.append("Guild Moderation")
+    if modules.bot_watch.offline_enabled:
+        names.append("Guild Presences (privileged)")
+    if modules.channel_watch:
+        names.append("Guild Messages")
+    return tuple(names)
+
+
+def required_permissions_int(modules: ModulesConfig) -> int:
+    """Compute exact minimum Discord invite permission integer for `modules`."""
+    perms = 0
+    if modules.bot_watch.enabled or modules.bot_added:
+        perms |= VIEW_AUDIT_LOG_BIT
+    if modules.channel_watch:
+        perms |= VIEW_CHANNEL_BIT | READ_MESSAGE_HISTORY_BIT
+    return perms
+
+
+def required_permission_names(modules: ModulesConfig) -> tuple[str, ...]:
+    """Human-readable server permission names required by `modules`."""
+    names: list[str] = []
+    if modules.bot_watch.enabled or modules.bot_added:
+        names.append("View Audit Log")
+    if modules.channel_watch:
+        names.extend(("View Channel", "Read Message History"))
+    return tuple(names)
+
+
+def build_invite_url(application_id: str, modules: ModulesConfig) -> str:
+    """Build an OAuth2 bot invite URL with only the required permission bits."""
+    perms = required_permissions_int(modules)
+    return (
+        f"https://discord.com/oauth2/authorize"
+        f"?client_id={application_id}&scope=bot&permissions={perms}"
+    )
+
+
+def snowflake_created_at(snowflake_id: str) -> dt.datetime:
+    """Derive UTC account/object creation timestamp from a Discord snowflake ID."""
+    ms = (int(snowflake_id) >> 22) + DISCORD_EPOCH_MS
+    return dt.datetime.fromtimestamp(ms / 1000.0, tz=dt.UTC)
+
+
+def utc_to_snowflake(timestamp: dt.datetime) -> str:
+    """Convert a UTC timestamp into a synthetic Discord snowflake ID for cursor seeding."""
+    ms = max(0, int(timestamp.astimezone(dt.UTC).timestamp() * 1000) - DISCORD_EPOCH_MS)
+    return str(ms << 22)
+
+
+async def fetch_statuspage_summary(
+    status_url: str,
+    *,
+    session: aiohttp.ClientSession,
+) -> str | None:
+    """Fetch Atlassian Statuspage `/api/v2/status.json` description safely (https, 10s, 1 MB)."""
+    if not status_url or any(
+        ch.isspace() or ch == "\ufeff" or ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F
+        for ch in status_url
+    ):
+        return None
+    try:
+        parsed = urlparse(status_url)
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or "\\" in parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or (port is not None and not (1 <= port <= 65535))
+    ):
+        return None
+    endpoint = f"{parsed.scheme}://{parsed.netloc}/api/v2/status.json"
+    timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
+    try:
+        async with session.get(endpoint, timeout=timeout, allow_redirects=False) as resp:
+            if not (200 <= resp.status < 300):
+                return None
+            raw = await read_capped(resp, MAX_RESPONSE_BYTES)
+        data: object = json.loads(raw.decode("utf-8", errors="replace"))
+    except (aiohttp.ClientError, TimeoutError, OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    status_obj = cast(dict[str, object], data).get("status")
+    if not isinstance(status_obj, dict):
+        return None
+    desc = cast(dict[str, object], status_obj).get("description")
+    if not isinstance(desc, str) or not desc.strip():
+        return None
+    return desc.replace("\r", " ").replace("\n", " ").strip()[:200]
+
+
+def _format_action_verb(action: str) -> str:
+    if action == "kick":
+        return "kicked"
+    if action == "ban":
+        return "banned"
+    if action == "integration_delete":
+        return "integration removed"
+    return "removed"
+
+
+def _match_watched_bot_for_audit(
+    entry: AuditEntry, bots: Sequence[WatchedBotConfig]
+) -> WatchedBotConfig | None:
+    if entry.action in {"kick", "ban"}:
+        for bot in bots:
+            if entry.target_id == bot.user_id:
+                return bot
+        return None
+    if entry.action == "integration_delete":
+        for bot in bots:
+            if (
+                entry.target_id == bot.user_id
+                or (
+                    entry.application_id is not None
+                    and entry.application_id == bot.effective_application_id
+                )
+                or (entry.account_id is not None and entry.account_id == bot.user_id)
+            ):
+                return bot
+    return None
+
+
+def _format_removal_detail(entry: AuditEntry, *, catchup: bool = False) -> str:
+    verb = _format_action_verb(entry.action)
+    if entry.actor_name and entry.actor_id:
+        who = f"{entry.actor_name} ({entry.actor_id})"
+    elif entry.actor_id:
+        who = f"user {entry.actor_id}"
+    else:
+        who = "unknown actor"
+    base = f"{verb} by {who}"
+    return f"{base} (Found on catch-up.)" if catchup else base
+
+
+def _extract_raw_role_ids(member: object, everyone_role_id: str) -> tuple[str, ...]:
+    """Read raw REST role IDs from `member._roles` so uncached roles are never silently dropped."""
+    raw_roles = getattr(member, "_roles", None)
+    ids: list[str] = [everyone_role_id]
+    seen: set[str] = {everyone_role_id}
+    if isinstance(raw_roles, Iterable):
+        for item in cast(Iterable[object], raw_roles):
+            rid = str(item)
+            if rid not in seen:
+                seen.add(rid)
+                ids.append(rid)
+        return tuple(ids)
+
+    cached_roles = getattr(member, "roles", ())
+    for role in cast(Iterable[object], cached_roles):
+        rid = str(getattr(role, "id", ""))
+        if rid and rid not in seen:
+            seen.add(rid)
+            ids.append(rid)
+    return tuple(ids)
+
+
+class WatcherRuntime:
+    """Coordinates polling, live events, incidents, channel watch, and alerts over a backend."""
+
+    def __init__(
+        self,
+        *,
+        config: AppConfig,
+        store: Store,
+        backend: DiscordBackend,
+        enqueue_alert: Callable[[Alert], object],
+        mono_clock: Callable[[], float] | None = None,
+        utc_clock: Callable[[], dt.datetime] | None = None,
+        status_fetcher: Callable[[str], Awaitable[str | None]] | None = None,
+        on_poll_complete: Callable[[], Awaitable[None]] | None = None,
+        settle_delay_seconds: float = BOT_ADD_SETTLE_SECONDS,
+        poll_interval_seconds: float = POLL_INTERVAL_SECONDS,
+    ) -> None:
+        self._config = config
+        self._store = store
+        self._backend = backend
+        self._enqueue_alert = enqueue_alert
+        self._mono_clock = time.monotonic if mono_clock is None else mono_clock
+        self._utc_clock = (lambda: dt.datetime.now(dt.UTC)) if utc_clock is None else utc_clock
+        self._status_fetcher = status_fetcher
+        self._on_poll_complete = on_poll_complete
+        self._settle_delay_seconds = settle_delay_seconds
+        self._poll_interval_seconds = poll_interval_seconds
+
+        self._servers_by_id: dict[str, ServerConfig] = {s.id: s for s in config.servers}
+        self._tracker = IncidentTracker(
+            offline_after_seconds=config.modules.bot_watch.offline_after_seconds,
+            store=store,
+        )
+        # Resolve watcher_user_id dynamically so login after __init__ still ignores own messages.
+        self._channel_watcher = ChannelWatcher(
+            store=store,
+            watcher_user_id=lambda: backend.watcher_user_id,
+        )
+        # Only currently readable watched channels accept live MESSAGE_CREATE events.
+        self._readable_channel_ids: dict[str, set[str]] = {}
+        self._guild_names: dict[str, str] = {}
+        self._audit_locks: dict[str, asyncio.Lock] = {}
+        self._seen_audit_ids: dict[str, None] = {}
+        self._live_watcher_removed_gen: dict[str, int] = {}
+        self._live_bot_removed_gen: dict[tuple[str, str], int] = {}
+        self._poll_task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
+
+    @property
+    def tracker(self) -> IncidentTracker:
+        return self._tracker
+
+    def _audit_lock_for(self, server_id: str) -> asyncio.Lock:
+        lock = self._audit_locks.get(server_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._audit_locks[server_id] = lock
+        return lock
+
+    def _mark_audit_seen(self, entry_id: str) -> bool:
+        """Return True if newly marked, False if this entry_id was already handled."""
+        if entry_id in self._seen_audit_ids:
+            return False
+        self._seen_audit_ids[entry_id] = None
+        if len(self._seen_audit_ids) > SEEN_AUDIT_IDS_MAX:
+            oldest = next(iter(self._seen_audit_ids))
+            del self._seen_audit_ids[oldest]
+        return True
+
+    def load_persisted_state(self) -> list[str]:
+        """Load persisted open/clearing incidents on startup and return summary lines."""
+        carried = self._tracker.load_from_store(now=self._mono_clock(), utc_now=self._utc_clock())
+        self._store.purge_removed_servers(set(self._servers_by_id))
+        return [
+            f"Carried over ({rec.state.value}): {rec.key.kind.value} "
+            f"server={rec.key.server_id} target={rec.key.target_id}"
+            for rec in carried
+        ]
+
+    def start_poll_loop(self) -> None:
+        """Start the independent 2-minute poll loop (runs whether connected or not)."""
+        if self._poll_task is not None and not self._poll_task.done():
+            return
+        self._stop_event.clear()
+        self._poll_task = asyncio.create_task(self._poll_loop(), name="watcher-poll-loop")
+
+    async def stop_poll_loop(self) -> None:
+        """Stop the poll loop cleanly."""
+        self._stop_event.set()
+        if self._poll_task is not None:
+            self._poll_task.cancel()
+            await asyncio.gather(self._poll_task, return_exceptions=True)
+            self._poll_task = None
+
+    async def _poll_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                await self.run_poll()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.error("poll_loop error=%s", type(exc).__name__)
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(),
+                    timeout=self._poll_interval_seconds,
+                )
+            except TimeoutError:
+                continue
+
+    def _bot_config(self, server_id: str, bot_id: str) -> WatchedBotConfig | None:
+        srv = self._servers_by_id.get(server_id)
+        if srv is None:
+            return None
+        for bot in srv.bots:
+            if bot.user_id == bot_id:
+                return bot
+        return None
+
+    def _server_label(self, server_id: str) -> str:
+        guild = self._backend.get_guild(server_id)
+        if guild is not None:
+            self._guild_names[server_id] = guild.name
+            return guild.name
+        return self._guild_names.get(server_id, server_id)
+
+    def _channel_label(self, server_id: str, channel_id: str) -> str:
+        guild = self._backend.get_guild(server_id)
+        if guild is not None:
+            for ch in guild.channels:
+                if ch.channel_id == channel_id:
+                    return ch.name
+        return channel_id
+
+    async def _safe_fetch_member(self, server_id: str, user_id: str) -> MemberLookupOutcome:
+        try:
+            return await self._backend.fetch_member(server_id, user_id)
+        except Exception as exc:
+            return MemberLookupOutcome(status=MemberLookupStatus.ERROR, error=type(exc).__name__)
+
+    async def _resolve_actor_name(self, server_id: str, entry: AuditEntry) -> AuditEntry:
+        if entry.actor_name or not entry.actor_id:
+            return entry
+        outcome = await self._safe_fetch_member(server_id, entry.actor_id)
+        if outcome.status is MemberLookupStatus.FOUND and outcome.member is not None:
+            return replace(entry, actor_name=outcome.member.display_name)
+        return entry
+
+    async def _fetch_status_quote(self, url: str) -> str | None:
+        if self._status_fetcher is None:
+            return None
+        try:
+            return await self._status_fetcher(url)
+        except Exception:
+            return None
+
+    async def _emit_incident_posts(self, posts: Sequence[IncidentPost]) -> None:
+        if not posts:
+            return
+        needs_discord_status = any(
+            not post.resolved
+            and post.kind in {IncidentKind.BOT_OFFLINE, IncidentKind.CANT_CHECK_SERVER}
+            for post in posts
+        )
+        discord_status = (
+            await self._fetch_status_quote(DISCORD_STATUS_URL) if needs_discord_status else None
+        )
+
+        for post in posts:
+            alert = await self._render_incident_post(post, discord_status=discord_status)
+            logger.info(
+                "alert_enqueued kind=%s resolved=%s severity=%s items=%d",
+                post.kind.value,
+                post.resolved,
+                alert.severity.value,
+                len(post.items),
+            )
+            self._enqueue_alert(alert)
+
+    async def _render_incident_post(
+        self, post: IncidentPost, *, discord_status: str | None
+    ) -> Alert:
+        lines: list[str] = []
+        links: list[AlertLink] = []
+        seen_links: set[str] = set()
+
+        def _add_link(label: str, url: str) -> None:
+            if url not in seen_links:
+                seen_links.add(url)
+                links.append(AlertLink(label=label, url=url))
+
+        if post.kind is IncidentKind.WATCHER_REMOVED:
+            names = ", ".join(self._server_label(i.key.server_id) for i in post.items)
+            if post.resolved:
+                title = f"The watcher is back in {names}"
+                lines.append("Monitoring has resumed for the re-added server(s).")
+            else:
+                title = f"Watcher removed from {names}"
+                for item in post.items:
+                    lines.append(
+                        f"Server: {self._server_label(item.key.server_id)} ({item.key.server_id})"
+                    )
+        elif post.kind is IncidentKind.CANT_CHECK_SERVER:
+            title = "Server check recovered" if post.resolved else "Can't check Discord server(s)"
+            for item in post.items:
+                srv_name = self._server_label(item.key.server_id)
+                if post.resolved:
+                    lines.append(f"{srv_name} ({item.key.server_id}): checks resumed.")
+                else:
+                    reason = item.detail or "check failed"
+                    lines.append(f"{srv_name} ({item.key.server_id}): {reason}")
+            if not post.resolved and discord_status:
+                lines.append(f"Discord status: {discord_status}")
+                _add_link("Discord Status", DISCORD_STATUS_URL)
+        elif post.kind is IncidentKind.LOST_AUDIT_LOG:
+            title = (
+                "View Audit Log permission restored"
+                if post.resolved
+                else "Watcher lost View Audit Log permission"
+            )
+            for item in post.items:
+                srv_name = self._server_label(item.key.server_id)
+                if post.resolved:
+                    lines.append(f"{srv_name} ({item.key.server_id}): View Audit Log restored.")
+                else:
+                    lines.append(
+                        f"{srv_name} ({item.key.server_id}): bots added and who removed a bot "
+                        "can't be seen until View Audit Log is granted."
+                    )
+        elif post.kind is IncidentKind.BOT_REMOVED:
+            if len(post.items) == 1:
+                only = post.items[0]
+                bot = self._bot_config(only.key.server_id, only.key.target_id)
+                bot_label = bot.name if bot is not None else only.key.target_id
+                srv_label = self._server_label(only.key.server_id)
+                title = (
+                    f"{bot_label} is back in {srv_label}"
+                    if post.resolved
+                    else f"{bot_label} removed from {srv_label}"
+                )
+            else:
+                title = "Watched bots restored" if post.resolved else "Watched bots removed"
+            for item in post.items:
+                bot = self._bot_config(item.key.server_id, item.key.target_id)
+                bot_label = bot.name if bot is not None else item.key.target_id
+                srv_label = self._server_label(item.key.server_id)
+                if post.resolved:
+                    lines.append(f"{bot_label} ({item.key.target_id}) is back in {srv_label}.")
+                else:
+                    detail = item.detail or "not found in the audit log"
+                    lines.append(f"{bot_label} ({item.key.target_id}) in {srv_label}: {detail}")
+        elif post.kind is IncidentKind.BOT_OFFLINE:
+            if len(post.items) == 1:
+                only = post.items[0]
+                bot = self._bot_config(only.key.server_id, only.key.target_id)
+                bot_label = bot.name if bot is not None else only.key.target_id
+                srv_label = self._server_label(only.key.server_id)
+                state_txt = "on and off" if only.on_and_off else "offline"
+                title = (
+                    f"{bot_label} is back online in {srv_label}"
+                    if post.resolved
+                    else f"{bot_label} is {state_txt} in {srv_label}"
+                )
+            else:
+                title = "Watched bots back online" if post.resolved else "Watched bots offline"
+            for item in post.items:
+                bot = self._bot_config(item.key.server_id, item.key.target_id)
+                bot_label = bot.name if bot is not None else item.key.target_id
+                srv_label = self._server_label(item.key.server_id)
+                if post.resolved:
+                    lines.append(
+                        f"{bot_label} ({item.key.target_id}) is back online in {srv_label}."
+                    )
+                else:
+                    state_txt = "on and off" if item.on_and_off else "offline"
+                    lines.append(f"{bot_label} ({item.key.target_id}) in {srv_label}: {state_txt}")
+                    if bot is not None and bot.status_page:
+                        _add_link(f"{bot.name} Status", bot.status_page)
+                        quote_txt = await self._fetch_status_quote(bot.status_page)
+                        if quote_txt:
+                            lines.append(f"{bot.name} status: {quote_txt}")
+            if not post.resolved and discord_status:
+                lines.append(f"Discord status: {discord_status}")
+                _add_link("Discord Status", DISCORD_STATUS_URL)
+        else:
+            title = (
+                "Watched channel(s) readable again"
+                if post.resolved
+                else "Channel(s) can't be watched"
+            )
+            for item in post.items:
+                srv_label = self._server_label(item.key.server_id)
+                ch_label = self._channel_label(item.key.server_id, item.key.target_id)
+                if post.resolved:
+                    lines.append(
+                        f"#{ch_label} ({item.key.target_id}) in {srv_label}: readable again."
+                    )
+                else:
+                    reason = item.detail or "missing View Channel or Read Message History"
+                    lines.append(f"#{ch_label} ({item.key.target_id}) in {srv_label}: {reason}")
+
+        return Alert(
+            severity=post.severity,
+            title=title,
+            lines=tuple(lines),
+            links=tuple(links),
+            mention=post.mention,
+            is_resolved=post.resolved,
+        )
+
+    async def _search_removal_audit_log(self, server_id: str, bot: WatchedBotConfig) -> str:
+        """Search latest 50 audit entries of each removal kind for who removed `bot`."""
+        for action in _REMOVAL_ACTIONS:
+            try:
+                entries = await self._backend.fetch_audit_logs(
+                    server_id,
+                    actions=(action,),
+                    limit=AUDIT_REMOVAL_SEARCH_LIMIT,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "audit_removal_search server=%s action=%s error=%s",
+                    server_id,
+                    action,
+                    type(exc).__name__,
+                )
+                continue
+            for entry in entries:
+                matched = _match_watched_bot_for_audit(entry, (bot,))
+                if matched is not None:
+                    resolved = await self._resolve_actor_name(server_id, entry)
+                    return _format_removal_detail(resolved)
+        return "not found in the audit log"
+
+    async def _emit_unusual_sender_alerts(self, findings: Sequence[UnusualSenderFinding]) -> None:
+        for finding in findings:
+            msg = finding.message
+            srv_name = self._server_label(msg.server_id)
+            ch_name = self._channel_label(msg.server_id, msg.channel_id)
+            title = f"Unusual sender in #{ch_name} ({srv_name})"
+            lines: list[str] = []
+
+            if finding.found_on_first_read:
+                lines.append("Found when the watcher started watching this channel.")
+
+            sender = finding.sender
+            if sender.kind is SenderKind.WEBHOOK:
+                wh_name = msg.webhook_name or msg.author_name or "Webhook"
+                lines.append(f"Webhook: {wh_name} (ID: {sender.webhook_id})")
+                if msg.is_crosspost:
+                    lines.append("Crosspost from a followed channel.")
+            else:
+                if sender.kind is SenderKind.INTERACTION_USER:
+                    bot_label = msg.author_name or f"bot {sender.via_bot_id}"
+                    lines.append(f"Posted through {bot_label} with a command or button.")
+
+                uid = sender.user_id or msg.author_id
+                created = snowflake_created_at(uid)
+                outcome = await self._safe_fetch_member(msg.server_id, uid)
+                if outcome.status is MemberLookupStatus.FOUND and outcome.member is not None:
+                    mem = outcome.member
+                    bot_tag = " [bot]" if mem.is_bot else ""
+                    lines.append(
+                        f"Sender: {mem.display_name} (@{mem.username}, ID: {mem.user_id}){bot_tag}"
+                    )
+                    joined_str = (
+                        mem.joined_at.strftime("%Y-%m-%d %H:%M UTC")
+                        if mem.joined_at is not None
+                        else "unknown"
+                    )
+                    lines.append(
+                        f"Account created: {created.strftime('%Y-%m-%d %H:%M UTC')} | "
+                        f"Joined server: {joined_str}"
+                    )
+                    if mem.role_names:
+                        top_roles = ", ".join(mem.role_names[:5])
+                        lines.append(f"Roles (highest first): {top_roles}")
+                    else:
+                        lines.append("Roles: none")
+                elif outcome.status is MemberLookupStatus.NOT_FOUND:
+                    lines.append(
+                        f"Sender ID: {uid} (not in the server any more; "
+                        f"account created {created.strftime('%Y-%m-%d %H:%M UTC')})"
+                    )
+                else:
+                    lines.append(
+                        f"Sender ID: {uid} (member details unavailable; "
+                        f"account created {created.strftime('%Y-%m-%d %H:%M UTC')})"
+                    )
+
+            lines.append(UNUSUAL_SENDER_NOTE)
+            msg_url = (
+                f"https://discord.com/channels/{msg.server_id}/{msg.channel_id}/{msg.message_id}"
+            )
+            alert = Alert(
+                severity=Severity.HIGH,
+                title=title,
+                lines=tuple(lines),
+                links=(AlertLink(label="Jump to message", url=msg_url),),
+                mention=True,
+            )
+            logger.info(
+                "alert_enqueued kind=unusual_sender server=%s channel=%s message=%s",
+                msg.server_id,
+                msg.channel_id,
+                msg.message_id,
+            )
+            self._enqueue_alert(alert)
+
+    async def _grade_and_alert_bot_added(
+        self,
+        server_id: str,
+        entry: AuditEntry,
+        *,
+        settle: bool,
+        catchup: bool,
+    ) -> None:
+        if settle and self._settle_delay_seconds > 0:
+            await asyncio.sleep(self._settle_delay_seconds)
+
+        resolved_entry = await self._resolve_actor_name(server_id, entry)
+        guild = self._backend.get_guild(server_id)
+        perm_bits: int | None = None
+        bot_display = resolved_entry.target_name or f"Bot {resolved_entry.target_id}"
+        outcome = await self._safe_fetch_member(server_id, resolved_entry.target_id)
+        if outcome.status is MemberLookupStatus.FOUND and outcome.member is not None:
+            bot_display = f"{outcome.member.display_name} (@{outcome.member.username})"
+            if guild is not None and guild.everyone_role_id in guild.role_permissions:
+                all_role_ids = (guild.everyone_role_id, *outcome.member.role_ids)
+                if all(rid in guild.role_permissions for rid in all_role_ids):
+                    perm_bits = combine_role_permissions(
+                        guild.role_permissions[rid] for rid in all_role_ids
+                    )
+
+        grade = grade_bot_permissions(perm_bits)
+        srv_label = self._server_label(server_id)
+        if resolved_entry.actor_name and resolved_entry.actor_id:
+            who = f"{resolved_entry.actor_name} ({resolved_entry.actor_id})"
+        elif resolved_entry.actor_id:
+            who = f"user {resolved_entry.actor_id}"
+        else:
+            who = "unknown user"
+
+        lines = [
+            f"Bot: {bot_display} (ID: {resolved_entry.target_id})",
+            f"Added by: {who}",
+            f"Permissions: {grade.summary}",
+        ]
+        if catchup:
+            lines.append("Found on catch-up.")
+
+        alert = Alert(
+            severity=grade.severity,
+            title=f"Bot added to {srv_label}",
+            lines=tuple(lines),
+            mention=grade.mention,
+        )
+        logger.info(
+            "alert_enqueued kind=bot_added server=%s target=%s severity=%s",
+            server_id,
+            resolved_entry.target_id,
+            grade.severity.value,
+        )
+        self._enqueue_alert(alert)
+
+    def _advance_audit_cursor(self, server_id: str, entry_id: str, utc_now: dt.datetime) -> None:
+        current = self._store.get_audit_cursor(server_id)
+        if current is None or int(entry_id) > int(current):
+            self._store.set_audit_cursor(server_id, entry_id, utc_now)
+
+    async def handle_audit_log_entry(
+        self, server_id: str, entry: AuditEntry, *, catchup: bool = False
+    ) -> None:
+        """Process a live or catch-up audit-log entry for a watched server."""
+        srv = self._servers_by_id.get(server_id)
+        if srv is None:
+            return
+        if not self._mark_audit_seen(entry.entry_id):
+            return
+
+        now = self._mono_clock()
+        utc_now = self._utc_clock()
+
+        if entry.action in _REMOVAL_ACTIONS and self._config.modules.bot_watch.enabled:
+            matched_bot = _match_watched_bot_for_audit(entry, srv.bots)
+            if matched_bot is not None:
+                resolved_entry = await self._resolve_actor_name(server_id, entry)
+                detail = _format_removal_detail(resolved_entry, catchup=catchup)
+                key = (server_id, matched_bot.user_id)
+                self._live_bot_removed_gen[key] = self._live_bot_removed_gen.get(key, 0) + 1
+                posts = self._tracker.record_live_bot_removed(
+                    server_id=server_id,
+                    bot_id=matched_bot.user_id,
+                    detail=detail,
+                    now=now,
+                    utc_now=utc_now,
+                )
+                await self._emit_incident_posts(posts)
+            self._advance_audit_cursor(server_id, entry.entry_id, utc_now)
+            return
+
+        if entry.action == "bot_add" and self._config.modules.bot_added:
+            watched_ids = {b.user_id for b in srv.bots}
+            if entry.target_id == self._backend.watcher_user_id or entry.target_id in watched_ids:
+                self._advance_audit_cursor(server_id, entry.entry_id, utc_now)
+                return
+            await self._grade_and_alert_bot_added(
+                server_id,
+                entry,
+                settle=not catchup,
+                catchup=catchup,
+            )
+            # Advance cursor ONLY after grading & enqueuing so a crash during 5s settle catches up.
+            self._advance_audit_cursor(server_id, entry.entry_id, self._utc_clock())
+            return
+
+        # Non-target audit entries still advance the cursor so disconnects don't create gaps.
+        self._advance_audit_cursor(server_id, entry.entry_id, utc_now)
+
+    async def run_audit_catchup(self, server_id: str) -> None:
+        """Catch up up to 500 audit-log entries after cursor (or 10m back on first run)."""
+        if server_id not in self._servers_by_id:
+            return
+        if not (self._config.modules.bot_watch.enabled or self._config.modules.bot_added):
+            return
+
+        async with self._audit_lock_for(server_id):
+            utc_now = self._utc_clock()
+            cursor = self._store.get_audit_cursor(server_id)
+            try:
+                if cursor is not None:
+                    entries = await self._backend.fetch_audit_logs(
+                        server_id, after_id=cursor, limit=AUDIT_CATCHUP_LIMIT
+                    )
+                else:
+                    entries = await self._backend.fetch_audit_logs(
+                        server_id,
+                        after_time=utc_now - AUDIT_FIRST_START_LOOKBACK,
+                        limit=AUDIT_CATCHUP_LIMIT,
+                    )
+            except Exception as exc:
+                logger.warning("audit_catchup server=%s error=%s", server_id, type(exc).__name__)
+                return
+
+            ordered = sorted(entries, key=lambda e: int(e.entry_id))
+            cursor_int = int(cursor) if cursor is not None else -1
+            for entry in ordered:
+                if int(entry.entry_id) <= cursor_int:
+                    continue
+                await self.handle_audit_log_entry(server_id, entry, catchup=True)
+
+            # Seed cursor on first start even if no entries were present in the 10-min lookback.
+            if self._store.get_audit_cursor(server_id) is None:
+                self._advance_audit_cursor(server_id, utc_to_snowflake(utc_now), utc_now)
+
+    async def handle_guild_remove(self, server_id: str, *, server_name: str | None = None) -> None:
+        """Handle live removal of the watcher from a configured server."""
+        if server_id not in self._servers_by_id:
+            return
+        if server_name:
+            self._guild_names[server_id] = server_name
+        self._readable_channel_ids.pop(server_id, None)
+        self._live_watcher_removed_gen[server_id] = (
+            self._live_watcher_removed_gen.get(server_id, 0) + 1
+        )
+        posts = self._tracker.record_live_watcher_removed(
+            server_id=server_id,
+            now=self._mono_clock(),
+            utc_now=self._utc_clock(),
+        )
+        await self._emit_incident_posts(posts)
+
+    async def handle_guild_available(self, server_id: str) -> None:
+        """Run audit catch-up when a previously unavailable watched server returns."""
+        await self.run_audit_catchup(server_id)
+
+    async def handle_live_message(self, msg: ChannelMessage) -> None:
+        """Handle a live guild message only if channel_watch is enabled and channel is readable."""
+        if not self._config.modules.channel_watch:
+            return
+        readable_ids = self._readable_channel_ids.get(msg.server_id)
+        if not readable_ids or msg.channel_id not in readable_ids:
+            return
+        findings = await self._channel_watcher.handle_live_message(msg, now=self._utc_clock())
+        await self._emit_unusual_sender_alerts(findings)
+
+    async def _poll_server(
+        self, srv: ServerConfig, *, utc_now: dt.datetime
+    ) -> ServerPollObservation:
+        wr_gen_start = self._live_watcher_removed_gen.get(srv.id, 0)
+        bot_gen_start = {
+            bot.user_id: self._live_bot_removed_gen.get((srv.id, bot.user_id), 0)
+            for bot in srv.bots
+        }
+
+        if not self._backend.is_connected():
+            self._readable_channel_ids.pop(srv.id, None)
+            return ServerPollObservation(
+                server_id=srv.id,
+                cant_check_reason="Not connected to Discord",
+            )
+
+        guild = self._backend.get_guild(srv.id)
+        if guild is None:
+            self._readable_channel_ids.pop(srv.id, None)
+            return ServerPollObservation(server_id=srv.id, watcher_removed=True)
+        self._guild_names[srv.id] = guild.name
+        if not guild.available:
+            self._readable_channel_ids.pop(srv.id, None)
+            return ServerPollObservation(server_id=srv.id, cant_check_reason="Server unavailable")
+
+        try:
+            self_member = await self._backend.fetch_self_member(srv.id)
+        except Exception as exc:
+            self._readable_channel_ids.pop(srv.id, None)
+            logger.warning("self_member_fetch server=%s error=%s", srv.id, type(exc).__name__)
+            return ServerPollObservation(
+                server_id=srv.id,
+                cant_check_reason="Failed to fetch watcher member over REST",
+            )
+
+        need_audit = self._config.modules.bot_watch.enabled or self._config.modules.bot_added
+        has_audit = watcher_has_audit_log(
+            watcher_role_ids=self_member.role_ids,
+            everyone_role_id=guild.everyone_role_id,
+            role_permissions=guild.role_permissions,
+            is_owner=self_member.is_owner,
+        )
+        lost_audit_log = need_audit and not has_audit
+
+        bots_online: list[str] = []
+        bots_offline: list[str] = []
+        bots_removed: list[str] = []
+        removal_details: list[tuple[str, str]] = []
+
+        if self._config.modules.bot_watch.enabled and srv.bots:
+            bot_ids = [b.user_id for b in srv.bots]
+            presences: dict[str, PresenceState] | None = None
+            if self._config.modules.bot_watch.offline_enabled:
+                try:
+                    presences = await self._backend.query_members_with_presences(srv.id, bot_ids)
+                except Exception as exc:
+                    self._readable_channel_ids.pop(srv.id, None)
+                    logger.warning("gateway_query server=%s error=%s", srv.id, type(exc).__name__)
+                    return ServerPollObservation(
+                        server_id=srv.id,
+                        cant_check_reason="Gateway member lookup failed",
+                    )
+
+            for bot in srv.bots:
+                if presences is not None and bot.user_id in presences:
+                    if presences[bot.user_id] is PresenceState.OFFLINE:
+                        bots_offline.append(bot.user_id)
+                    else:
+                        bots_online.append(bot.user_id)
+                    continue
+
+                outcome = await self._safe_fetch_member(srv.id, bot.user_id)
+                if outcome.status is MemberLookupStatus.FOUND:
+                    if presences is None:
+                        bots_online.append(bot.user_id)
+                elif outcome.status is MemberLookupStatus.NOT_FOUND:
+                    bots_removed.append(bot.user_id)
+                    detail = (
+                        await self._search_removal_audit_log(srv.id, bot)
+                        if has_audit
+                        else "View Audit Log permission missing"
+                    )
+                    removal_details.append((bot.user_id, detail))
+                else:
+                    self._readable_channel_ids.pop(srv.id, None)
+                    return ServerPollObservation(
+                        server_id=srv.id,
+                        cant_check_reason=f"REST member lookup failed ({outcome.error or 'error'})",
+                    )
+
+        channels_ok: list[str] = []
+        readable_now: set[str] = set()
+        channels_unwatchable: list[str] = []
+        channel_errors: list[tuple[str, str]] = []
+
+        if self._config.modules.channel_watch:
+            everyone_perms = guild.role_permissions.get(guild.everyone_role_id, 0)
+            mr_perms = (
+                guild.role_permissions.get(srv.channels.member_role)
+                if srv.channels.member_role is not None
+                else None
+            )
+            watched_res = compute_watched_channels(
+                guild.channels,
+                everyone_role_id=guild.everyone_role_id,
+                everyone_permissions=everyone_perms,
+                member_role_permissions=mr_perms,
+                config=srv.channels,
+            )
+            active_ch_ids = {c.channel_id for c in watched_res.watched}
+            self._channel_watcher.reconcile_watched_channels(srv.id, active_ch_ids, now=utc_now)
+
+            for bad_id in watched_res.invalid_included:
+                channels_unwatchable.append(bad_id)
+                channel_errors.append(
+                    (bad_id, "Channel missing or not a text/announcement channel")
+                )
+
+            for ch in watched_res.watched:
+                if not watcher_can_read_channel(
+                    ch,
+                    watcher_user_id=self._backend.watcher_user_id,
+                    watcher_role_ids=self_member.role_ids,
+                    everyone_role_id=guild.everyone_role_id,
+                    role_permissions=guild.role_permissions,
+                    is_owner=self_member.is_owner,
+                ):
+                    channels_unwatchable.append(ch.channel_id)
+                    channel_errors.append(
+                        (ch.channel_id, "Missing View Channel or Read Message History")
+                    )
+                    continue
+
+                try:
+                    if self._store.get_channel(ch.channel_id) is None:
+                        outcome_fr = await self._channel_watcher.handle_first_read(
+                            ch,
+                            lambda cid=ch.channel_id: (
+                                self._backend.fetch_channel_history_first_read(
+                                    srv.id, cid, now=utc_now
+                                )
+                            ),
+                            now=utc_now,
+                        )
+                        if outcome_fr.failed_empty_read:
+                            channels_unwatchable.append(ch.channel_id)
+                            channel_errors.append(
+                                (
+                                    ch.channel_id,
+                                    "First read returned empty while channel has messages",
+                                )
+                            )
+                            continue
+                        await self._emit_unusual_sender_alerts(outcome_fr.findings)
+                    else:
+                        sweep_findings = await self._channel_watcher.handle_sweep(
+                            ch,
+                            lambda wm, cid=ch.channel_id: (
+                                self._backend.fetch_channel_messages_after(srv.id, cid, after_id=wm)
+                            ),
+                            now=utc_now,
+                        )
+                        await self._emit_unusual_sender_alerts(sweep_findings)
+                    readable_now.add(ch.channel_id)
+                    channels_ok.append(ch.channel_id)
+                except Exception as exc:
+                    logger.warning(
+                        "channel_read server=%s channel=%s error=%s",
+                        srv.id,
+                        ch.channel_id,
+                        type(exc).__name__,
+                    )
+                    channels_unwatchable.append(ch.channel_id)
+                    channel_errors.append(
+                        (ch.channel_id, f"Channel read error ({type(exc).__name__})")
+                    )
+
+            self._readable_channel_ids[srv.id] = readable_now
+
+            still_tracked_ids = active_ch_ids | set(watched_res.invalid_included)
+            for rec in self._tracker.active_records():
+                if (
+                    rec.key.kind is IncidentKind.CHANNEL_UNWATCHABLE
+                    and rec.key.server_id == srv.id
+                    and rec.key.target_id not in still_tracked_ids
+                ):
+                    channels_ok.append(rec.key.target_id)
+
+        # Guard against a live removal firing while this poll was mid-flight (stale snapshot).
+        if self._live_watcher_removed_gen.get(srv.id, 0) != wr_gen_start:
+            self._readable_channel_ids.pop(srv.id, None)
+            return ServerPollObservation(server_id=srv.id, watcher_removed=True)
+
+        stale_removed_bots = {
+            uid
+            for uid, start_gen in bot_gen_start.items()
+            if self._live_bot_removed_gen.get((srv.id, uid), 0) != start_gen
+        }
+        if stale_removed_bots:
+            bots_online = [b for b in bots_online if b not in stale_removed_bots]
+            bots_offline = [b for b in bots_offline if b not in stale_removed_bots]
+
+        return ServerPollObservation(
+            server_id=srv.id,
+            lost_audit_log=lost_audit_log,
+            bots_online=tuple(bots_online),
+            bots_offline=tuple(bots_offline),
+            bots_removed=tuple(bots_removed),
+            bot_removal_details=tuple(removal_details),
+            channels_ok=tuple(channels_ok),
+            channels_unwatchable=tuple(channels_unwatchable),
+            channel_errors=tuple(channel_errors),
+        )
+
+    async def run_poll(self) -> list[IncidentPost]:
+        """Run one full poll across configured servers, emit alerts, and purge expired rows."""
+        utc_now = self._utc_clock()
+        server_obs: list[ServerPollObservation] = []
+        for srv in self._config.servers:
+            server_obs.append(await self._poll_server(srv, utc_now=utc_now))
+
+        posts = self._tracker.process_poll(
+            PollObservation(servers=tuple(server_obs)),
+            now=self._mono_clock(),
+            utc_now=utc_now,
+        )
+        await self._emit_incident_posts(posts)
+        self._store.purge_expired(utc_now)
+        if self._on_poll_complete is not None:
+            await self._on_poll_complete()
+        return posts
+
+
+def _map_channel_kind(channel: discord.abc.GuildChannel) -> ChannelKind:
+    if isinstance(channel, discord.TextChannel):
+        if channel.is_news():
+            return ChannelKind.ANNOUNCEMENT
+        return ChannelKind.TEXT
+    return ChannelKind.OTHER
+
+
+def _map_message_kind(msg_type: discord.MessageType) -> MessageKind:
+    if msg_type is discord.MessageType.default:
+        return MessageKind.DEFAULT
+    if msg_type is discord.MessageType.reply:
+        return MessageKind.REPLY
+    if msg_type is discord.MessageType.chat_input_command:
+        return MessageKind.CHAT_INPUT_COMMAND
+    if msg_type is discord.MessageType.context_menu_command:
+        return MessageKind.CONTEXT_MENU_COMMAND
+    return MessageKind.OTHER
+
+
+def convert_discord_message(msg: discord.Message) -> ChannelMessage:
+    """Extract ONLY metadata from a discord.Message (never touches content/embeds/attachments)."""
+    interaction_uid: str | None = None
+    meta = getattr(msg, "interaction_metadata", None)
+    if meta is not None and getattr(meta, "user", None) is not None:
+        interaction_uid = str(meta.user.id)
+
+    webhook_id = None if msg.webhook_id is None else str(msg.webhook_id)
+    author_name = getattr(msg.author, "display_name", "") or getattr(msg.author, "name", "")
+    is_crosspost = bool(msg.flags.is_crossposted)
+    server_id = str(msg.guild.id) if msg.guild is not None else ""
+
+    return ChannelMessage(
+        message_id=str(msg.id),
+        channel_id=str(msg.channel.id),
+        server_id=server_id,
+        created_at=msg.created_at.astimezone(dt.UTC),
+        kind=_map_message_kind(msg.type),
+        author_id=str(msg.author.id),
+        author_is_bot=bool(msg.author.bot),
+        author_name=author_name,
+        webhook_id=webhook_id,
+        webhook_name=author_name if webhook_id is not None else None,
+        is_crosspost=is_crosspost,
+        interaction_user_id=interaction_uid,
+    )
+
+
+def _extract_id_from_account(raw_acc: object) -> str | None:
+    if raw_acc is None:
+        return None
+    if isinstance(raw_acc, Mapping):
+        val = cast(Mapping[object, object], raw_acc).get("id")
+        return None if val is None else str(val)
+    val = getattr(raw_acc, "id", None)
+    return None if val is None else str(val)
+
+
+def convert_audit_entry(
+    entry: discord.AuditLogEntry, *, include_other: bool = False
+) -> AuditEntry | None:
+    """Convert an AuditLogEntry to plain AuditEntry, preserving user_id & account dicts."""
+    action_map: dict[discord.AuditLogAction, str] = {
+        discord.AuditLogAction.kick: "kick",
+        discord.AuditLogAction.ban: "ban",
+        discord.AuditLogAction.bot_add: "bot_add",
+        discord.AuditLogAction.integration_delete: "integration_delete",
+    }
+    action_name = action_map.get(entry.action)
+    if action_name is None:
+        if not include_other:
+            return None
+        action_name = "other"
+
+    target = entry.target
+    target_id = str(getattr(target, "id", "")) if target is not None else ""
+    target_name = str(getattr(target, "name", "")) if target is not None else ""
+    actor = entry.user
+    raw_user_id = getattr(entry, "user_id", None)
+    actor_id = (
+        str(actor.id)
+        if actor is not None
+        else (str(raw_user_id) if raw_user_id is not None else None)
+    )
+    actor_name = (
+        (getattr(actor, "display_name", "") or getattr(actor, "name", ""))
+        if actor is not None
+        else ""
+    )
+
+    app_id: str | None = None
+    account_id: str | None = None
+    if action_name == "integration_delete":
+        before = entry.before
+        raw_app = getattr(before, "application_id", None) or getattr(target, "application_id", None)
+        if raw_app is not None:
+            app_id = str(raw_app)
+        account_id = _extract_id_from_account(
+            getattr(before, "account", None)
+        ) or _extract_id_from_account(getattr(target, "account", None))
+
+    return AuditEntry(
+        entry_id=str(entry.id),
+        action=action_name,
+        target_id=target_id,
+        target_name=target_name,
+        actor_id=actor_id,
+        actor_name=actor_name,
+        application_id=app_id,
+        account_id=account_id,
+        created_at=entry.created_at.astimezone(dt.UTC),
+    )
+
+
+def convert_member_details(member: discord.Member) -> MemberDetails:
+    """Convert a REST-fetched discord.Member, preserving raw uncached role IDs."""
+    everyone_id = str(member.guild.id)
+    role_ids = _extract_raw_role_ids(member, everyone_id)
+    non_everyone = [r for r in member.roles if r.id != member.guild.id]
+    non_everyone.sort(key=lambda r: r.position, reverse=True)
+    return MemberDetails(
+        user_id=str(member.id),
+        username=member.name,
+        display_name=member.display_name,
+        is_bot=bool(member.bot),
+        role_ids=role_ids,
+        role_names=tuple(r.name for r in non_everyone),
+        joined_at=member.joined_at.astimezone(dt.UTC) if member.joined_at is not None else None,
+    )
+
+
+class DiscordPyClient(discord.Client):
+    """Thin discord.py gateway adapter implementing DiscordBackend (no member-list chunking)."""
+
+    def __init__(
+        self,
+        *,
+        config: AppConfig,
+        on_ready_callback: Callable[[DiscordPyClient], Awaitable[None]] | None = None,
+    ) -> None:
+        super().__init__(
+            intents=build_intents(config.modules),
+            member_cache_flags=discord.MemberCacheFlags.none(),
+            chunk_guilds_at_startup=False,
+            max_messages=None,
+        )
+        self._config = config
+        self._on_ready_callback = on_ready_callback
+        self.runtime: WatcherRuntime | None = None
+        self._ready_once = False
+        self._gateway_connected = False
+
+    @property
+    def watcher_user_id(self) -> str:
+        return str(self.user.id) if self.user is not None else ""
+
+    def is_connected(self) -> bool:
+        ws = getattr(self, "ws", None)
+        ws_open = bool(ws is not None and getattr(ws, "open", False))
+        return self.is_ready() and not self.is_closed() and self._gateway_connected and ws_open
+
+    def get_guild(self, server_id: str) -> GuildSnapshot | None:  # type: ignore[override]
+        guild = super().get_guild(int(server_id))
+        if guild is None:
+            return None
+        role_perms = {str(r.id): r.permissions.value for r in guild.roles}
+        channels: list[ChannelSnapshot] = []
+        for ch in guild.channels:
+            overwrites: list[PermissionOverwrite] = []
+            for target, ow in ch.overwrites.items():
+                allow, deny = ow.pair()
+                is_role = isinstance(target, discord.Role) or (
+                    isinstance(target, discord.Object) and target.type is discord.Role
+                )
+                overwrites.append(
+                    PermissionOverwrite(
+                        target_id=str(target.id),
+                        target_type="role" if is_role else "member",
+                        allow=allow.value,
+                        deny=deny.value,
+                    )
+                )
+            last_msg_raw = getattr(ch, "last_message_id", None)
+            channels.append(
+                ChannelSnapshot(
+                    channel_id=str(ch.id),
+                    server_id=str(guild.id),
+                    name=ch.name,
+                    kind=_map_channel_kind(ch),
+                    overwrites=tuple(overwrites),
+                    last_message_id=None if last_msg_raw is None else str(last_msg_raw),
+                )
+            )
+        return GuildSnapshot(
+            guild_id=str(guild.id),
+            name=guild.name,
+            available=not guild.unavailable,
+            everyone_role_id=str(guild.default_role.id),
+            role_permissions=role_perms,
+            channels=tuple(channels),
+        )
+
+    async def fetch_self_member(self, server_id: str) -> SelfMemberSnapshot:
+        guild = super().get_guild(int(server_id))
+        if guild is None or self.user is None:
+            raise RuntimeError("guild or bot user unavailable")
+        me = await guild.fetch_member(self.user.id)
+        return SelfMemberSnapshot(
+            user_id=str(me.id),
+            role_ids=_extract_raw_role_ids(me, str(guild.id)),
+            is_owner=(guild.owner_id == me.id),
+        )
+
+    async def query_members_with_presences(
+        self, server_id: str, user_ids: Sequence[str]
+    ) -> dict[str, PresenceState]:
+        guild = super().get_guild(int(server_id))
+        if guild is None or guild.unavailable:
+            raise RuntimeError("guild unavailable")
+        int_ids = [int(uid) for uid in user_ids]
+        if not int_ids:
+            return {}
+        result: dict[str, PresenceState] = {}
+        for start in range(0, len(int_ids), QUERY_MEMBERS_BATCH_SIZE):
+            batch = int_ids[start : start + QUERY_MEMBERS_BATCH_SIZE]
+            members = await guild.query_members(
+                user_ids=batch,
+                limit=len(batch),
+                presences=True,
+                cache=False,
+            )
+            for mem in members:
+                status = getattr(mem, "status", discord.Status.offline)
+                result[str(mem.id)] = (
+                    PresenceState.OFFLINE
+                    if status in {discord.Status.offline, discord.Status.invisible}
+                    else PresenceState.ONLINE
+                )
+        return result
+
+    async def fetch_member(self, server_id: str, user_id: str) -> MemberLookupOutcome:
+        guild = super().get_guild(int(server_id))
+        if guild is None or guild.unavailable:
+            return MemberLookupOutcome(status=MemberLookupStatus.ERROR, error="guild unavailable")
+        try:
+            mem = await guild.fetch_member(int(user_id))
+        except discord.NotFound:
+            return MemberLookupOutcome(status=MemberLookupStatus.NOT_FOUND)
+        except discord.HTTPException as exc:
+            return MemberLookupOutcome(status=MemberLookupStatus.ERROR, error=f"HTTP {exc.status}")
+        except Exception as exc:
+            return MemberLookupOutcome(status=MemberLookupStatus.ERROR, error=type(exc).__name__)
+        return MemberLookupOutcome(
+            status=MemberLookupStatus.FOUND, member=convert_member_details(mem)
+        )
+
+    async def fetch_audit_logs(
+        self,
+        server_id: str,
+        *,
+        after_id: str | None = None,
+        after_time: dt.datetime | None = None,
+        actions: Sequence[str] | None = None,
+        limit: int = 50,
+    ) -> list[AuditEntry]:
+        guild = super().get_guild(int(server_id))
+        if guild is None or guild.unavailable:
+            raise RuntimeError("guild unavailable")
+
+        action_arg: discord.AuditLogAction = discord.utils.MISSING
+        if actions is not None and len(actions) == 1:
+            reverse_map: Mapping[str, discord.AuditLogAction] = {
+                "kick": discord.AuditLogAction.kick,
+                "ban": discord.AuditLogAction.ban,
+                "bot_add": discord.AuditLogAction.bot_add,
+                "integration_delete": discord.AuditLogAction.integration_delete,
+            }
+            found_action = reverse_map.get(actions[0])
+            if found_action is not None:
+                action_arg = found_action
+
+        after_arg: discord.abc.Snowflake | dt.datetime = discord.utils.MISSING
+        if after_id is not None:
+            after_arg = discord.Object(id=int(after_id))
+        elif after_time is not None:
+            after_arg = after_time
+
+        results: list[AuditEntry] = []
+        action_filter = None if actions is None else set(actions)
+        include_other = actions is None
+        async for raw_entry in guild.audit_logs(
+            limit=limit,
+            after=after_arg,
+            action=action_arg,
+            oldest_first=False,
+        ):
+            converted = convert_audit_entry(raw_entry, include_other=include_other)
+            if converted is None:
+                continue
+            if action_filter is not None and converted.action not in action_filter:
+                continue
+            results.append(converted)
+        return results
+
+    async def fetch_channel_history_first_read(
+        self,
+        server_id: str,
+        channel_id: str,
+        *,
+        now: dt.datetime,
+    ) -> list[ChannelMessage]:
+        guild = super().get_guild(int(server_id))
+        if guild is None or guild.unavailable:
+            raise RuntimeError("guild unavailable")
+        channel = guild.get_channel(int(channel_id))
+        if not isinstance(channel, discord.TextChannel):
+            raise RuntimeError("channel not text or announcement")
+        collected: list[ChannelMessage] = []
+        async for raw_msg in channel.history(limit=None, oldest_first=False):
+            converted = convert_discord_message(raw_msg)
+            collected.append(converted)
+            if not should_continue_first_read(len(collected), converted.created_at, now=now):
+                break
+        return collected
+
+    async def fetch_channel_messages_after(
+        self,
+        server_id: str,
+        channel_id: str,
+        *,
+        after_id: str,
+    ) -> list[ChannelMessage]:
+        guild = super().get_guild(int(server_id))
+        if guild is None or guild.unavailable:
+            raise RuntimeError("guild unavailable")
+        channel = guild.get_channel(int(channel_id))
+        if not isinstance(channel, discord.TextChannel):
+            raise RuntimeError("channel not text or announcement")
+        after_obj = discord.Object(id=int(after_id)) if int(after_id) > 0 else None
+        collected: list[ChannelMessage] = []
+        async for raw_msg in channel.history(limit=None, after=after_obj, oldest_first=True):
+            collected.append(convert_discord_message(raw_msg))
+        return collected
+
+    async def send_dm(
+        self, user_id: str, content: str, allowed_mentions: dict[str, list[str]]
+    ) -> None:
+        """Send a Discord DM with mentions strictly disabled, raising DmSendError on failure."""
+        _ = allowed_mentions
+        try:
+            user = await self.fetch_user(int(user_id))
+            await user.send(
+                content=content,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.RateLimited as exc:
+            raise DmSendError(status=429, retry_after=float(exc.retry_after)) from None
+        except discord.HTTPException as exc:
+            retry_after: float | None = None
+            raw_ra = getattr(exc, "retry_after", None)
+            if isinstance(raw_ra, (int, float)):
+                retry_after = float(raw_ra)
+            raise DmSendError(
+                status=exc.status,
+                error_code=exc.code,
+                retry_after=retry_after,
+            ) from None
+
+    async def on_error(self, event_method: str, /, *args: object, **kwargs: object) -> None:
+        """Log only event name and exception class name (never exception text or secrets)."""
+        _ = (args, kwargs)
+        import sys
+
+        exc_type = sys.exc_info()[0]
+        err_name = exc_type.__name__ if exc_type is not None else "UnknownError"
+        logger.error("discord_event_error event=%s error=%s", event_method, err_name)
+
+    async def on_ready(self) -> None:
+        self._gateway_connected = True
+        logger.info("gateway_ready user_id=%s guilds=%d", self.watcher_user_id, len(self.guilds))
+        if not self._ready_once and self._on_ready_callback is not None:
+            self._ready_once = True
+            await self._on_ready_callback(self)
+        if self.runtime is not None:
+            for srv in self._config.servers:
+                await self.runtime.run_audit_catchup(srv.id)
+
+    async def on_resumed(self) -> None:
+        self._gateway_connected = True
+        logger.info("gateway_resumed user_id=%s", self.watcher_user_id)
+        if self.runtime is not None:
+            for srv in self._config.servers:
+                await self.runtime.run_audit_catchup(srv.id)
+
+    async def on_disconnect(self) -> None:
+        self._gateway_connected = False
+        logger.warning("gateway_disconnected")
+
+    async def on_guild_available(self, guild: discord.Guild) -> None:
+        if self.runtime is not None:
+            await self.runtime.handle_guild_available(str(guild.id))
+
+    async def on_guild_remove(self, guild: discord.Guild) -> None:
+        if self.runtime is not None:
+            await self.runtime.handle_guild_remove(str(guild.id), server_name=guild.name)
+
+    async def on_audit_log_entry_create(self, entry: discord.AuditLogEntry) -> None:
+        if self.runtime is None:
+            return
+        converted = convert_audit_entry(entry, include_other=True)
+        if converted is None:
+            return
+        # Live integration_delete omits Discord's REST integrations sideload; fetch via REST.
+        if (
+            converted.action == "integration_delete"
+            and converted.application_id is None
+            and converted.account_id is None
+        ):
+            try:
+                recent = await self.fetch_audit_logs(
+                    str(entry.guild.id),
+                    actions=("integration_delete",),
+                    limit=5,
+                )
+                for candidate in recent:
+                    if candidate.entry_id == converted.entry_id:
+                        converted = candidate
+                        break
+            except Exception as exc:
+                logger.warning(
+                    "integration_delete_enrich server=%s error=%s",
+                    entry.guild.id,
+                    type(exc).__name__,
+                )
+        await self.runtime.handle_audit_log_entry(str(entry.guild.id), converted)
+
+    async def on_message(self, message: discord.Message) -> None:
+        if self.runtime is None or message.guild is None:
+            return
+        await self.runtime.handle_live_message(convert_discord_message(message))
+
+
+def map_discord_fatal_error(exc: BaseException) -> str | None:
+    """Return canonical fatal reason for token/intent refusal exceptions, else None."""
+    if isinstance(exc, discord.LoginFailure):
+        return "token_rejected"
+    if isinstance(exc, discord.PrivilegedIntentsRequired):
+        return "privileged_intent_refused"
+    if isinstance(exc, discord.ConnectionClosed):
+        if exc.code == 4004:
+            return "token_rejected"
+        if exc.code == 4014:
+            return "privileged_intent_refused"
+    return None
