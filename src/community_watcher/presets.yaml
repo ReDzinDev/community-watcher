@@ -1,0 +1,197 @@
+presets:
+  - key: wick
+    name: Wick
+    category: anti-nuke, anti-raid
+    user_id: "536991182035746816"
+    status_page: "https://wickbot.com/status"
+    sources:
+      - "https://wickbot.com"
+      - "https://discord.com/discovery/applications/536991182035746816"
+      - "https://discord.com/api/v10/applications/536991182035746816/rpc"
+    checked: "2026-12-07"
+
+  - key: wick-premium
+    name: Wick Premium
+    category: anti-nuke, anti-raid (paid instance)
+    user_id: "548410451818708993"
+    status_page: "https://wickbot.com/status"
+    sources:
+      - "https://discord.com/api/v10/applications/548410451818708993/rpc"
+    checked: "2026-12-07"
+
+  - key: good-knight
+    name: Good Knight
+    category: anti-nuke, anti-raid, verification
+    user_id: "957481307405975552"
+    status_page: null
+    sources:
+      - "https://docs.goodknightbot.com"
+      - "https://discord.com/discovery/applications/957481307405975552"
+      - "https://discord.com/api/v10/applications/957481307405975552/rpc"
+    checked: "2026-12-07"
+
+  - key: hashbot
+    name: Hashbot
+    category: impersonation, anti-scam
+    user_id: "864148078733951006"
+    status_page: "https://status.hashbot.com"
+    sources:
+      - "https://hashbot.com"
+      - "https://hashbot.com/llms.txt"
+      - "https://discord.com/discovery/applications/864148078733951006"
+      - "https://discord.com/api/v10/applications/864148078733951006/rpc"
+    checked: "2026-12-07"
+
+  - key: hashbot-vision
+    name: Hashbot Vision
+    category: anti-scam (images)
+    user_id: "1387269126514282609"
+    status_page: "https://status.hashbot.com"
+    sources:
+      - "https://hashbot.com/llms.txt"
+      - "https://discord.com/discovery/applications/1387269126514282609"
+      - "https://discord.com/api/v10/applications/1387269126514282609/rpc"
+    checked: "2026-12-07"
+
+  - key: dm-disabler
+    name: DM Disabler (Hashbot)
+    category: anti-scam (blocks unsolicited DMs)
+    user_id: "1223348495814230066"
+    status_page: "https://status.hashbot.com"
+    sources:
+      - "https://hashbot.com/llms.txt"
+      - "https://discord.com/discovery/applications/1223348495814230066"
+      - "https://discord.com/api/v10/applications/1223348495814230066/rpc"
+    checked: "2026-12-07"
+
+  - key: beemo
+    name: Beemo
+    category: anti-raid
+    user_id: "515067662028636170"
+    status_page: null
+    sources:
+      - "https://beemo.gg/invite"
+      - "https://discord.com/discovery/applications/515067662028636170"
+      - "https://discord.com/api/v10/applications/515067662028636170/rpc"
+    checked: "2026-12-07"
+
+  - key: captcha-bot
+    name: Captcha.bot
+    category: verification
+    user_id: "512333785338216465"
+    status_page: null
+    sources:
+      - "https://captcha.bot"
+      - "https://discord.com/discovery/applications/512333785338216465"
+      - "https://discord.com/api/v10/applications/512333785338216465/rpc"
+    checked: "2026-12-07"
+
+  - key: double-counter
+    name: Double Counter
+    category: alt-account detection, VPN blocking
+    user_id: "703886990948565003"
+    status_page: null
+    sources:
+      - "https://doublecounter.gg/invite"
+      - "https://discord.com/discovery/applications/703886990948565003"
+      - "https://discord.com/api/v10/applications/703886990948565003/rpc"
+    checked: "2026-12-07"
+
+  - key: security
+    name: Security
+    category: anti-nuke, anti-raid, verification
+    user_id: "651095740390834176"
+    status_page: null
+    sources:
+      - "https://securitybot.gg/invite"
+      - "https://discord.com/discovery/applications/651095740390834176"
+      - "https://discord.com/api/v10/applications/651095740390834176/rpc"
+    checked: "2026-12-07"
+
+  - key: security-premium
+    name: Security Premium
+    category: anti-nuke, anti-raid, verification (paid instance)
+    user_id: "778607630515306497"
+    status_page: null
+    sources:
+      - "https://securitybot.gg/premium"
+      - "https://discord.com/api/v10/applications/778607630515306497/rpc"
+    checked: "2026-12-07"
+
+  - key: daxeon
+    name: Daxeon
+    category: anti-phishing, anti-scam
+    user_id: "934249180971552808"
+    status_page: "https://status.daxeon.bot"
+    sources:
+      - "https://daxeon.bot"
+      - "https://discord.com/discovery/applications/934249180971552808"
+      - "https://discord.com/api/v10/applications/934249180971552808/rpc"
+    checked: "2026-12-07"
+
+  - key: xenon
+    name: Xenon
+    category: server backups
+    user_id: "416358583220043796"
+    status_page: "https://status.xenon.bot"
+    sources:
+      - "https://xenon.bot"
+      - "https://docs.xenon.bot"
+      - "https://discord.com/discovery/applications/416358583220043796"
+      - "https://discord.com/api/v10/applications/416358583220043796/rpc"
+    checked: "2026-12-07"
+
+  - key: sapphire
+    name: Sapphire
+    category: moderation, automod, logging
+    user_id: "678344927997853742"
+    status_page: "https://sapph.xyz/status"
+    sources:
+      - "https://sapph.xyz/invite"
+      - "https://discord.com/discovery/applications/678344927997853742"
+      - "https://discord.com/api/v10/applications/678344927997853742/rpc"
+    checked: "2026-12-07"
+
+  - key: carl-bot
+    name: Carl-bot
+    category: moderation, automod, logging
+    user_id: "235148962103951360"
+    status_page: null
+    sources:
+      - "https://carl.gg/invite"
+      - "https://discord.com/discovery/applications/235148962103951360"
+      - "https://discord.com/api/v10/applications/235148962103951360/rpc"
+    checked: "2026-12-07"
+
+  - key: dyno
+    name: Dyno
+    category: moderation, automod, logging
+    user_id: "155149108183695360"
+    application_id: "161660517914509312"
+    status_page: "https://dyno.gg/status"
+    sources:
+      - "https://dyno.gg/invite"
+      - "https://discord.com/discovery/applications/161660517914509312"
+      - "https://discord.com/api/v10/applications/161660517914509312/rpc"
+    checked: "2026-12-07"
+
+  - key: dyno-premium
+    name: Dyno Premium
+    category: moderation, automod, logging (paid instance)
+    user_id: "168274283414421504"
+    application_id: "168274214858653696"
+    status_page: "https://dyno.gg/status"
+    sources:
+      - "https://dyno.gg"
+      - "https://discord.com/api/v10/applications/168274214858653696/rpc"
+    checked: "2026-12-07"
+
+  - key: bleed
+    name: Bleed
+    category: anti-nuke (multipurpose, paid)
+    user_id: "593921296224747521"
+    status_page: "https://bleed.bot/status"
+    sources:
+      - "https://bleed.bot"
+      - "https://discord.com/api/v10/applications/593921296224747521/rpc"
+    checked: "2026-12-07"
