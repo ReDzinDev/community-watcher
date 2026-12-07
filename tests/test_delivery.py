@@ -1,0 +1,674 @@
+"""Tests for persisted outbox, independent destination workers, failure handling, and secrets."""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import logging
+import socket
+import sys
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+from aiohttp import web
+
+from community_watcher.alerts.model import Alert
+from community_watcher.config import (
+    DiscordDmAlertConfig,
+    DiscordWebhookAlertConfig,
+    SecretStr,
+    Severity,
+    SlackAlertConfig,
+    TelegramAlertConfig,
+)
+from community_watcher.delivery.base import (
+    MAX_RESPONSE_BYTES,
+    Refused,
+    TransientError,
+    parse_retry_after,
+    read_capped,
+)
+from community_watcher.delivery.discord_dm import DiscordDmSender, DmSendError
+from community_watcher.delivery.discord_webhook import DiscordWebhookSender
+from community_watcher.delivery.outbox import (
+    DeliveryManager,
+    SecretRedactingFilter,
+    compute_backoff_seconds,
+)
+from community_watcher.delivery.slack import SlackSender
+from community_watcher.delivery.telegram import (
+    TelegramSender,
+    sanitize_telegram_description,
+    validate_telegram_token,
+)
+from community_watcher.store import Store
+
+UTC = dt.UTC
+
+
+async def _start_server(app: web.Application) -> tuple[web.AppRunner, str]:
+    runner = web.AppRunner(app)
+    await runner.setup()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = int(sock.getsockname()[1])
+    site = web.SockSite(runner, sock)
+    await site.start()
+    return runner, f"http://127.0.0.1:{port}"
+
+
+def test_destinations_are_independent_slow_telegram_does_not_delay_slack(tmp_path: Path) -> None:
+    async def _run() -> None:
+        slack_received = asyncio.Event()
+        release_telegram = asyncio.Event()
+        slack_bodies: list[dict[str, Any]] = []
+        tg_bodies: list[dict[str, Any]] = []
+
+        async def handle_slack(request: web.Request) -> web.Response:
+            slack_bodies.append(await request.json())
+            slack_received.set()
+            return web.Response(text="ok")
+
+        async def handle_tg(request: web.Request) -> web.Response:
+            await release_telegram.wait()
+            tg_bodies.append(await request.json())
+            return web.json_response({"ok": True, "result": {"message_id": 1}})
+
+        app = web.Application()
+        app.router.add_post("/slack", handle_slack)
+        app.router.add_post("/bot{token}/sendMessage", handle_tg)
+        runner, base = await _start_server(app)
+
+        try:
+            slack_cfg = SlackAlertConfig(
+                name="staff-slack",
+                webhook_env="SLACK",
+                webhook_url=SecretStr("https://hooks.slack.com/services/T1/B1/SecretSlack1"),
+            )
+            tg_cfg = TelegramAlertConfig(
+                name="staff-tg",
+                token_env="TG",
+                token=SecretStr("123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef1234"),
+                chat_id="-100123",
+            )
+            with Store(tmp_path / "outbox.db") as store:
+                mgr = DeliveryManager(
+                    store=store,
+                    destinations=(slack_cfg, tg_cfg),
+                    senders={
+                        "staff-slack": SlackSender(slack_cfg, endpoint_override=f"{base}/slack"),
+                        "staff-tg": TelegramSender(tg_cfg, api_base=base),
+                    },
+                )
+                await mgr.start()
+                try:
+                    mgr.enqueue(
+                        Alert(severity=Severity.HIGH, title="Bot kicked", lines=("Details",))
+                    )
+                    await asyncio.wait_for(slack_received.wait(), timeout=2.0)
+                    assert len(slack_bodies) == 1
+                    assert len(tg_bodies) == 0
+
+                    release_telegram.set()
+                    await mgr.wait_until_drained(timeout=2.0)
+                    assert len(tg_bodies) == 1
+                    assert tg_bodies[0]["disable_web_page_preview"] is True
+                    assert tg_bodies[0]["disable_notification"] is False
+                finally:
+                    await mgr.stop()
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_telegram_parse_entities_fallback_migrate_and_429_retry(tmp_path: Path) -> None:
+    async def _run() -> None:
+        tg_calls: list[dict[str, Any]] = []
+        slack_calls: list[dict[str, Any]] = []
+        call_num = 0
+
+        async def handle_tg(request: web.Request) -> web.Response:
+            nonlocal call_num
+            call_num += 1
+            body = await request.json()
+            tg_calls.append(body)
+
+            if call_num == 1:
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "description": "Too Many Requests",
+                        "parameters": {"retry_after": 0.05},
+                    },
+                    status=429,
+                )
+            if call_num == 2:
+                return web.json_response(
+                    {"ok": False, "description": "Bad Request: can't parse entities at byte 10"},
+                    status=400,
+                )
+            if call_num == 3:
+                assert "parse_mode" not in body
+                return web.json_response({"ok": True, "result": {"message_id": 10}})
+            if call_num == 4:
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "description": "Bad Request: group chat was upgraded to a supergroup chat",
+                        "parameters": {"migrate_to_chat_id": -100999888777},
+                    },
+                    status=400,
+                )
+            assert str(body["chat_id"]) == "-100999888777"
+            return web.json_response({"ok": True, "result": {"message_id": 11}})
+
+        async def handle_slack(request: web.Request) -> web.Response:
+            slack_calls.append(await request.json())
+            return web.Response(text="ok")
+
+        app = web.Application()
+        app.router.add_post("/bot{token}/sendMessage", handle_tg)
+        app.router.add_post("/slack", handle_slack)
+        runner, base = await _start_server(app)
+
+        try:
+            slack_cfg = SlackAlertConfig(
+                name="slack",
+                webhook_env="SLACK",
+                webhook_url=SecretStr("https://hooks.slack.com/services/T1/B1/tok"),
+                min_severity=Severity.HIGH,
+            )
+            tg_cfg = TelegramAlertConfig(
+                name="tg",
+                token_env="TG",
+                token=SecretStr("123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef1234"),
+                chat_id="-100111",
+            )
+            with Store(tmp_path / "tg.db") as store:
+                mgr = DeliveryManager(
+                    store=store,
+                    destinations=(slack_cfg, tg_cfg),
+                    senders={
+                        "slack": SlackSender(slack_cfg, endpoint_override=f"{base}/slack"),
+                        "tg": TelegramSender(tg_cfg, api_base=base),
+                    },
+                )
+                await mgr.start()
+                try:
+                    mgr.enqueue(Alert(severity=Severity.LOW, title="Startup", lines=("Low",)))
+                    mgr.enqueue(Alert(severity=Severity.MEDIUM, title="Alert 2", lines=("Body 2",)))
+                    await mgr.wait_until_drained(timeout=3.0)
+                    # First alert was LOW -> disable_notification must be True
+                    assert tg_calls[0]["disable_notification"] is True
+                    # Second alert was MEDIUM -> disable_notification must be False
+                    assert tg_calls[3]["disable_notification"] is False
+                    # Migration MEDIUM notice MUST bypass min_severity=HIGH on Slack too!
+                    assert any("-100999888777" in str(c.get("text", "")) for c in slack_calls)
+                    assert any("-100999888777" in str(c.get("text", "")) for c in tg_calls)
+                finally:
+                    await mgr.stop()
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_telegram_parse_entities_retries_at_most_once_and_rejects_zero_migration() -> None:
+    async def _run() -> None:
+        calls = 0
+
+        async def handle_parse_loop(request: web.Request) -> web.Response:
+            nonlocal calls
+            calls += 1
+            return web.json_response(
+                {"ok": False, "description": "Bad Request: can't parse entities"},
+                status=400,
+            )
+
+        async def handle_zero_mig(request: web.Request) -> web.Response:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "description": "Bad Request: invalid migrate",
+                    "parameters": {"migrate_to_chat_id": 0},
+                },
+                status=400,
+            )
+
+        app = web.Application()
+        app.router.add_post("/loop/bot{token}/sendMessage", handle_parse_loop)
+        app.router.add_post("/zero/bot{token}/sendMessage", handle_zero_mig)
+        runner, base = await _start_server(app)
+        try:
+            tg_cfg = TelegramAlertConfig(
+                name="tg",
+                token_env="TG",
+                token=SecretStr("123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef1234"),
+                chat_id="-100111",
+            )
+            async with aiohttp.ClientSession() as session:
+                s1 = TelegramSender(tg_cfg, api_base=f"{base}/loop")
+                out1 = await s1.send('{"html":"<b>x</b>","plain":"x"}', session=session)
+                assert isinstance(out1, Refused)
+                assert calls == 2  # initial HTML + 1 plain-text retry, then refused
+
+                s2 = TelegramSender(tg_cfg, api_base=f"{base}/zero")
+                out2 = await s2.send('{"html":"x","plain":"x"}', session=session)
+                assert isinstance(out2, Refused)
+                assert s2.current_chat_id == "-100111"
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_telegram_bad_token_disables_telegram_alerts_others_and_never_leaks_secret(
+    tmp_path: Path, caplog: Any
+) -> None:
+    bad_token_raw = "\ufeffbad-tg-token\nSUPER_SECRET_TG_TOKEN_999\r\n"
+    assert validate_telegram_token(bad_token_raw) is None
+
+    async def _run() -> None:
+        slack_calls: list[dict[str, Any]] = []
+
+        async def handle_slack(request: web.Request) -> web.Response:
+            slack_calls.append(await request.json())
+            return web.Response(text="ok")
+
+        app = web.Application()
+        app.router.add_post("/slack", handle_slack)
+        runner, base = await _start_server(app)
+        try:
+            slack_cfg = SlackAlertConfig(
+                name="slack",
+                webhook_env="SLACK",
+                webhook_url=SecretStr(
+                    "https://hooks.slack.com/services/T1/B1/SUPER_SECRET_SLACK_999",
+                    raw="\ufeffhttps://hooks.slack.com/services/T1/B1/SUPER_SECRET_SLACK_999\n",
+                ),
+                min_severity=Severity.HIGH,
+            )
+            tg_cfg = TelegramAlertConfig(
+                name="tg",
+                token_env="TG",
+                token=SecretStr(bad_token_raw.strip(" \t\r\n\ufeff"), raw=bad_token_raw),
+                chat_id="-100111",
+            )
+            with Store(tmp_path / "badtg.db") as store:
+                mgr = DeliveryManager(
+                    store=store,
+                    destinations=(slack_cfg, tg_cfg),
+                    senders={
+                        "slack": SlackSender(slack_cfg, endpoint_override=f"{base}/slack"),
+                        "tg": TelegramSender(tg_cfg, api_base=base),
+                    },
+                )
+                await mgr.start()
+                try:
+                    await mgr.wait_until_drained(timeout=2.0)
+                    assert len(slack_calls) == 1
+                    text = str(slack_calls[0]["text"])
+                    assert "Telegram destination not started" in text
+                    assert "SUPER_SECRET_TG_TOKEN_999" not in text
+                    assert "SUPER_SECRET_SLACK_999" not in text
+                finally:
+                    await mgr.stop()
+        finally:
+            await runner.cleanup()
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(_run())
+    for rec in caplog.records:
+        assert "SUPER_SECRET_TG_TOKEN_999" not in rec.getMessage()
+        assert "SUPER_SECRET_SLACK_999" not in rec.getMessage()
+
+
+def test_refusal_50007_partial_retry_and_recovery(tmp_path: Path, caplog: Any) -> None:
+    secret_wh = "\ufeffhttps://discord.com/api/webhooks/123456789012345678/SECRET_WH_BOM_NL\r\n"
+
+    async def _run() -> None:
+        slack_texts: list[str] = []
+        wh_status = 403
+        wh_requests = 0
+
+        async def handle_slack(request: web.Request) -> web.Response:
+            body = await request.json()
+            slack_texts.append(str(body["text"]))
+            return web.Response(text="ok")
+
+        async def handle_wh(request: web.Request) -> web.Response:
+            nonlocal wh_requests
+            wh_requests += 1
+            return web.Response(status=wh_status, text="forbidden" if wh_status == 403 else "")
+
+        app = web.Application()
+        app.router.add_post("/slack", handle_slack)
+        app.router.add_post("/wh", handle_wh)
+        runner, base = await _start_server(app)
+
+        dm_fail_301 = True
+        dm_rate_limit_302_once = True
+        dm_delivered: list[tuple[str, str]] = []
+
+        async def fake_dm_send(
+            user_id: str, content: str, allowed_mentions: dict[str, list[str]]
+        ) -> None:
+            nonlocal dm_rate_limit_302_once
+            if dm_fail_301 and user_id == "301":
+                raise DmSendError(status=403, error_code=50007)
+            if dm_rate_limit_302_once and user_id == "302":
+                dm_rate_limit_302_once = False
+                raise DmSendError(status=429, retry_after=0.05)
+            dm_delivered.append((user_id, content))
+
+        try:
+            slack_cfg = SlackAlertConfig(
+                name="slack",
+                webhook_env="SLACK",
+                webhook_url=SecretStr("https://hooks.slack.com/services/T1/B1/SECRET_SLACK_2"),
+                min_severity=Severity.HIGH,
+            )
+            wh_cfg = DiscordWebhookAlertConfig(
+                name="ops-webhook",
+                url_env="WH",
+                webhook_url=SecretStr(secret_wh.strip(" \t\r\n\ufeff"), raw=secret_wh),
+                webhook_id="123456789012345678",
+            )
+            dm_cfg = DiscordDmAlertConfig(name="ops-dm", users=("301", "302"))
+
+            with Store(tmp_path / "fail.db") as store:
+                mgr = DeliveryManager(
+                    store=store,
+                    destinations=(slack_cfg, wh_cfg, dm_cfg),
+                    senders={
+                        "slack": SlackSender(slack_cfg, endpoint_override=f"{base}/slack"),
+                        "ops-webhook": DiscordWebhookSender(wh_cfg, endpoint_override=f"{base}/wh"),
+                        "ops-dm": DiscordDmSender(dm_cfg, transport=fake_dm_send),
+                    },
+                )
+                await mgr.start()
+                try:
+                    # 1. ops-webhook returns 403 (refused once, NOT retried);
+                    #    ops-dm: 301 hits 50007, 302 hits 429 then succeeds on retry.
+                    #    Because 301 was refused on that batch, ops-dm MUST stay failing (no false
+                    #    recovery!) while 302 receives the alert.
+                    mgr.enqueue(Alert(severity=Severity.HIGH, title="Incident 1", lines=("Line",)))
+                    await mgr.wait_until_drained(timeout=3.0)
+                    assert all(uid == "302" for uid, _ in dm_delivered)
+                    assert any("Incident 1" in txt for _, txt in dm_delivered)
+                    assert any("Can't deliver to ops-webhook" in t for t in slack_texts)
+                    assert any("Can't deliver to ops-dm" in t for t in slack_texts)
+                    assert not any("ops-dm is delivering again" in t for t in slack_texts)
+                    assert mgr.is_destination_failing("ops-dm") is True
+
+                    # 2. Both recover cleanly -> "is delivering again" posted once each!
+                    wh_status = 204
+                    dm_fail_301 = False
+                    mgr.enqueue(Alert(severity=Severity.HIGH, title="Incident 2", lines=("Line",)))
+                    await mgr.wait_until_drained(timeout=3.0)
+                    assert any("ops-webhook is delivering again" in t for t in slack_texts)
+                    assert any("ops-dm is delivering again" in t for t in slack_texts)
+                    assert mgr.all_destinations_failing() is False
+                finally:
+                    await mgr.stop()
+        finally:
+            await runner.cleanup()
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(_run())
+    for rec in caplog.records:
+        assert "SECRET_WH_BOM_NL" not in rec.getMessage()
+        assert "SECRET_SLACK_2" not in rec.getMessage()
+
+
+def test_http_safety_redirect_refused_4xx_not_retried_1mb_cap_timeout_and_all_failing(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        redirect_target_hits = 0
+        fourxx_hits = 0
+
+        async def handle_redirect(request: web.Request) -> web.Response:
+            return web.Response(status=302, headers={"Location": "/redirected"})
+
+        async def handle_redirected(request: web.Request) -> web.Response:
+            nonlocal redirect_target_hits
+            redirect_target_hits += 1
+            return web.Response(text="should never be reached")
+
+        async def handle_400(request: web.Request) -> web.Response:
+            nonlocal fourxx_hits
+            fourxx_hits += 1
+            return web.Response(status=400, text="bad request")
+
+        async def handle_big(request: web.Request) -> web.Response:
+            return web.Response(body=b"A" * (MAX_RESPONSE_BYTES + 200_000))
+
+        async def handle_slow(request: web.Request) -> web.Response:
+            await asyncio.sleep(1.0)
+            return web.Response(text="too slow")
+
+        app = web.Application()
+        app.router.add_post("/redir", handle_redirect)
+        app.router.add_post("/redirected", handle_redirected)
+        app.router.add_get("/redirected", handle_redirected)
+        app.router.add_post("/bad", handle_400)
+        app.router.add_get("/big", handle_big)
+        app.router.add_post("/slow", handle_slow)
+        runner, base = await _start_server(app)
+
+        try:
+            slack_cfg = SlackAlertConfig(
+                name="slack",
+                webhook_env="SLACK",
+                webhook_url=SecretStr("https://hooks.slack.com/services/T1/B1/tok"),
+            )
+            async with aiohttp.ClientSession() as session:
+                # 1. Redirect is NOT followed and refused immediately as HttpRedirect
+                redir_sender = SlackSender(slack_cfg, endpoint_override=f"{base}/redir")
+                out_redir = await redir_sender.send('{"text":"hi"}', session=session)
+                assert isinstance(out_redir, Refused)
+                assert out_redir.error_type == "HttpRedirect"
+                assert redirect_target_hits == 0
+
+                # 2. 1 MB response cap stops strictly at MAX_RESPONSE_BYTES
+                async with session.get(f"{base}/big") as resp:
+                    capped = await read_capped(resp)
+                    assert len(capped) == MAX_RESPONSE_BYTES
+
+                # 3. Timeout yields TransientError
+                slow_sender = SlackSender(
+                    slack_cfg, endpoint_override=f"{base}/slow", timeout_seconds=0.05
+                )
+                out_timeout = await slow_sender.send('{"text":"hi"}', session=session)
+                assert isinstance(out_timeout, TransientError)
+
+            # 4. Non-429 4xx never retried (hits == 1) and all_destinations_failing() is True
+            with Store(tmp_path / "allfail.db") as store:
+                mgr = DeliveryManager(
+                    store=store,
+                    destinations=(slack_cfg,),
+                    senders={"slack": SlackSender(slack_cfg, endpoint_override=f"{base}/bad")},
+                )
+                await mgr.start()
+                try:
+                    mgr.enqueue(Alert(severity=Severity.HIGH, title="Fail", lines=("x",)))
+                    await mgr.wait_until_drained(timeout=2.0)
+                    assert fourxx_hits == 1
+                    assert mgr.all_destinations_failing() is True
+                finally:
+                    await mgr.stop()
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_15m_stall_backoff_schedule_and_worker_exception_resilience(tmp_path: Path) -> None:
+    assert [compute_backoff_seconds(i) for i in range(8)] == [
+        5.0,
+        10.0,
+        20.0,
+        40.0,
+        80.0,
+        160.0,
+        300.0,
+        300.0,
+    ]
+    assert parse_retry_after("7.5", float("nan")) == 7.5
+
+    async def _run() -> None:
+        slack_texts: list[str] = []
+
+        async def handle_slack(request: web.Request) -> web.Response:
+            body = await request.json()
+            slack_texts.append(str(body["text"]))
+            return web.Response(text="ok")
+
+        async def handle_down(request: web.Request) -> web.Response:
+            return web.Response(status=503, text="down")
+
+        app = web.Application()
+        app.router.add_post("/slack", handle_slack)
+        app.router.add_post("/down", handle_down)
+        runner, base = await _start_server(app)
+
+        now = dt.datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
+        try:
+            slack_cfg = SlackAlertConfig(
+                name="slack",
+                webhook_env="SLACK",
+                webhook_url=SecretStr("https://hooks.slack.com/services/T1/B1/tok"),
+            )
+            wh_cfg = DiscordWebhookAlertConfig(
+                name="down-wh",
+                url_env="WH",
+                webhook_url=SecretStr("https://discord.com/api/webhooks/123456789012345678/tok"),
+                webhook_id="123456789012345678",
+            )
+            with Store(tmp_path / "stall.db") as store:
+                row_id = store.enqueue_outbox(
+                    "down-wh",
+                    '{"content":"stuck","allowed_mentions":{"parse":[],"roles":[],"users":[]}}',
+                    created_at=now - dt.timedelta(minutes=16),
+                    next_attempt_at=now - dt.timedelta(seconds=1),
+                )
+                mgr = DeliveryManager(
+                    store=store,
+                    destinations=(slack_cfg, wh_cfg),
+                    senders={
+                        "slack": SlackSender(slack_cfg, endpoint_override=f"{base}/slack"),
+                        "down-wh": DiscordWebhookSender(wh_cfg, endpoint_override=f"{base}/down"),
+                    },
+                    clock=lambda: now,
+                )
+                await mgr.start()
+                try:
+                    await asyncio.sleep(0.25)
+                    assert any("Can't deliver to down-wh" in t for t in slack_texts)
+                    assert mgr.is_destination_failing("down-wh") is True
+                    row = store.peek_oldest_outbox("down-wh")
+                    assert row is not None
+                    assert row.id == row_id
+                    assert row.attempts == 1
+                    assert row.next_attempt_at == now + dt.timedelta(seconds=5)
+                finally:
+                    await mgr.stop()
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_secret_redacting_filter_scrubs_exc_info_repr_and_telegram_description() -> None:
+    raw = "\ufeffhttps://discord.com/api/webhooks/123456789012345678/SecretTok\r\n"
+    sec = SecretStr(raw.strip(" \t\r\n\ufeff"), raw=raw)
+    filt = SecretRedactingFilter(sec.raw_variants())
+
+    # 1. Plain & %r formatted multiline secret in message
+    rec1 = logging.LogRecord("test", logging.ERROR, "x.py", 1, "raw=%r", (raw,), None)
+    assert filt.filter(rec1) is True
+    assert "SecretTok" not in rec1.getMessage()
+
+    # 2. exc_info=True containing secret
+    try:
+        raise RuntimeError(f"boom calling {raw}")
+    except RuntimeError:
+        exc_info = sys.exc_info()
+    rec2 = logging.LogRecord("test", logging.ERROR, "x.py", 1, "failed", (), exc_info)
+    assert filt.filter(rec2) is True
+    assert rec2.exc_info is None
+    assert rec2.exc_text is not None
+    assert "SecretTok" not in rec2.exc_text
+    assert "[REDACTED]" in rec2.exc_text
+
+    # 3. Telegram sanitize_telegram_description scrubs exact, URL-encoded, and secret-part tokens
+    tg_tok = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef1234"
+    desc = sanitize_telegram_description(
+        {
+            "description": (
+                f"err 123456789%3AABCDEFGHIJKLMNOPQRSTUVWXYZabcdef1234 "
+                f"and ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef1234 and {tg_tok}"
+            )
+        },
+        tg_tok,
+    )
+    assert "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef1234" not in desc
+    assert "[REDACTED]" in desc
+
+
+def test_worker_catches_unexpected_sender_exception_without_leaking_text(
+    tmp_path: Path, caplog: Any
+) -> None:
+    class _CrashingSender:
+        name = "slack"
+        is_enabled = True
+        startup_disabled_reason = None
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def send(self, payload_json: str, *, session: aiohttp.ClientSession) -> Any:
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("INTERNAL_SECRET_CRASH_PAYLOAD_777")
+            from community_watcher.delivery.base import Delivered
+
+            return Delivered()
+
+    async def _run() -> None:
+        now = dt.datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
+        slack_cfg = SlackAlertConfig(
+            name="slack",
+            webhook_env="SLACK",
+            webhook_url=SecretStr("https://hooks.slack.com/services/T1/B1/tok"),
+        )
+        sender = _CrashingSender()
+        with Store(tmp_path / "crash.db") as store:
+            mgr = DeliveryManager(
+                store=store,
+                destinations=(slack_cfg,),
+                senders={"slack": sender},
+                clock=lambda: now,
+            )
+            await mgr.start()
+            try:
+                mgr.enqueue(Alert(severity=Severity.HIGH, title="Crash test", lines=("x",)))
+                await asyncio.sleep(0.15)
+                assert sender.calls == 1
+                row = store.peek_oldest_outbox("slack")
+                assert row is not None
+                assert row.attempts == 1
+                # Worker is still alive; moving clock forward allows retry to succeed!
+                now += dt.timedelta(seconds=10)
+                await mgr.wait_until_drained(timeout=2.0)
+                assert sender.calls == 2
+            finally:
+                await mgr.stop()
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(_run())
+    for rec in caplog.records:
+        assert "INTERNAL_SECRET_CRASH_PAYLOAD_777" not in rec.getMessage()
