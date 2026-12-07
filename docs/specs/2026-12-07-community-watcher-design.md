@@ -426,3 +426,8 @@ It has no HTTP entry point (condition 1). It isn't multi-tenant while each owner
 - Alerts when webhooks are created or changed.
 - Watching threads.
 - Slash commands or a web dashboard.
+
+## Changes during build
+
+- **Runtime dependencies (Task 1, 2026-12-07):** Explicitly declare `aiohttp>=3.9.0,<4.0` (already a transitive dependency of `discord.py`) in `pyproject.toml` for direct outbound HTTP calls (Slack, Telegram, Discord webhooks, status pages, heartbeat), and pin `discord.py>=2.4.0,<3.0` for `Message.interaction_metadata`.
+

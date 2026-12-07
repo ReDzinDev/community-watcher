@@ -1,0 +1,16 @@
+.env
+data/
+.claude/playbook-gate.log
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+*.db
+*.db-wal
+*.db-shm
+*.bak-*
