@@ -56,6 +56,7 @@ class FakeDiscordBackend:
         self.query_calls: list[tuple[str, tuple[str, ...]]] = []
         self.rest_member_calls: list[tuple[str, str]] = []
         self.self_member_calls: list[str] = []
+        self.audit_log_calls: list[tuple[str, tuple[str, ...] | None]] = []
 
     @property
     def watcher_user_id(self) -> str:
@@ -122,6 +123,7 @@ class FakeDiscordBackend:
         actions: Sequence[str] | None = None,
         limit: int = 50,
     ) -> list[AuditEntry]:
+        self.audit_log_calls.append((server_id, None if actions is None else tuple(actions)))
         g = self.guilds.get(server_id)
         if g is None or not g.available:
             raise RuntimeError("audit log unavailable")

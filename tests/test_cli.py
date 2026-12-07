@@ -1010,8 +1010,37 @@ heartbeat_url_env: HEARTBEAT_URL
                 def is_connected(self) -> bool:
                     return False
 
-                def get_guild(self, _server_id: str) -> None:
-                    return None
+                def get_guild(self, server_id: str) -> GuildSnapshot | None:
+                    if server_id != WATCHED_SERVER:
+                        return None
+                    return GuildSnapshot(
+                        guild_id=WATCHED_SERVER,
+                        name="Example Server",
+                        available=True,
+                        everyone_role_id=WATCHED_SERVER,
+                        role_permissions={WATCHED_SERVER: 0, "555555555555555555": 128},
+                        channels=(),
+                    )
+
+                async def fetch_self_member(self, _server_id: str) -> SelfMemberSnapshot:
+                    return SelfMemberSnapshot(
+                        user_id=self.watcher_user_id,
+                        role_ids=(WATCHED_SERVER, "555555555555555555"),
+                    )
+
+                async def fetch_member(self, _server_id: str, user_id: str) -> MemberLookupOutcome:
+                    return MemberLookupOutcome(
+                        status=MemberLookupStatus.FOUND,
+                        member=MemberDetails(
+                            user_id=user_id,
+                            username="Wick",
+                            display_name="Wick",
+                            is_bot=True,
+                            role_ids=(WATCHED_SERVER,),
+                            role_names=(),
+                            joined_at=None,
+                        ),
+                    )
 
                 async def start(self, _token: str) -> None:
                     raise cli.SimulatedFatalDiscordError("privileged_intent_refused")
@@ -1211,6 +1240,151 @@ def test_console_script_entry_point_invokes_cli() -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert "permissions=66688" in proc.stdout
+
+
+def test_run_retries_transient_gateway_errors_without_exiting_and_isolates_warning_errors(
+    tmp_path: Path,
+) -> None:
+    async def _exercise() -> None:
+        received_slack: list[dict[str, Any]] = []
+        delivered_evt = asyncio.Event()
+        app = web.Application()
+
+        async def _slack(req: web.Request) -> web.Response:
+            received_slack.append(await req.json())
+            delivered_evt.set()
+            return web.Response(text="ok")
+
+        app.router.add_post("/slack", _slack)
+        runner, base_url = await _start_server(app)
+        try:
+            cfg_path = tmp_path / "retry.yaml"
+            cfg_path.write_text(
+                """
+modules:
+  bot_watch: {offline: false}
+servers:
+  - id: "111111111111111111"
+    bots: [wick]
+alerts:
+  - {type: slack, name: staff, webhook_env: SLACK_WEBHOOK_URL, min_severity: low}
+  - {type: discord_dm, name: dm, users: ["333333333333333333"], min_severity: high}
+""",
+                encoding="utf-8",
+            )
+            attempts = {"count": 0}
+            closed_count = {"count": 0}
+
+            class _FlakyClient:
+                runtime: Any = None
+                watcher_user_id: str = "999999999999999999"
+
+                def __init__(self, on_ready_cb: Any, attempt_no: int) -> None:
+                    self._on_ready_cb = on_ready_cb
+                    self._attempt_no = attempt_no
+                    self._connected = False
+
+                def is_connected(self) -> bool:
+                    return self._connected
+
+                def get_guild(self, server_id: str) -> GuildSnapshot | None:
+                    if server_id != WATCHED_SERVER:
+                        return None
+                    return GuildSnapshot(
+                        guild_id=WATCHED_SERVER,
+                        name="Example Server",
+                        available=True,
+                        everyone_role_id=WATCHED_SERVER,
+                        role_permissions={WATCHED_SERVER: 0, "555555555555555555": 128},
+                        channels=(),
+                    )
+
+                async def fetch_self_member(self, _server_id: str) -> SelfMemberSnapshot:
+                    return SelfMemberSnapshot(
+                        user_id=self.watcher_user_id,
+                        role_ids=(WATCHED_SERVER, "555555555555555555"),
+                    )
+
+                async def fetch_member(self, _server_id: str, user_id: str) -> MemberLookupOutcome:
+                    return MemberLookupOutcome(
+                        status=MemberLookupStatus.FOUND,
+                        member=MemberDetails(
+                            user_id=user_id,
+                            username="Wick",
+                            display_name="Wick",
+                            is_bot=True,
+                            role_ids=(WATCHED_SERVER,),
+                            role_names=(),
+                            joined_at=None,
+                        ),
+                    )
+
+                async def shared_guild_ids_for_user(self, _uid: str) -> set[str]:
+                    raise TimeoutError("transient DM warning check failure")
+
+                async def start(self, _token: str) -> None:
+                    if self._attempt_no <= 2:
+                        raise OSError("temporary Discord outage")
+                    self._connected = True
+                    await self._on_ready_cb(self)
+                    await asyncio.wait_for(delivered_evt.wait(), timeout=5.0)
+                    raise asyncio.CancelledError()
+
+                async def close(self) -> None:
+                    closed_count["count"] += 1
+
+            def _make_client(_cfg: AppConfig, cb: Any) -> _FlakyClient:
+                attempts["count"] += 1
+                return _FlakyClient(cb, attempts["count"])
+
+            def _make_senders(cfg: AppConfig) -> dict[str, Any]:
+                out: dict[str, Any] = {}
+                for dest in cfg.alerts:
+                    if dest.type == "slack":
+                        out[dest.name] = SlackSender(dest, endpoint_override=f"{base_url}/slack")
+                    elif dest.type == "discord_dm":
+                        out[dest.name] = DiscordDmSender(dest, transport=None)
+                return out
+
+            code, _, err = await _run_cli_async(
+                ["run", "--config", str(cfg_path), "--data-dir", str(tmp_path / "data")],
+                env=_dummy_env(),
+                deps=cli.CliDeps(
+                    sender_factory=_make_senders,
+                    client_factory=_make_client,
+                    gateway_retry_delay_seconds=0.01,
+                ),
+            )
+            assert code == 0, err
+            assert attempts["count"] == 3
+            assert closed_count["count"] >= 3
+            assert len(received_slack) == 1
+            assert "Watching 1 bots and 0 channels in 1 servers" in received_slack[0]["text"]
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(_exercise())
+
+
+def test_check_reports_zero_bots_when_bot_watch_disabled(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "no_bw.yaml"
+    cfg_path.write_text(
+        """
+modules:
+  bot_watch: false
+  bot_added: false
+  channel_watch: true
+servers:
+  - id: "111111111111111111"
+    bots: [wick]
+alerts:
+  - {type: slack, name: staff, webhook_env: SLACK_WEBHOOK_URL}
+""",
+        encoding="utf-8",
+    )
+    code, out, err = _run_cli(["check", "--offline", "--config", str(cfg_path)], env=_dummy_env())
+    assert code == 0, err
+    assert "0 watched bot(s)" in out
 
 
 def test_configure_logging_redacts_secrets_on_child_loggers() -> None:

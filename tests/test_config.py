@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -326,3 +327,20 @@ def test_refuses_zero_telegram_chat_id_and_accepts_bom_config_file(tmp_path: Pat
     bom_cfg.write_text("\ufeff" + _minimal_yaml(), encoding="utf-8")
     cfg = load_config(bom_cfg, env=_base_env())
     assert len(cfg.servers) == 1
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://status.example.com/a(b)",
+        "https://status.example.com/<tag>",
+        "https://status.example.com/a|b",
+        'https://status.example.com/"q"',
+        "https://status.example.com/{x}",
+    ],
+)
+def test_refuses_forbidden_link_chars_in_custom_bot_status_page(bad_url: str) -> None:
+    text = _minimal_yaml().replace('"https://status.example.com"', json.dumps(bad_url))
+    with pytest.raises(ConfigError) as exc_info:
+        load_config_from_text(text, env=_base_env())
+    assert "status_page" in str(exc_info.value)

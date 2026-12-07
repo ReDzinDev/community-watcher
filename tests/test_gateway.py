@@ -4,22 +4,26 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import socket
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import discord
+from aiohttp import web
 
 from community_watcher.alerts.model import Alert
 from community_watcher.config import (
     AppConfig,
     BotWatchModuleConfig,
     ChannelWatchConfig,
+    DiscordWebhookAlertConfig,
     ModulesConfig,
     SecretStr,
     ServerConfig,
     Severity,
     SlackAlertConfig,
+    TelegramAlertConfig,
     WatchedBotConfig,
 )
 from community_watcher.core.channels import (
@@ -34,7 +38,14 @@ from community_watcher.core.channels import (
     PermissionOverwrite,
 )
 from community_watcher.core.grading import BAN_MEMBERS_BIT, KICK_MEMBERS_BIT, MANAGE_ROLES_BIT
+from community_watcher.core.incidents import IncidentKind
+from community_watcher.delivery.discord_dm import DmSendError
+from community_watcher.delivery.discord_webhook import DiscordWebhookSender
+from community_watcher.delivery.outbox import DeliveryManager
+from community_watcher.delivery.slack import SlackSender
+from community_watcher.delivery.telegram import TelegramSender
 from community_watcher.gateway import (
+    DISCORD_STATUS_URL,
     AuditEntry,
     DiscordPyClient,
     MemberDetails,
@@ -48,7 +59,7 @@ from community_watcher.gateway import (
     map_discord_fatal_error,
     required_permissions_int,
 )
-from community_watcher.store import Store
+from community_watcher.store import IncidentRow, Store
 from tests.fake_gateway import FakeDiscordBackend, FakeGuildState
 
 UTC = dt.UTC
@@ -832,3 +843,507 @@ def test_discord_py_client_is_connected_and_close_code_4004_4014() -> None:
     exc_4014 = discord.ConnectionClosed(cast(Any, ws_4014), shard_id=None, code=4014)
     assert map_discord_fatal_error(exc_4004) == "token_rejected"
     assert map_discord_fatal_error(exc_4014) == "privileged_intent_refused"
+
+
+def test_audit_cursor_never_advances_past_inflight_bot_add_or_cancel(tmp_path: Path) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        guild = _make_guild()
+        new_bot = "888000000000000055"
+        guild.members[new_bot] = MemberDetails(
+            user_id=new_bot,
+            username="SettlingBot",
+            display_name="SettlingBot",
+            is_bot=True,
+            role_ids=(SERVER_ID,),
+            role_names=(),
+            joined_at=clock.utc,
+        )
+        backend.guilds[SERVER_ID] = guild
+        emitted: list[Alert] = []
+
+        with Store(tmp_path / "inflight_cursor.db") as store:
+            store.set_audit_cursor(SERVER_ID, "100", clock.utc)
+            rt = WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.15,
+            )
+
+            bot_add_entry = AuditEntry(
+                entry_id="101",
+                action="bot_add",
+                target_id=new_bot,
+                target_name="SettlingBot",
+                actor_id="777",
+                actor_name="Admin",
+                created_at=clock.utc,
+            )
+            role_create_entry = AuditEntry(
+                entry_id="102",
+                action="other",
+                target_id="999",
+                created_at=clock.utc,
+            )
+
+            # Start bot_add (sleeps 150ms), then receive higher-ID role_create ("other").
+            task_add = asyncio.create_task(rt.handle_audit_log_entry(SERVER_ID, bot_add_entry))
+            await asyncio.sleep(0.02)
+            await rt.handle_audit_log_entry(SERVER_ID, role_create_entry)
+
+            # While bot_add 101 is still settling, SQLite audit_cursor MUST remain at 100!
+            assert store.get_audit_cursor(SERVER_ID) == "100"
+
+            await task_add
+            # Once bot_add completes, deferred cursor 102 flushes cleanly.
+            assert store.get_audit_cursor(SERVER_ID) == "102"
+            assert len(emitted) == 1
+
+            # Cancelling a settling bot_add (201) after 202 ("other") MUST leave cursor at 102!
+            entry_201 = AuditEntry(
+                entry_id="201",
+                action="bot_add",
+                target_id=new_bot,
+                target_name="SettlingBot",
+                actor_id="777",
+                actor_name="Admin",
+                created_at=clock.utc,
+            )
+            entry_202 = AuditEntry(
+                entry_id="202",
+                action="other",
+                target_id="999",
+                created_at=clock.utc,
+            )
+            task_cancel = asyncio.create_task(rt.handle_audit_log_entry(SERVER_ID, entry_201))
+            await asyncio.sleep(0.02)
+            await rt.handle_audit_log_entry(SERVER_ID, entry_202)
+            task_cancel.cancel()
+            await asyncio.gather(task_cancel, return_exceptions=True)
+            assert store.get_audit_cursor(SERVER_ID) == "102"
+
+    asyncio.run(_run())
+
+
+def test_load_persisted_state_prunes_orphaned_incidents_and_marks_channels_unwatched(
+    tmp_path: Path,
+) -> None:
+    clock = _FakeClock()
+    backend = FakeDiscordBackend()
+    removed_server = "222222222222222222"
+    removed_bot = "515067662028636170"
+    ch_active_id = "600000000000000001"
+    ch_removed_id = "600000000000000002"
+
+    with Store(tmp_path / "orphan_state.db") as store:
+        store.upsert_channel(ch_active_id, SERVER_ID, "1000", first_watched_at=clock.utc)
+        store.upsert_channel(ch_removed_id, removed_server, "1000", first_watched_at=clock.utc)
+        for kind, sid, tid, sev in [
+            (IncidentKind.BOT_REMOVED.value, SERVER_ID, WICK_ID, "high"),  # still monitored
+            (IncidentKind.BOT_OFFLINE.value, SERVER_ID, WICK_ID, "medium"),  # offline disabled
+            (IncidentKind.BOT_REMOVED.value, SERVER_ID, removed_bot, "high"),  # bot removed
+            (IncidentKind.CHANNEL_UNWATCHABLE.value, SERVER_ID, ch_active_id, "medium"),  # ch off
+            (IncidentKind.WATCHER_REMOVED.value, removed_server, removed_server, "high"),  # srv off
+        ]:
+            store.upsert_incident(
+                IncidentRow(
+                    incident_key=f"{kind}:{sid}:{tid}",
+                    kind=kind,
+                    server_id=sid,
+                    target_id=tid,
+                    severity=sev,
+                    state="open",
+                    opened_at=clock.utc,
+                    clearing_since=None,
+                    payload_json='{"detail":"prev"}',
+                )
+            )
+
+        cfg = _make_config(offline=False, channel_watch=False)
+        rt = WatcherRuntime(
+            config=cfg,
+            store=store,
+            backend=backend,
+            enqueue_alert=lambda _a: None,
+            mono_clock=lambda: clock.mono,
+            utc_clock=lambda: clock.utc,
+        )
+        carried = rt.load_persisted_state()
+
+        # Only BOT_REMOVED for WICK_ID in SERVER_ID remains monitored!
+        assert len(carried) == 1
+        assert WICK_ID in carried[0]
+        remaining_rows = store.list_incidents()
+        assert [r.incident_key for r in remaining_rows] == [f"bot_removed:{SERVER_ID}:{WICK_ID}"]
+
+        ch_active = store.get_channel(ch_active_id)
+        ch_removed = store.get_channel(ch_removed_id)
+        assert ch_active is not None and ch_active.unwatched_since == clock.utc
+        assert ch_removed is not None and ch_removed.unwatched_since == clock.utc
+
+
+def test_removal_audit_search_picks_newest_entry_and_skips_repeat_rest_polls(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        guild = _make_guild(include_wick=False)
+        guild.audit_log = [
+            AuditEntry(
+                entry_id="100",
+                action="kick",
+                target_id=WICK_ID,
+                actor_id="777",
+                actor_name="OldKicker",
+                created_at=clock.utc - dt.timedelta(hours=1),
+            ),
+            AuditEntry(
+                entry_id="200",
+                action="ban",
+                target_id=WICK_ID,
+                actor_id="888",
+                actor_name="NewBanner",
+                created_at=clock.utc - dt.timedelta(seconds=30),
+            ),
+        ]
+        backend.guilds[SERVER_ID] = guild
+        emitted: list[Alert] = []
+
+        with Store(tmp_path / "removal_search.db") as store:
+            rt = WatcherRuntime(
+                config=_make_config(offline=False, channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+            )
+            await rt.run_poll()
+            assert len(emitted) == 1
+            assert any("banned by NewBanner" in line for line in emitted[0].lines)
+
+            # Clear audit log (simulating entry scrolling past 50) and poll again.
+            calls_before = len(backend.audit_log_calls)
+            guild.audit_log.clear()
+            clock.advance(120)
+            await rt.run_poll()
+            assert len(backend.audit_log_calls) == calls_before
+            stored = store.list_incidents()
+            assert len(stored) == 1
+            assert "NewBanner" in stored[0].payload_json
+
+    asyncio.run(_run())
+
+
+def test_discord_py_client_on_ready_isolates_callback_errors_and_guards_dm_before_login() -> None:
+    async def _run() -> None:
+        cfg = _make_config(offline=False, channel_watch=False)
+
+        async def _boom(_c: DiscordPyClient) -> None:
+            raise RuntimeError("transient warning failure")
+
+        client = DiscordPyClient(config=cfg, on_ready_callback=_boom)
+        try:
+            await client.send_dm("333333333333333333", "hello", {"parse": []})
+            raise AssertionError("expected DmSendError")
+        except DmSendError as exc:
+            assert exc.status == 0
+
+        calls: list[int] = []
+
+        class _FakeGuild:
+            def __init__(self, gid: int, *, fail: bool = False) -> None:
+                self.id = gid
+                self.unavailable = False
+                self._fail = fail
+
+            async def fetch_member(self, _uid: int) -> object:
+                calls.append(self.id)
+                if self._fail:
+                    raise TimeoutError("timed out")
+                return object()
+
+        unwatched_err = _FakeGuild(999999999999999991, fail=True)
+        unwatched_ok = _FakeGuild(999999999999999992, fail=False)
+        watched_guild = _FakeGuild(int(SERVER_ID), fail=False)
+        cast(Any, client)._connection._guilds = {
+            watched_guild.id: watched_guild,
+            unwatched_err.id: unwatched_err,
+            unwatched_ok.id: unwatched_ok,
+        }
+        shared = await client.shared_guild_ids_for_user("333333333333333333")
+        assert str(unwatched_ok.id) in shared
+        assert watched_guild.id not in calls
+
+        catchup_called: list[str] = []
+        poll_triggered = {"called": False}
+
+        class _StubRuntime:
+            async def run_audit_catchup(self, sid: str) -> None:
+                catchup_called.append(sid)
+
+            def trigger_poll(self) -> None:
+                poll_triggered["called"] = True
+
+        client.runtime = cast(Any, _StubRuntime())
+        await client.on_ready()
+        assert catchup_called == [SERVER_ID]
+        assert poll_triggered["called"] is True
+
+    asyncio.run(_run())
+
+
+def test_end_to_end_runtime_to_delivery_links_escaping_and_mentions(tmp_path: Path) -> None:
+    async def _run() -> None:
+        slack_posts: list[dict[str, Any]] = []
+        tg_posts: list[dict[str, Any]] = []
+        wh_posts: list[dict[str, Any]] = []
+
+        app = web.Application()
+
+        async def _slack(req: web.Request) -> web.Response:
+            slack_posts.append(await req.json())
+            return web.Response(text="ok")
+
+        async def _tg(req: web.Request) -> web.Response:
+            tg_posts.append(await req.json())
+            return web.json_response({"ok": True, "result": {"message_id": 1}})
+
+        async def _wh(req: web.Request) -> web.Response:
+            wh_posts.append(await req.json())
+            return web.Response(status=204)
+
+        tg_token = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
+        app.router.add_post("/slack", _slack)
+        app.router.add_post(f"/bot{tg_token}/sendMessage", _tg)
+        app.router.add_post("/wh", _wh)
+
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+        site = web.SockSite(runner, sock)
+        await site.start()
+        base_url = f"http://127.0.0.1:{port}"
+
+        try:
+            clock = _FakeClock()
+            backend = FakeDiscordBackend()
+            guild = _make_guild()
+            announce_ch_id = "600000000000000001"
+            guild.channels = [
+                ChannelSnapshot(
+                    channel_id=announce_ch_id,
+                    server_id=SERVER_ID,
+                    name="announcements",
+                    kind=ChannelKind.ANNOUNCEMENT,
+                    overwrites=(
+                        PermissionOverwrite(
+                            target_id=SERVER_ID,
+                            target_type="role",
+                            allow=0,
+                            deny=SEND_MESSAGES_BIT,
+                        ),
+                    ),
+                    last_message_id="130000000000000100",
+                )
+            ]
+            guild.channel_history[announce_ch_id] = [
+                ChannelMessage(
+                    message_id="130000000000000100",
+                    channel_id=announce_ch_id,
+                    server_id=SERVER_ID,
+                    created_at=clock.utc - dt.timedelta(days=10),
+                    kind=MessageKind.DEFAULT,
+                    author_id="444000000000000001",
+                    author_is_bot=False,
+                    author_name="UsualAdmin",
+                )
+            ]
+            attacker_id = "444000000000000999"
+            guild.members[attacker_id] = MemberDetails(
+                user_id=attacker_id,
+                username="bad_user",
+                display_name="@everyone <https://evil.test> **bold** <script>",
+                is_bot=False,
+                role_ids=(SERVER_ID,),
+                role_names=(),
+                joined_at=clock.utc,
+            )
+            backend.guilds[SERVER_ID] = guild
+
+            slack_dest = SlackAlertConfig(
+                name="s1",
+                webhook_env="SLACK_WEBHOOK_URL",
+                webhook_url=SecretStr("https://hooks.slack.com/services/T/B/X"),
+                mention="<!here>",
+                min_severity=Severity.LOW,
+            )
+            tg_dest = TelegramAlertConfig(
+                name="t1",
+                token_env="TELEGRAM_BOT_TOKEN",
+                token=SecretStr(tg_token),
+                chat_id="-1001234567890",
+                mention="@oncall",
+                min_severity=Severity.LOW,
+            )
+            wh_dest = DiscordWebhookAlertConfig(
+                name="w1",
+                url_env="DISCORD_ALERT_WEBHOOK",
+                webhook_url=SecretStr("https://discord.com/api/webhooks/111111111111111111/token"),
+                webhook_id="111111111111111111",
+                mention_role="222222222222222222",
+                min_severity=Severity.LOW,
+            )
+            cfg = AppConfig(
+                discord_token_env="DISCORD_TOKEN",
+                discord_token=SecretStr("token"),
+                modules=ModulesConfig(
+                    bot_watch=BotWatchModuleConfig(
+                        enabled=True, offline=True, offline_after_seconds=600
+                    ),
+                    bot_added=True,
+                    channel_watch=True,
+                ),
+                custom_bots={},
+                servers=(
+                    ServerConfig(
+                        id=SERVER_ID,
+                        bots=(
+                            WatchedBotConfig(
+                                user_id=WICK_ID,
+                                name="Wick",
+                                preset_key="wick",
+                                status_page="https://wickbot.com/status",
+                            ),
+                        ),
+                        channels=ChannelWatchConfig(auto=True),
+                    ),
+                ),
+                alerts=(slack_dest, tg_dest, wh_dest),
+            )
+            allowed_urls = {DISCORD_STATUS_URL, "https://wickbot.com/status"}
+
+            with Store(tmp_path / "e2e.db") as store:
+                delivery = DeliveryManager(
+                    store=store,
+                    destinations=cfg.alerts,
+                    senders={
+                        "s1": SlackSender(slack_dest, endpoint_override=f"{base_url}/slack"),
+                        "t1": TelegramSender(tg_dest, api_base=base_url),
+                        "w1": DiscordWebhookSender(wh_dest, endpoint_override=f"{base_url}/wh"),
+                    },
+                    allowed_status_urls=allowed_urls,
+                    clock=lambda: clock.utc,
+                )
+                await delivery.start()
+                try:
+
+                    async def _fake_status(url: str) -> str | None:
+                        return f"All good at {url}"
+
+                    rt = WatcherRuntime(
+                        config=cfg,
+                        store=store,
+                        backend=backend,
+                        enqueue_alert=delivery.enqueue,
+                        mono_clock=lambda: clock.mono,
+                        utc_clock=lambda: clock.utc,
+                        status_fetcher=_fake_status,
+                        settle_delay_seconds=0.0,
+                    )
+
+                    await rt.run_poll()
+                    assert slack_posts == []
+
+                    # 1. BOT_OFFLINE (10m + 1 quiet poll) preserves status links.
+                    guild.presences[WICK_ID] = PresenceState.OFFLINE
+                    clock.advance(120)
+                    await rt.run_poll()
+                    clock.advance(600)
+                    await rt.run_poll()
+                    clock.advance(120)
+                    await rt.run_poll()
+                    await delivery.wait_until_drained(timeout=5.0)
+                    assert len(slack_posts) == 1
+                    assert "https://wickbot.com/status" in slack_posts[0]["text"]
+                    assert DISCORD_STATUS_URL in slack_posts[0]["text"]
+                    assert "https://wickbot.com/status" in tg_posts[0]["text"]
+                    assert "https://wickbot.com/status" in wh_posts[0]["content"]
+                    assert "<!here>" not in slack_posts[0]["text"]
+
+                    # 2. UNUSUAL_SENDER with adversarial name -> preserves discord.com/channels link
+                    #    and neutralizes mentions/HTML/fake URLs across all 3 destinations!
+                    await rt.handle_live_message(
+                        ChannelMessage(
+                            message_id="130000000000000200",
+                            channel_id=announce_ch_id,
+                            server_id=SERVER_ID,
+                            created_at=clock.utc,
+                            kind=MessageKind.DEFAULT,
+                            author_id=attacker_id,
+                            author_is_bot=False,
+                            author_name="@everyone <https://evil.test> **bold** <script>",
+                        )
+                    )
+                    await delivery.wait_until_drained(timeout=5.0)
+                    expected_jump = (
+                        f"https://discord.com/channels/{SERVER_ID}/"
+                        f"{announce_ch_id}/130000000000000200"
+                    )
+                    assert expected_jump in slack_posts[-1]["text"]
+                    assert "https://evil.test" not in slack_posts[-1]["text"]
+                    assert "@everyone" not in slack_posts[-1]["text"]
+                    assert expected_jump in tg_posts[-1]["text"]
+                    assert "<script>" not in tg_posts[-1]["text"]
+                    assert expected_jump in wh_posts[-1]["content"]
+                    assert "@everyone" not in wh_posts[-1]["content"]
+
+                    # 3. BOT_REMOVED HIGH (mentions enabled) -> restored (resolved, no mention).
+                    del guild.members[WICK_ID]
+                    del guild.presences[WICK_ID]
+                    clock.advance(120)
+                    await rt.run_poll()
+                    await delivery.wait_until_drained(timeout=5.0)
+                    assert "<!here>" in slack_posts[-1]["text"]
+                    assert wh_posts[-1]["allowed_mentions"] == {
+                        "parse": [],
+                        "roles": ["222222222222222222"],
+                        "users": [],
+                    }
+
+                    guild.members[WICK_ID] = MemberDetails(
+                        user_id=WICK_ID,
+                        username="Wick",
+                        display_name="Wick",
+                        is_bot=True,
+                        role_ids=(SERVER_ID,),
+                        role_names=(),
+                        joined_at=clock.utc,
+                    )
+                    guild.presences[WICK_ID] = PresenceState.ONLINE
+                    clock.advance(120)
+                    await rt.run_poll()
+                    clock.advance(120)
+                    await rt.run_poll()
+                    await delivery.wait_until_drained(timeout=5.0)
+                    assert "[RESOLVED]" in slack_posts[-1]["text"]
+                    assert "<!here>" not in slack_posts[-1]["text"]
+                    assert wh_posts[-1]["allowed_mentions"] == {
+                        "parse": [],
+                        "roles": [],
+                        "users": [],
+                    }
+                finally:
+                    await delivery.stop()
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(_run())

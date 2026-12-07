@@ -45,6 +45,7 @@ from community_watcher.core.channels import (
 )
 from community_watcher.core.grading import combine_role_permissions, grade_bot_permissions
 from community_watcher.core.incidents import (
+    IncidentKey,
     IncidentKind,
     IncidentPost,
     IncidentTracker,
@@ -420,6 +421,9 @@ class WatcherRuntime:
         self._guild_names: dict[str, str] = {}
         self._audit_locks: dict[str, asyncio.Lock] = {}
         self._seen_audit_ids: dict[str, None] = {}
+        self._inflight_audit_ids: dict[str, set[int]] = {}
+        self._deferred_audit_cursor: dict[str, tuple[int, dt.datetime]] = {}
+        self._catchup_active: set[str] = set()
         self._live_watcher_removed_gen: dict[str, int] = {}
         self._live_bot_removed_gen: dict[tuple[str, str], int] = {}
         self._poll_task: asyncio.Task[None] | None = None
@@ -429,6 +433,10 @@ class WatcherRuntime:
     @property
     def tracker(self) -> IncidentTracker:
         return self._tracker
+
+    def set_backend(self, backend: DiscordBackend) -> None:
+        """Swap the underlying Discord backend (e.g. after a fresh client retry)."""
+        self._backend = backend
 
     def _audit_lock_for(self, server_id: str) -> asyncio.Lock:
         lock = self._audit_locks.get(server_id)
@@ -447,10 +455,47 @@ class WatcherRuntime:
             del self._seen_audit_ids[oldest]
         return True
 
+    def _is_incident_monitored(self, kind: IncidentKind, server_id: str, target_id: str) -> bool:
+        srv = self._servers_by_id.get(server_id)
+        if srv is None:
+            return False
+        if kind in {IncidentKind.WATCHER_REMOVED, IncidentKind.CANT_CHECK_SERVER}:
+            return True
+        if kind is IncidentKind.LOST_AUDIT_LOG:
+            return self._config.modules.bot_watch.enabled or self._config.modules.bot_added
+        if kind is IncidentKind.BOT_REMOVED:
+            return self._config.modules.bot_watch.enabled and any(
+                b.user_id == target_id for b in srv.bots
+            )
+        if kind is IncidentKind.BOT_OFFLINE:
+            return self._config.modules.bot_watch.offline_enabled and any(
+                b.user_id == target_id for b in srv.bots
+            )
+        if kind is IncidentKind.CHANNEL_UNWATCHABLE:
+            return self._config.modules.channel_watch
+        return False
+
     def load_persisted_state(self) -> list[str]:
-        """Load persisted open/clearing incidents on startup and return summary lines."""
-        carried = self._tracker.load_from_store(now=self._mono_clock(), utc_now=self._utc_clock())
-        self._store.purge_removed_servers(set(self._servers_by_id))
+        """Reconcile orphaned DB rows against config, load open incidents, return summary."""
+        utc_now = self._utc_clock()
+        active_servers = set(self._servers_by_id)
+        with self._store.transaction():
+            self._store.purge_removed_servers(active_servers)
+            for ch_row in self._store.list_channels():
+                if ch_row.unwatched_since is not None:
+                    continue
+                if not self._config.modules.channel_watch or ch_row.server_id not in active_servers:
+                    self._store.mark_channel_unwatched(ch_row.channel_id, utc_now)
+            for inc_row in self._store.list_incidents():
+                try:
+                    kind = IncidentKind(inc_row.kind)
+                except ValueError:
+                    self._store.delete_incident(inc_row.incident_key)
+                    continue
+                if not self._is_incident_monitored(kind, inc_row.server_id, inc_row.target_id):
+                    self._store.delete_incident(inc_row.incident_key)
+
+        carried = self._tracker.load_from_store(now=self._mono_clock(), utc_now=utc_now)
         return [
             f"Carried over ({rec.state.value}): {rec.key.kind.value} "
             f"server={rec.key.server_id} target={rec.key.target_id}"
@@ -715,7 +760,8 @@ class WatcherRuntime:
         )
 
     async def _search_removal_audit_log(self, server_id: str, bot: WatchedBotConfig) -> str:
-        """Search latest 50 audit entries of each removal kind for who removed `bot`."""
+        """Search latest 50 audit entries of each removal kind and pick the newest matching one."""
+        newest: AuditEntry | None = None
         for action in _REMOVAL_ACTIONS:
             try:
                 entries = await self._backend.fetch_audit_logs(
@@ -733,9 +779,13 @@ class WatcherRuntime:
                 continue
             for entry in entries:
                 matched = _match_watched_bot_for_audit(entry, (bot,))
-                if matched is not None:
-                    resolved = await self._resolve_actor_name(server_id, entry)
-                    return _format_removal_detail(resolved)
+                if matched is not None and (
+                    newest is None or int(entry.entry_id) > int(newest.entry_id)
+                ):
+                    newest = entry
+        if newest is not None:
+            resolved = await self._resolve_actor_name(server_id, newest)
+            return _format_removal_detail(resolved)
         return "not found in the audit log"
 
     async def _emit_unusual_sender_alerts(self, findings: Sequence[UnusualSenderFinding]) -> None:
@@ -869,10 +919,52 @@ class WatcherRuntime:
         )
         self._enqueue_alert(alert)
 
-    def _advance_audit_cursor(self, server_id: str, entry_id: str, utc_now: dt.datetime) -> None:
+    def _persist_audit_cursor_if_newer(
+        self, server_id: str, entry_id: int, utc_now: dt.datetime
+    ) -> None:
         current = self._store.get_audit_cursor(server_id)
-        if current is None or int(entry_id) > int(current):
-            self._store.set_audit_cursor(server_id, entry_id, utc_now)
+        if current is None or entry_id > int(current):
+            self._store.set_audit_cursor(server_id, str(entry_id), utc_now)
+
+    def _flush_deferred_audit_cursor(self, server_id: str) -> None:
+        if server_id in self._catchup_active:
+            return
+        deferred = self._deferred_audit_cursor.get(server_id)
+        if deferred is None:
+            return
+        high_id, high_ts = deferred
+        inflight = self._inflight_audit_ids.get(server_id)
+        if inflight and high_id >= min(inflight):
+            return
+        self._persist_audit_cursor_if_newer(server_id, high_id, high_ts)
+        del self._deferred_audit_cursor[server_id]
+
+    def _advance_audit_cursor(
+        self,
+        server_id: str,
+        entry_id: str,
+        utc_now: dt.datetime,
+        *,
+        from_catchup: bool = False,
+    ) -> None:
+        eid = int(entry_id)
+        inflight = self._inflight_audit_ids.get(server_id)
+        min_inflight = min(inflight) if inflight else None
+
+        if from_catchup:
+            if min_inflight is None or eid < min_inflight:
+                self._persist_audit_cursor_if_newer(server_id, eid, utc_now)
+            return
+
+        prev = self._deferred_audit_cursor.get(server_id)
+        if prev is None or eid > prev[0]:
+            self._deferred_audit_cursor[server_id] = (eid, utc_now)
+
+        if server_id in self._catchup_active:
+            return
+        if min_inflight is not None and eid < min_inflight:
+            self._persist_audit_cursor_if_newer(server_id, eid, utc_now)
+        self._flush_deferred_audit_cursor(server_id)
 
     async def handle_audit_log_entry(
         self, server_id: str, entry: AuditEntry, *, catchup: bool = False
@@ -884,44 +976,68 @@ class WatcherRuntime:
         if not self._mark_audit_seen(entry.entry_id):
             return
 
-        now = self._mono_clock()
-        utc_now = self._utc_clock()
+        eid = int(entry.entry_id)
+        inflight = self._inflight_audit_ids.setdefault(server_id, set())
+        inflight.add(eid)
+        completed = False
+        try:
+            now = self._mono_clock()
+            utc_now = self._utc_clock()
 
-        if entry.action in _REMOVAL_ACTIONS and self._config.modules.bot_watch.enabled:
-            matched_bot = _match_watched_bot_for_audit(entry, srv.bots)
-            if matched_bot is not None:
-                resolved_entry = await self._resolve_actor_name(server_id, entry)
-                detail = _format_removal_detail(resolved_entry, catchup=catchup)
-                key = (server_id, matched_bot.user_id)
-                self._live_bot_removed_gen[key] = self._live_bot_removed_gen.get(key, 0) + 1
-                posts = self._tracker.record_live_bot_removed(
-                    server_id=server_id,
-                    bot_id=matched_bot.user_id,
-                    detail=detail,
-                    now=now,
-                    utc_now=utc_now,
-                )
-                await self._emit_incident_posts(posts)
-            self._advance_audit_cursor(server_id, entry.entry_id, utc_now)
-            return
-
-        if entry.action == "bot_add" and self._config.modules.bot_added:
-            watched_ids = {b.user_id for b in srv.bots}
-            if entry.target_id == self._backend.watcher_user_id or entry.target_id in watched_ids:
-                self._advance_audit_cursor(server_id, entry.entry_id, utc_now)
+            if entry.action in _REMOVAL_ACTIONS and self._config.modules.bot_watch.enabled:
+                matched_bot = _match_watched_bot_for_audit(entry, srv.bots)
+                if matched_bot is not None:
+                    resolved_entry = await self._resolve_actor_name(server_id, entry)
+                    detail = _format_removal_detail(resolved_entry, catchup=catchup)
+                    key = (server_id, matched_bot.user_id)
+                    self._live_bot_removed_gen[key] = self._live_bot_removed_gen.get(key, 0) + 1
+                    posts = self._tracker.record_live_bot_removed(
+                        server_id=server_id,
+                        bot_id=matched_bot.user_id,
+                        detail=detail,
+                        now=now,
+                        utc_now=utc_now,
+                    )
+                    await self._emit_incident_posts(posts)
+                completed = True
                 return
-            await self._grade_and_alert_bot_added(
-                server_id,
-                entry,
-                settle=not catchup,
-                catchup=catchup,
-            )
-            # Advance cursor ONLY after grading & enqueuing so a crash during 5s settle catches up.
-            self._advance_audit_cursor(server_id, entry.entry_id, self._utc_clock())
-            return
 
-        # Non-target audit entries still advance the cursor so disconnects don't create gaps.
-        self._advance_audit_cursor(server_id, entry.entry_id, utc_now)
+            if entry.action == "bot_add" and self._config.modules.bot_added:
+                watched_ids = {b.user_id for b in srv.bots}
+                if (
+                    entry.target_id == self._backend.watcher_user_id
+                    or entry.target_id in watched_ids
+                ):
+                    completed = True
+                    return
+                await self._grade_and_alert_bot_added(
+                    server_id,
+                    entry,
+                    settle=not catchup,
+                    catchup=catchup,
+                )
+                completed = True
+                return
+
+            # Non-target audit entries still advance the cursor once lower in-flight entries finish.
+            completed = True
+        finally:
+            inflight.discard(eid)
+            if not inflight:
+                self._inflight_audit_ids.pop(server_id, None)
+            if completed:
+                self._advance_audit_cursor(
+                    server_id,
+                    entry.entry_id,
+                    self._utc_clock(),
+                    from_catchup=catchup,
+                )
+            else:
+                # Never flush higher deferred live entries past a cancelled/failed entry.
+                self._seen_audit_ids.pop(entry.entry_id, None)
+                deferred = self._deferred_audit_cursor.get(server_id)
+                if deferred is not None and deferred[0] >= eid:
+                    del self._deferred_audit_cursor[server_id]
 
     async def run_audit_catchup(self, server_id: str) -> None:
         """Catch up up to 500 audit-log entries after cursor (or 10m back on first run)."""
@@ -931,33 +1047,48 @@ class WatcherRuntime:
             return
 
         async with self._audit_lock_for(server_id):
-            utc_now = self._utc_clock()
-            cursor = self._store.get_audit_cursor(server_id)
+            self._catchup_active.add(server_id)
+            catchup_ok = False
             try:
-                if cursor is not None:
-                    entries = await self._backend.fetch_audit_logs(
-                        server_id, after_id=cursor, limit=AUDIT_CATCHUP_LIMIT
+                utc_now = self._utc_clock()
+                cursor = self._store.get_audit_cursor(server_id)
+                try:
+                    if cursor is not None:
+                        entries = await self._backend.fetch_audit_logs(
+                            server_id, after_id=cursor, limit=AUDIT_CATCHUP_LIMIT
+                        )
+                    else:
+                        entries = await self._backend.fetch_audit_logs(
+                            server_id,
+                            after_time=utc_now - AUDIT_FIRST_START_LOOKBACK,
+                            limit=AUDIT_CATCHUP_LIMIT,
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        "audit_catchup server=%s error=%s", server_id, type(exc).__name__
                     )
-                else:
-                    entries = await self._backend.fetch_audit_logs(
+                    return
+
+                ordered = sorted(entries, key=lambda e: int(e.entry_id))
+                cursor_int = int(cursor) if cursor is not None else -1
+                for entry in ordered:
+                    if int(entry.entry_id) <= cursor_int:
+                        continue
+                    await self.handle_audit_log_entry(server_id, entry, catchup=True)
+
+                # Seed cursor on first start even if no entries were present in the 10-min lookback.
+                if self._store.get_audit_cursor(server_id) is None:
+                    self._advance_audit_cursor(
                         server_id,
-                        after_time=utc_now - AUDIT_FIRST_START_LOOKBACK,
-                        limit=AUDIT_CATCHUP_LIMIT,
+                        utc_to_snowflake(utc_now),
+                        utc_now,
+                        from_catchup=True,
                     )
-            except Exception as exc:
-                logger.warning("audit_catchup server=%s error=%s", server_id, type(exc).__name__)
-                return
-
-            ordered = sorted(entries, key=lambda e: int(e.entry_id))
-            cursor_int = int(cursor) if cursor is not None else -1
-            for entry in ordered:
-                if int(entry.entry_id) <= cursor_int:
-                    continue
-                await self.handle_audit_log_entry(server_id, entry, catchup=True)
-
-            # Seed cursor on first start even if no entries were present in the 10-min lookback.
-            if self._store.get_audit_cursor(server_id) is None:
-                self._advance_audit_cursor(server_id, utc_to_snowflake(utc_now), utc_now)
+                catchup_ok = True
+            finally:
+                self._catchup_active.discard(server_id)
+                if catchup_ok:
+                    self._flush_deferred_audit_cursor(server_id)
 
     async def handle_guild_remove(self, server_id: str, *, server_name: str | None = None) -> None:
         """Handle live removal of the watcher from a configured server."""
@@ -1067,12 +1198,14 @@ class WatcherRuntime:
                         bots_online.append(bot.user_id)
                 elif outcome.status is MemberLookupStatus.NOT_FOUND:
                     bots_removed.append(bot.user_id)
-                    detail = (
-                        await self._search_removal_audit_log(srv.id, bot)
-                        if has_audit
-                        else "View Audit Log permission missing"
-                    )
-                    removal_details.append((bot.user_id, detail))
+                    inc_key = IncidentKey(IncidentKind.BOT_REMOVED, srv.id, bot.user_id)
+                    if not self._tracker.is_incident_posted(inc_key):
+                        detail = (
+                            await self._search_removal_audit_log(srv.id, bot)
+                            if has_audit
+                            else "View Audit Log permission missing"
+                        )
+                        removal_details.append((bot.user_id, detail))
                 else:
                     self._readable_channel_ids.pop(srv.id, None)
                     return ServerPollObservation(
@@ -1433,10 +1566,12 @@ class DiscordPyClient(discord.Client):
         )
 
     async def shared_guild_ids_for_user(self, user_id: str) -> set[str]:
-        """Return cached guild IDs where `user_id` is a member (for DM startup warnings)."""
+        """Return cached guild IDs where `user_id` is a member (checks unwatched guilds first)."""
         shared: set[str] = set()
         uid = int(user_id)
-        for guild in self.guilds:
+        watched_ids = {s.id for s in self._config.servers}
+        ordered_guilds = sorted(self.guilds, key=lambda g: str(g.id) in watched_ids)
+        for guild in ordered_guilds:
             if guild.unavailable:
                 continue
             try:
@@ -1450,7 +1585,17 @@ class DiscordPyClient(discord.Client):
                     exc.status,
                 )
                 continue
-            shared.add(str(guild.id))
+            except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+                logger.warning(
+                    "dm_shared_guild_check server=%s error=%s",
+                    guild.id,
+                    type(exc).__name__,
+                )
+                continue
+            gid = str(guild.id)
+            shared.add(gid)
+            if gid not in watched_ids:
+                break
         return shared
 
     async def fetch_self_member(self, server_id: str) -> SelfMemberSnapshot:
@@ -1600,6 +1745,8 @@ class DiscordPyClient(discord.Client):
     ) -> None:
         """Send a Discord DM with mentions strictly disabled, raising DmSendError on failure."""
         _ = allowed_mentions
+        if self.user is None:
+            raise DmSendError(status=0)
         try:
             user = await self.fetch_user(int(user_id))
             await user.send(
@@ -1618,6 +1765,8 @@ class DiscordPyClient(discord.Client):
                 error_code=exc.code,
                 retry_after=retry_after,
             ) from None
+        except (aiohttp.ClientError, TimeoutError, OSError):
+            raise DmSendError(status=0) from None
 
     async def on_error(self, event_method: str, /, *args: object, **kwargs: object) -> None:
         """Log only event name and exception class name (never exception text or secrets)."""
@@ -1632,8 +1781,11 @@ class DiscordPyClient(discord.Client):
         self._gateway_connected = True
         logger.info("gateway_ready user_id=%s guilds=%d", self.watcher_user_id, len(self.guilds))
         if not self._ready_once and self._on_ready_callback is not None:
-            self._ready_once = True
-            await self._on_ready_callback(self)
+            try:
+                await self._on_ready_callback(self)
+                self._ready_once = True
+            except Exception as exc:
+                logger.error("on_ready_callback_failed error=%s", type(exc).__name__)
         if self.runtime is not None:
             for srv in self._config.servers:
                 await self.runtime.run_audit_catchup(srv.id)

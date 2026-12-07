@@ -341,6 +341,11 @@ class IncidentTracker:
         """Return currently posted (open or clearing) incidents."""
         return tuple(rec for rec in self._active.values() if rec.posted)
 
+    def is_incident_posted(self, key: IncidentKey) -> bool:
+        """Return True if `key` is currently an active posted (open or clearing) incident."""
+        rec = self._active.get(key)
+        return rec is not None and rec.posted
+
     def load_from_store(self, *, now: float, utc_now: dt.datetime) -> list[IncidentRecord]:
         """Load persisted open and clearing incidents after a restart without posting anything."""
         self._active.clear()

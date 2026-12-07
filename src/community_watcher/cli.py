@@ -91,6 +91,8 @@ logger = logging.getLogger(__name__)
 
 _STRIP_OUTER = " \t\r\n\ufeff"
 _DEFAULT_DISCORD_ENV = "DISCORD_TOKEN"
+GATEWAY_RETRY_INITIAL_SECONDS = 5.0
+GATEWAY_RETRY_MAX_SECONDS = 60.0
 _PERM_BITS: dict[str, int] = {
     "View Audit Log": VIEW_AUDIT_LOG_BIT,
     "View Channel": VIEW_CHANNEL_BIT,
@@ -123,6 +125,7 @@ class CliDeps:
     telegram_api_base: str | None = None
     client_factory: Callable[[AppConfig, Callable[[Any], Awaitable[None]]], Any] | None = None
     utc_clock: Callable[[], dt.datetime] | None = None
+    gateway_retry_delay_seconds: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -667,7 +670,9 @@ async def _cmd_check(
     if offline:
         for warn in warnings:
             print(f"WARNING: {warn.message}", file=stdout)
-        bot_count = sum(len(s.bots) for s in config.servers)
+        bot_count = (
+            sum(len(s.bots) for s in config.servers) if config.modules.bot_watch.enabled else 0
+        )
         print(
             f"OK (offline): {len(config.servers)} server(s), {bot_count} watched bot(s), "
             f"{len(config.alerts)} alert destination(s).",
@@ -786,7 +791,7 @@ async def _cmd_check(
             print(f"ERROR: {err_msg}", file=stderr)
         return EX_CONFIG
 
-    bot_count = sum(len(s.bots) for s in config.servers)
+    bot_count = sum(len(s.bots) for s in config.servers) if config.modules.bot_watch.enabled else 0
     channel_count = (
         sum(g.watched_channel_count for g in report.guilds if g.present) if needs_channels else 0
     )
@@ -1115,69 +1120,87 @@ async def _cmd_run(
         )
 
         carried_over: list[str] = []
+        startup_notice_sent = False
+        gateway_retry_attempt = 0
 
         async def _on_ready(ready_client: Any) -> None:
-            overrides = deps.webhook_endpoint_overrides or {}
+            nonlocal startup_notice_sent, gateway_retry_attempt
+            gateway_retry_attempt = 0
+            if not startup_notice_sent:
+                overrides = deps.webhook_endpoint_overrides or {}
 
-            async def _fetch_wh_guild(dest: DiscordWebhookAlertConfig) -> str | None:
-                return await fetch_discord_webhook_guild_id(
-                    dest,
-                    session=active_session,
-                    endpoint_override=overrides.get(dest.name),
+                async def _fetch_wh_guild(dest: DiscordWebhookAlertConfig) -> str | None:
+                    return await fetch_discord_webhook_guild_id(
+                        dest,
+                        session=active_session,
+                        endpoint_override=overrides.get(dest.name),
+                    )
+
+                async def _shared_guilds(uid: str) -> set[str]:
+                    fn = getattr(ready_client, "shared_guild_ids_for_user", None)
+                    if fn is None:
+                        return set()
+                    return cast(set[str], await fn(uid))
+
+                try:
+                    live_warns = await collect_live_startup_warnings(
+                        config,
+                        fetch_webhook_guild_id=_fetch_wh_guild,
+                        shared_guild_ids_for_user=_shared_guilds,
+                    )
+                    for warn in live_warns:
+                        logger.warning(
+                            "startup_warning code=%s message=%s", warn.code, warn.message
+                        )
+                except Exception as exc:
+                    logger.warning("startup_warnings_failed error=%s", type(exc).__name__)
+
+                bot_count = (
+                    sum(len(s.bots) for s in config.servers)
+                    if config.modules.bot_watch.enabled
+                    else 0
                 )
-
-            async def _shared_guilds(uid: str) -> set[str]:
-                fn = getattr(ready_client, "shared_guild_ids_for_user", None)
-                if fn is None:
-                    return set()
-                return cast(set[str], await fn(uid))
-
-            live_warns = await collect_live_startup_warnings(
-                config,
-                fetch_webhook_guild_id=_fetch_wh_guild,
-                shared_guild_ids_for_user=_shared_guilds,
-            )
-            for warn in live_warns:
-                logger.warning("startup_warning code=%s message=%s", warn.code, warn.message)
-
-            bot_count = sum(len(s.bots) for s in config.servers)
-            channel_count = 0
-            if config.modules.channel_watch:
-                for srv in config.servers:
-                    snap = ready_client.get_guild(srv.id)
-                    if snap is not None and snap.available:
-                        everyone_perms = snap.role_permissions.get(snap.everyone_role_id, 0)
-                        member_role_perms = (
-                            snap.role_permissions.get(srv.channels.member_role)
-                            if srv.channels.member_role is not None
-                            else None
-                        )
-                        ch_res = compute_watched_channels(
-                            snap.channels,
-                            everyone_role_id=snap.everyone_role_id,
-                            everyone_permissions=everyone_perms,
-                            member_role_permissions=member_role_perms,
-                            config=srv.channels,
-                        )
-                        channel_count += len(ch_res.watched)
-            notice = build_startup_notice(
-                bot_count=bot_count,
-                channel_count=channel_count,
-                server_count=len(config.servers),
-                carried_over=carried_over,
-            )
-            logger.info("startup_notice title=%s", notice.title)
-            active_delivery.enqueue(notice)
+                channel_count = 0
+                if config.modules.channel_watch:
+                    for srv in config.servers:
+                        snap = ready_client.get_guild(srv.id)
+                        if snap is not None and snap.available:
+                            everyone_perms = snap.role_permissions.get(snap.everyone_role_id, 0)
+                            member_role_perms = (
+                                snap.role_permissions.get(srv.channels.member_role)
+                                if srv.channels.member_role is not None
+                                else None
+                            )
+                            ch_res = compute_watched_channels(
+                                snap.channels,
+                                everyone_role_id=snap.everyone_role_id,
+                                everyone_permissions=everyone_perms,
+                                member_role_permissions=member_role_perms,
+                                config=srv.channels,
+                            )
+                            channel_count += len(ch_res.watched)
+                notice = build_startup_notice(
+                    bot_count=bot_count,
+                    channel_count=channel_count,
+                    server_count=len(config.servers),
+                    carried_over=carried_over,
+                )
+                logger.info("startup_notice title=%s", notice.title)
+                active_delivery.enqueue(notice)
+                startup_notice_sent = True
             # DiscordPyClient.on_ready triggers the poll right after audit catch-up;
             # fake test clients invoke _on_ready directly so wake the poll loop here too.
             if runtime is not None and not isinstance(ready_client, DiscordPyClient):
                 runtime.trigger_poll()
 
-        client = (
-            deps.client_factory(config, _on_ready)
-            if deps.client_factory is not None
-            else DiscordPyClient(config=config, on_ready_callback=_on_ready)
-        )
+        def _create_client() -> Any:
+            return (
+                deps.client_factory(config, _on_ready)
+                if deps.client_factory is not None
+                else DiscordPyClient(config=config, on_ready_callback=_on_ready)
+            )
+
+        client = _create_client()
         if hasattr(client, "send_dm"):
             active_delivery.set_dm_transport(client.send_dm)
 
@@ -1211,9 +1234,64 @@ async def _cmd_run(
             logger.info("shutdown_complete")
             return 0
         runtime.start_poll_loop()
+
+        async def _run_gateway_supervisor() -> None:
+            nonlocal client, gateway_retry_attempt
+            token_val = config.discord_token.get_secret_value()
+            first = True
+            while not shutdown_requested:
+                if not first:
+                    client = _create_client()
+                    client.runtime = runtime
+                    runtime.set_backend(client)
+                    if hasattr(client, "send_dm"):
+                        active_delivery.set_dm_transport(client.send_dm)
+                first = False
+                try:
+                    await client.start(token_val)
+                    if shutdown_requested:
+                        return
+                    logger.warning("gateway_exited_unexpectedly")
+                except (asyncio.CancelledError, KeyboardInterrupt):
+                    raise
+                except Exception as exc:
+                    if _resolve_fatal_reason(exc) is not None:
+                        raise
+                    delay = (
+                        deps.gateway_retry_delay_seconds
+                        if deps.gateway_retry_delay_seconds is not None
+                        else min(
+                            GATEWAY_RETRY_INITIAL_SECONDS * (2 ** min(gateway_retry_attempt, 6)),
+                            GATEWAY_RETRY_MAX_SECONDS,
+                        )
+                    )
+                    gateway_retry_attempt += 1
+                    logger.warning(
+                        "gateway_start_retry attempt=%d error=%s backoff=%.1fs",
+                        gateway_retry_attempt,
+                        type(exc).__name__,
+                        delay,
+                    )
+                    with contextlib.suppress(Exception):
+                        await client.close()
+                    await asyncio.sleep(delay)
+                    continue
+                delay = (
+                    deps.gateway_retry_delay_seconds
+                    if deps.gateway_retry_delay_seconds is not None
+                    else min(
+                        GATEWAY_RETRY_INITIAL_SECONDS * (2 ** min(gateway_retry_attempt, 6)),
+                        GATEWAY_RETRY_MAX_SECONDS,
+                    )
+                )
+                gateway_retry_attempt += 1
+                with contextlib.suppress(Exception):
+                    await client.close()
+                await asyncio.sleep(delay)
+
         client_task = asyncio.create_task(
-            client.start(config.discord_token.get_secret_value()),
-            name="discord-gateway-client",
+            _run_gateway_supervisor(),
+            name="discord-gateway-supervisor",
         )
         if shutdown_requested:
             client_task.cancel()

@@ -288,15 +288,24 @@ def _require_snowflake(value: object, field: str) -> str:
     return value
 
 
+_URL_FORBIDDEN_CHARS = frozenset("<>|\"'()`{}\\")
+
+
 def _has_control_or_space(value: str) -> bool:
     return any(
         ch.isspace() or ch == "\ufeff" or ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in value
     )
 
 
-def _validate_https_url(value: str, field: str) -> None:
-    if not value or _has_control_or_space(value):
-        raise ConfigError(f"{field}: must be a valid https:// URL without whitespace/control chars")
+def _validate_https_url(value: str, field: str, *, forbid_link_chars: bool = False) -> None:
+    if (
+        not value
+        or _has_control_or_space(value)
+        or (forbid_link_chars and any(ch in _URL_FORBIDDEN_CHARS for ch in value))
+    ):
+        raise ConfigError(
+            f"{field}: must be a valid https:// URL without whitespace or disallowed characters"
+        )
     try:
         parsed = urlparse(value)
         port = parsed.port
@@ -434,7 +443,9 @@ def _parse_custom_bots(raw: object) -> dict[str, CustomBotConfig]:
         if status_raw is not None:
             if not isinstance(status_raw, str):
                 raise ConfigError(f"custom_bots.{bot_id}.status_page: must be an https:// URL")
-            _validate_https_url(status_raw, f"custom_bots.{bot_id}.status_page")
+            _validate_https_url(
+                status_raw, f"custom_bots.{bot_id}.status_page", forbid_link_chars=True
+            )
             status_page = status_raw
         result[bot_id] = CustomBotConfig(user_id=bot_id, name=name, status_page=status_page)
     return result
