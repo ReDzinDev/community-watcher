@@ -770,3 +770,48 @@ def load_config(path: Path, *, env: Mapping[str, str] | None = None) -> AppConfi
     except (OSError, UnicodeDecodeError) as exc:
         raise ConfigError(f"config: unable to read {path}: {type(exc).__name__}") from exc
     return load_config_from_text(text, env=env)
+
+
+def load_modules_from_text(text: str) -> ModulesConfig:
+    """Parse and validate only the `modules` section (no environment secrets required)."""
+    try:
+        raw: object = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"config: invalid YAML ({type(exc).__name__})") from exc
+    if not isinstance(raw, Mapping):
+        raise ConfigError("config: root document must be a YAML mapping")
+    root = cast(Mapping[object, object], raw)
+    _check_allowed_keys(root, _TOP_LEVEL_KEYS, "config")
+    return _parse_modules(root.get("modules"))
+
+
+def load_modules(path: Path) -> ModulesConfig:
+    """Load and validate only the `modules` section from a YAML file path."""
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"config: unable to read {path}: {type(exc).__name__}") from exc
+    return load_modules_from_text(text)
+
+
+def extract_telegram_token_env(path: Path) -> str | None:
+    """Read the first configured Telegram `token_env` from YAML without resolving secrets."""
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+        raw: object = yaml.safe_load(text)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return None
+    if not isinstance(raw, Mapping):
+        return None
+    alerts_raw = cast(Mapping[object, object], raw).get("alerts")
+    if not isinstance(alerts_raw, list):
+        return None
+    for item in cast(list[object], alerts_raw):
+        if not isinstance(item, Mapping):
+            continue
+        entry = cast(Mapping[object, object], item)
+        if entry.get("type") == "telegram":
+            token_env = entry.get("token_env")
+            if isinstance(token_env, str) and ENV_NAME_RE.fullmatch(token_env):
+                return token_env
+    return None

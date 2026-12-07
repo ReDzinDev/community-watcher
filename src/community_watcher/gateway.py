@@ -19,6 +19,8 @@ import discord
 from community_watcher.alerts.model import Alert, AlertLink
 from community_watcher.config import (
     AppConfig,
+    ChannelWatchConfig,
+    DiscordDmAlertConfig,
     ModulesConfig,
     ServerConfig,
     Severity,
@@ -51,6 +53,8 @@ from community_watcher.core.incidents import (
 )
 from community_watcher.delivery.base import HTTP_TIMEOUT_SECONDS, MAX_RESPONSE_BYTES, read_capped
 from community_watcher.delivery.discord_dm import DmSendError
+from community_watcher.health import EX_CONFIG as EX_CONFIG
+from community_watcher.presets import load_presets, preset_by_user_id
 from community_watcher.store import Store
 
 logger = logging.getLogger(__name__)
@@ -58,13 +62,13 @@ logger = logging.getLogger(__name__)
 DISCORD_EPOCH_MS = 1_420_070_400_000
 DISCORD_STATUS_URL = "https://discordstatus.com"
 POLL_INTERVAL_SECONDS = 120.0
+STARTUP_POLL_GRACE_SECONDS = 15.0
 AUDIT_CATCHUP_LIMIT = 500
 AUDIT_FIRST_START_LOOKBACK = dt.timedelta(minutes=10)
 AUDIT_REMOVAL_SEARCH_LIMIT = 50
 BOT_ADD_SETTLE_SECONDS = 5.0
 QUERY_MEMBERS_BATCH_SIZE = 100
 SEEN_AUDIT_IDS_MAX = 2_000
-EX_CONFIG = 78
 
 UNUSUAL_SENDER_NOTE = (
     "Usual senders are this channel's posters over the last 6 months. "
@@ -387,6 +391,7 @@ class WatcherRuntime:
         on_poll_complete: Callable[[], Awaitable[None]] | None = None,
         settle_delay_seconds: float = BOT_ADD_SETTLE_SECONDS,
         poll_interval_seconds: float = POLL_INTERVAL_SECONDS,
+        startup_grace_seconds: float = STARTUP_POLL_GRACE_SECONDS,
     ) -> None:
         self._config = config
         self._store = store
@@ -398,6 +403,7 @@ class WatcherRuntime:
         self._on_poll_complete = on_poll_complete
         self._settle_delay_seconds = settle_delay_seconds
         self._poll_interval_seconds = poll_interval_seconds
+        self._startup_grace_seconds = startup_grace_seconds
 
         self._servers_by_id: dict[str, ServerConfig] = {s.id: s for s in config.servers}
         self._tracker = IncidentTracker(
@@ -418,6 +424,7 @@ class WatcherRuntime:
         self._live_bot_removed_gen: dict[tuple[str, str], int] = {}
         self._poll_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
+        self._poll_wake = asyncio.Event()
 
     @property
     def tracker(self) -> IncidentTracker:
@@ -450,6 +457,10 @@ class WatcherRuntime:
             for rec in carried
         ]
 
+    def trigger_poll(self) -> None:
+        """Wake the poll loop immediately (e.g. right after initial gateway ready)."""
+        self._poll_wake.set()
+
     def start_poll_loop(self) -> None:
         """Start the independent 2-minute poll loop (runs whether connected or not)."""
         if self._poll_task is not None and not self._poll_task.done():
@@ -460,26 +471,48 @@ class WatcherRuntime:
     async def stop_poll_loop(self) -> None:
         """Stop the poll loop cleanly."""
         self._stop_event.set()
+        self._poll_wake.set()
         if self._poll_task is not None:
             self._poll_task.cancel()
             await asyncio.gather(self._poll_task, return_exceptions=True)
             self._poll_task = None
 
+    async def _wait_poll_interval(self, seconds: float) -> None:
+        if seconds <= 0 or self._stop_event.is_set() or self._poll_wake.is_set():
+            return
+        wait_stop = asyncio.create_task(self._stop_event.wait())
+        wait_wake = asyncio.create_task(self._poll_wake.wait())
+        try:
+            await asyncio.wait(
+                {wait_stop, wait_wake},
+                timeout=seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for t in (wait_stop, wait_wake):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(wait_stop, wait_wake, return_exceptions=True)
+
     async def _poll_loop(self) -> None:
+        # Brief grace before poll #1 so normal startup connects via on_ready first
+        # and fatal auth/intent errors exit without pinging heartbeat.
+        if (
+            self._startup_grace_seconds > 0
+            and not self._backend.is_connected()
+            and not self._poll_wake.is_set()
+        ):
+            await self._wait_poll_interval(self._startup_grace_seconds)
+
         while not self._stop_event.is_set():
+            self._poll_wake.clear()
             try:
                 await self.run_poll()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.error("poll_loop error=%s", type(exc).__name__)
-            try:
-                await asyncio.wait_for(
-                    self._stop_event.wait(),
-                    timeout=self._poll_interval_seconds,
-                )
-            except TimeoutError:
-                continue
+            await self._wait_poll_interval(self._poll_interval_seconds)
 
     def _bot_config(self, server_id: str, bot_id: str) -> WatchedBotConfig | None:
         srv = self._servers_by_id.get(server_id)
@@ -1321,6 +1354,40 @@ def convert_member_details(member: discord.Member) -> MemberDetails:
     )
 
 
+def _convert_channel_snapshots(
+    guild_id: str,
+    raw_channels: Sequence[discord.abc.GuildChannel],
+) -> tuple[ChannelSnapshot, ...]:
+    channels: list[ChannelSnapshot] = []
+    for ch in raw_channels:
+        overwrites: list[PermissionOverwrite] = []
+        for target, ow in ch.overwrites.items():
+            allow, deny = ow.pair()
+            is_role = isinstance(target, discord.Role) or (
+                isinstance(target, discord.Object) and target.type is discord.Role
+            )
+            overwrites.append(
+                PermissionOverwrite(
+                    target_id=str(target.id),
+                    target_type="role" if is_role else "member",
+                    allow=allow.value,
+                    deny=deny.value,
+                )
+            )
+        last_msg_raw = getattr(ch, "last_message_id", None)
+        channels.append(
+            ChannelSnapshot(
+                channel_id=str(ch.id),
+                server_id=guild_id,
+                name=ch.name,
+                kind=_map_channel_kind(ch),
+                overwrites=tuple(overwrites),
+                last_message_id=None if last_msg_raw is None else str(last_msg_raw),
+            )
+        )
+    return tuple(channels)
+
+
 class DiscordPyClient(discord.Client):
     """Thin discord.py gateway adapter implementing DiscordBackend (no member-list chunking)."""
 
@@ -1356,41 +1423,35 @@ class DiscordPyClient(discord.Client):
         if guild is None:
             return None
         role_perms = {str(r.id): r.permissions.value for r in guild.roles}
-        channels: list[ChannelSnapshot] = []
-        for ch in guild.channels:
-            overwrites: list[PermissionOverwrite] = []
-            for target, ow in ch.overwrites.items():
-                allow, deny = ow.pair()
-                is_role = isinstance(target, discord.Role) or (
-                    isinstance(target, discord.Object) and target.type is discord.Role
-                )
-                overwrites.append(
-                    PermissionOverwrite(
-                        target_id=str(target.id),
-                        target_type="role" if is_role else "member",
-                        allow=allow.value,
-                        deny=deny.value,
-                    )
-                )
-            last_msg_raw = getattr(ch, "last_message_id", None)
-            channels.append(
-                ChannelSnapshot(
-                    channel_id=str(ch.id),
-                    server_id=str(guild.id),
-                    name=ch.name,
-                    kind=_map_channel_kind(ch),
-                    overwrites=tuple(overwrites),
-                    last_message_id=None if last_msg_raw is None else str(last_msg_raw),
-                )
-            )
         return GuildSnapshot(
             guild_id=str(guild.id),
             name=guild.name,
             available=not guild.unavailable,
             everyone_role_id=str(guild.default_role.id),
             role_permissions=role_perms,
-            channels=tuple(channels),
+            channels=_convert_channel_snapshots(str(guild.id), guild.channels),
         )
+
+    async def shared_guild_ids_for_user(self, user_id: str) -> set[str]:
+        """Return cached guild IDs where `user_id` is a member (for DM startup warnings)."""
+        shared: set[str] = set()
+        uid = int(user_id)
+        for guild in self.guilds:
+            if guild.unavailable:
+                continue
+            try:
+                await guild.fetch_member(uid)
+            except (discord.NotFound, discord.Forbidden):
+                continue
+            except discord.HTTPException as exc:
+                logger.warning(
+                    "dm_shared_guild_check server=%s status=%d",
+                    guild.id,
+                    exc.status,
+                )
+                continue
+            shared.add(str(guild.id))
+        return shared
 
     async def fetch_self_member(self, server_id: str) -> SelfMemberSnapshot:
         guild = super().get_guild(int(server_id))
@@ -1576,6 +1637,7 @@ class DiscordPyClient(discord.Client):
         if self.runtime is not None:
             for srv in self._config.servers:
                 await self.runtime.run_audit_catchup(srv.id)
+            self.runtime.trigger_poll()
 
     async def on_resumed(self) -> None:
         self._gateway_connected = True
@@ -1583,6 +1645,7 @@ class DiscordPyClient(discord.Client):
         if self.runtime is not None:
             for srv in self._config.servers:
                 await self.runtime.run_audit_catchup(srv.id)
+            self.runtime.trigger_poll()
 
     async def on_disconnect(self) -> None:
         self._gateway_connected = False
@@ -1644,3 +1707,409 @@ def map_discord_fatal_error(exc: BaseException) -> str | None:
         if exc.code == 4014:
             return "privileged_intent_refused"
     return None
+
+
+class DiscordAuthError(RuntimeError):
+    """Raised when Discord rejects the configured bot token during REST commands."""
+
+
+@dataclass(frozen=True, slots=True)
+class BotAccountStatus:
+    """REST verification result for a configured watched bot user ID."""
+
+    user_id: str
+    found: bool
+    is_bot: bool
+    username: str = ""
+    check_error: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class GuildCheckInfo:
+    """REST permission and channel readiness check for one configured server."""
+
+    guild_id: str
+    name: str
+    present: bool
+    has_audit_log: bool
+    unreadable_channels: tuple[tuple[str, str], ...]
+    watched_channel_count: int
+    invalid_included_channels: tuple[str, ...] = ()
+    error: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class LiveCheckReport:
+    """Aggregate Discord REST inspection result used by `community-watcher check`."""
+
+    application_id: str
+    presence_intent_enabled: bool
+    guilds: tuple[GuildCheckInfo, ...]
+    watched_bots: tuple[BotAccountStatus, ...]
+    shared_guilds_by_user: dict[str, set[str]]
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveredBot:
+    """Bot found in a Discord server during `discover`."""
+
+    user_id: str
+    name: str
+    preset_key: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveredGuild:
+    """Guild metadata, bots, and automatic watched channels found during `discover`."""
+
+    guild_id: str
+    name: str
+    owner_id: str | None
+    preset_bots: tuple[DiscoveredBot, ...]
+    other_bots: tuple[DiscoveredBot, ...]
+    auto_channels: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveryReport:
+    """Aggregate REST discovery result used by `community-watcher discover`."""
+
+    application_id: str
+    owner_id: str | None
+    guilds: tuple[DiscoveredGuild, ...]
+
+
+async def _login_rest_client(token: str) -> discord.Client:
+    """Log into Discord REST only (no gateway connection, Intents.none())."""
+    client = discord.Client(
+        intents=discord.Intents.none(),
+        member_cache_flags=discord.MemberCacheFlags.none(),
+        chunk_guilds_at_startup=False,
+        max_messages=None,
+    )
+    try:
+        await client.login(token)
+    except discord.LoginFailure:
+        await client.close()
+        raise DiscordAuthError("Discord rejected the configured bot token") from None
+    except discord.HTTPException as exc:
+        await client.close()
+        if exc.status == 401:
+            raise DiscordAuthError("Discord rejected the configured bot token") from None
+        raise RuntimeError(f"Discord API error (HTTP {exc.status})") from None
+    except Exception as exc:
+        await client.close()
+        raise RuntimeError(f"Discord REST connection failed ({type(exc).__name__})") from None
+    return client
+
+
+async def inspect_live_check(config: AppConfig) -> LiveCheckReport:
+    """Inspect intents, per-server permissions, watched bots, and DM guilds over Discord REST."""
+    client = await _login_rest_client(config.discord_token.get_secret_value())
+    try:
+        app_info = await client.application_info()
+        presence_enabled = bool(
+            app_info.flags.gateway_presence or app_info.flags.gateway_presence_limited
+        )
+        watcher_uid = client.user.id if client.user is not None else 0
+
+        bot_guilds: list[discord.Guild] = [g async for g in client.fetch_guilds(limit=None)]
+        bot_guild_map: dict[str, discord.Guild] = {str(g.id): g for g in bot_guilds}
+
+        guild_reports: list[GuildCheckInfo] = []
+        for srv in config.servers:
+            if srv.id not in bot_guild_map:
+                guild_reports.append(
+                    GuildCheckInfo(
+                        guild_id=srv.id,
+                        name=srv.id,
+                        present=False,
+                        has_audit_log=False,
+                        unreadable_channels=(),
+                        watched_channel_count=0,
+                        error="watcher bot is not in this server",
+                    )
+                )
+                continue
+            try:
+                full_guild = await client.fetch_guild(int(srv.id))
+                raw_channels = (
+                    await full_guild.fetch_channels() if config.modules.channel_watch else ()
+                )
+                me = await full_guild.fetch_member(watcher_uid)
+            except discord.HTTPException as exc:
+                guild_reports.append(
+                    GuildCheckInfo(
+                        guild_id=srv.id,
+                        name=bot_guild_map[srv.id].name,
+                        present=False,
+                        has_audit_log=False,
+                        unreadable_channels=(),
+                        watched_channel_count=0,
+                        error=f"Discord API error (HTTP {exc.status})",
+                    )
+                )
+                continue
+
+            everyone_id = str(full_guild.id)
+            role_perms = {str(r.id): r.permissions.value for r in full_guild.roles}
+            watcher_roles = _extract_raw_role_ids(me, everyone_id)
+            is_owner = full_guild.owner_id == me.id
+            has_audit = watcher_has_audit_log(
+                role_permissions=role_perms,
+                everyone_role_id=everyone_id,
+                watcher_role_ids=watcher_roles,
+                is_owner=is_owner,
+            )
+            unreadable: tuple[tuple[str, str], ...] = ()
+            invalid_included: tuple[str, ...] = ()
+            watched_channel_count = 0
+            if config.modules.channel_watch:
+                ch_snaps = _convert_channel_snapshots(everyone_id, raw_channels)
+                everyone_perms = role_perms.get(everyone_id, 0)
+                member_role_perms = (
+                    role_perms.get(srv.channels.member_role)
+                    if srv.channels.member_role is not None
+                    else None
+                )
+                watched_res = compute_watched_channels(
+                    ch_snaps,
+                    everyone_role_id=everyone_id,
+                    everyone_permissions=everyone_perms,
+                    member_role_permissions=member_role_perms,
+                    config=srv.channels,
+                )
+                watched_chs = watched_res.watched
+                invalid_included = watched_res.invalid_included
+                watched_channel_count = len(watched_chs)
+                unreadable = tuple(
+                    (ch.channel_id, ch.name)
+                    for ch in watched_chs
+                    if not watcher_can_read_channel(
+                        ch,
+                        role_permissions=role_perms,
+                        everyone_role_id=everyone_id,
+                        watcher_user_id=str(me.id),
+                        watcher_role_ids=watcher_roles,
+                        is_owner=is_owner,
+                    )
+                )
+            guild_reports.append(
+                GuildCheckInfo(
+                    guild_id=srv.id,
+                    name=full_guild.name,
+                    present=True,
+                    has_audit_log=has_audit,
+                    unreadable_channels=unreadable,
+                    watched_channel_count=watched_channel_count,
+                    invalid_included_channels=invalid_included,
+                )
+            )
+
+        watched_bot_statuses: list[BotAccountStatus] = []
+        seen_bot_ids: set[str] = set()
+        for srv in config.servers:
+            for bot in srv.bots:
+                if bot.user_id in seen_bot_ids:
+                    continue
+                seen_bot_ids.add(bot.user_id)
+                try:
+                    user = await client.fetch_user(int(bot.user_id))
+                except discord.NotFound:
+                    watched_bot_statuses.append(
+                        BotAccountStatus(user_id=bot.user_id, found=False, is_bot=False)
+                    )
+                except discord.HTTPException as exc:
+                    watched_bot_statuses.append(
+                        BotAccountStatus(
+                            user_id=bot.user_id,
+                            found=False,
+                            is_bot=False,
+                            check_error=f"HTTP {exc.status}",
+                        )
+                    )
+                else:
+                    watched_bot_statuses.append(
+                        BotAccountStatus(
+                            user_id=bot.user_id,
+                            found=True,
+                            is_bot=bool(user.bot),
+                            username=user.name,
+                        )
+                    )
+
+        watched_ids = {s.id for s in config.servers}
+        dm_users: list[str] = []
+        seen_dm_users: set[str] = set()
+        for dest in config.alerts:
+            if isinstance(dest, DiscordDmAlertConfig):
+                for uid in dest.users:
+                    if uid not in seen_dm_users:
+                        seen_dm_users.add(uid)
+                        dm_users.append(uid)
+
+        # Check unwatched guilds first so we stop as soon as a safe shared guild is confirmed.
+        ordered_guilds = sorted(bot_guilds, key=lambda g: str(g.id) in watched_ids)
+        shared_by_user: dict[str, set[str]] = {}
+        for uid in dm_users:
+            shared: set[str] = set()
+            for guild in ordered_guilds:
+                try:
+                    await guild.fetch_member(int(uid))
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    continue
+                gid = str(guild.id)
+                shared.add(gid)
+                if gid not in watched_ids:
+                    break
+            shared_by_user[uid] = shared
+
+        return LiveCheckReport(
+            application_id=str(app_info.id),
+            presence_intent_enabled=presence_enabled,
+            guilds=tuple(guild_reports),
+            watched_bots=tuple(watched_bot_statuses),
+            shared_guilds_by_user=shared_by_user,
+        )
+    finally:
+        await client.close()
+
+
+async def inspect_for_discover(token: str) -> DiscoveryReport:
+    """Discover servers, preset/other bots, and automatic channels over REST (no Members intent)."""
+    client = await _login_rest_client(token)
+    try:
+        app_info = await client.application_info()
+        team = getattr(app_info, "team", None)
+        team_owner_id = getattr(team, "owner_id", None) if team is not None else None
+        raw_owner = getattr(app_info, "owner", None)
+        if team_owner_id is not None:
+            app_owner_id: str | None = str(team_owner_id)
+        elif raw_owner is not None:
+            app_owner_id = str(raw_owner.id)
+        else:
+            app_owner_id = None
+        watcher_uid = str(client.user.id) if client.user is not None else ""
+        presets = load_presets()
+        preset_ids = [p.user_id for p in presets.values()]
+
+        discovered_guilds: list[DiscoveredGuild] = []
+        async for partial_guild in client.fetch_guilds(limit=None):
+            try:
+                full_guild = await client.fetch_guild(partial_guild.id)
+                raw_channels = await full_guild.fetch_channels()
+            except discord.HTTPException as exc:
+                logger.warning(
+                    "discover_guild_failed server=%s status=%d", partial_guild.id, exc.status
+                )
+                continue
+
+            guild_id = str(full_guild.id)
+            candidate_ids: set[str] = set(preset_ids)
+            for role in full_guild.roles:
+                tags = role.tags
+                if tags is not None and tags.bot_id is not None:
+                    candidate_ids.add(str(tags.bot_id))
+            candidate_ids.discard(watcher_uid)
+
+            found_presets: list[DiscoveredBot] = []
+            found_others: list[DiscoveredBot] = []
+            for cid in sorted(candidate_ids):
+                try:
+                    member = await full_guild.fetch_member(int(cid))
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    continue
+                if not member.bot:
+                    continue
+                preset = preset_by_user_id(cid)
+                if preset is not None:
+                    found_presets.append(
+                        DiscoveredBot(user_id=cid, name=preset.name, preset_key=preset.key)
+                    )
+                else:
+                    display = member.display_name or member.name or f"Bot {cid}"
+                    found_others.append(DiscoveredBot(user_id=cid, name=display, preset_key=None))
+
+            found_presets.sort(key=lambda b: b.preset_key or b.user_id)
+            found_others.sort(key=lambda b: b.user_id)
+
+            ch_snaps = _convert_channel_snapshots(guild_id, raw_channels)
+            role_perms = {str(r.id): r.permissions.value for r in full_guild.roles}
+            auto_res = compute_watched_channels(
+                ch_snaps,
+                everyone_role_id=guild_id,
+                everyone_permissions=role_perms.get(guild_id, 0),
+                member_role_permissions=None,
+                config=ChannelWatchConfig(auto=True),
+            )
+            auto_pairs: tuple[tuple[str, str], ...] = tuple(
+                sorted(
+                    ((ch.channel_id, ch.name) for ch in auto_res.watched),
+                    key=lambda pair: (pair[1], pair[0]),
+                )
+            )
+            owner_id = str(full_guild.owner_id) if full_guild.owner_id is not None else None
+            discovered_guilds.append(
+                DiscoveredGuild(
+                    guild_id=guild_id,
+                    name=full_guild.name,
+                    owner_id=owner_id,
+                    preset_bots=tuple(found_presets),
+                    other_bots=tuple(found_others),
+                    auto_channels=auto_pairs,
+                )
+            )
+
+        discovered_guilds.sort(key=lambda g: g.guild_id)
+        return DiscoveryReport(
+            application_id=str(app_info.id),
+            owner_id=app_owner_id,
+            guilds=tuple(discovered_guilds),
+        )
+    finally:
+        await client.close()
+
+
+class RestDmTransport:
+    """REST-only Discord DM sender context manager (used by `test-alerts` without gateway)."""
+
+    def __init__(self, token: str) -> None:
+        self._token = token
+        self._client: discord.Client | None = None
+
+    async def __aenter__(self) -> RestDmTransport:
+        self._client = await _login_rest_client(self._token)
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        if self._client is not None:
+            await self._client.close()
+            self._client = None
+
+    async def send_dm(
+        self,
+        user_id: str,
+        content: str,
+        allowed_mentions: dict[str, list[str]],
+    ) -> None:
+        _ = allowed_mentions
+        if self._client is None:
+            raise DmSendError(status=0)
+        try:
+            user = await self._client.fetch_user(int(user_id))
+            await user.send(
+                content=content,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.RateLimited as exc:
+            raise DmSendError(status=429, retry_after=float(exc.retry_after)) from None
+        except discord.HTTPException as exc:
+            retry_after: float | None = None
+            raw_ra = getattr(exc, "retry_after", None)
+            if isinstance(raw_ra, (int, float)):
+                retry_after = float(raw_ra)
+            raise DmSendError(
+                status=exc.status,
+                error_code=exc.code,
+                retry_after=retry_after,
+            ) from None

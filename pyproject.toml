@@ -25,6 +25,9 @@ dev = [
     "types-PyYAML>=6.0.12.20240917",
 ]
 
+[project.scripts]
+community-watcher = "community_watcher.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

@@ -107,6 +107,7 @@ class _DestinationState:
     sender: DestinationSender
     wakeup: asyncio.Event = field(default_factory=asyncio.Event)
     failing: bool = False
+    ever_failed: bool = False
     busy: bool = False
     task: asyncio.Task[None] | None = None
 
@@ -171,6 +172,11 @@ class DeliveryManager:
         st = self._states.get(name)
         return False if st is None else st.failing
 
+    def destination_had_failure(self, name: str) -> bool:
+        """Return True if destination `name` was disabled, refused, or stalled during this run."""
+        st = self._states.get(name)
+        return False if st is None else (st.failing or st.ever_failed)
+
     def all_destinations_failing(self) -> bool:
         """Return True when every configured destination is currently failing (or disabled)."""
         if not self._states:
@@ -218,6 +224,7 @@ class DeliveryManager:
 
     def _notify_cant_deliver(self, dest_name: str) -> None:
         st = self._states[dest_name]
+        st.ever_failed = True
         if st.failing:
             return
         st.failing = True
@@ -258,6 +265,7 @@ class DeliveryManager:
         for name, st in self._states.items():
             if not st.sender.is_enabled:
                 st.failing = True
+                st.ever_failed = True
                 reason = st.sender.startup_disabled_reason or f"{name} destination not started"
                 logger.error("delivery destination=%s error=StartupDisabled", name)
                 self.enqueue(
