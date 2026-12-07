@@ -430,4 +430,6 @@ It has no HTTP entry point (condition 1). It isn't multi-tenant while each owner
 ## Changes during build
 
 - **Runtime dependencies (Task 1, 2026-12-07):** Explicitly declare `aiohttp>=3.9.0,<4.0` (already a transitive dependency of `discord.py`) in `pyproject.toml` for direct outbound HTTP calls (Slack, Telegram, Discord webhooks, status pages, heartbeat), and pin `discord.py>=2.4.0,<3.0` for `Message.interaction_metadata`.
+- **Discord bot token env var & destination names (Task 3, 2026-12-07):** Added optional top-level `discord_token_env` (default `DISCORD_TOKEN`) so the bot token env var is explicit and configurable. Destinations that omit `name` receive a deterministic unique default name (`<type>`, or `<type>-<index>` when multiple destinations share a type), and duplicate destination names are rejected. `discord_webhook` accepts optional `mention_users` alongside `mention_role`.
+
 

@@ -1,0 +1,48 @@
+# Example community-watcher configuration.
+# Safe to commit: all secrets are referenced by environment variable name only.
+
+discord_token_env: DISCORD_TOKEN
+
+modules:
+  bot_watch:
+    offline: true
+    offline_after: 10m
+  bot_added: true
+  channel_watch: true
+
+custom_bots:
+  "123456789012345678":
+    name: "Our Mod Bot"
+    status_page: "https://status.example.com"
+
+servers:
+  - id: "111111111111111111"
+    bots:
+      - wick-premium
+      - beemo
+      - "123456789012345678"
+    channels:
+      auto: true
+      member_role: null
+      include: []
+      exclude: []
+
+alerts:
+  - type: slack
+    name: staff-slack
+    webhook_env: SLACK_WEBHOOK_URL
+    mention: "<!here>"
+    min_severity: low
+  - type: telegram
+    token_env: TELEGRAM_BOT_TOKEN
+    chat_id: "-1001234567890"
+    mention: "@oncall"
+  - type: discord_webhook
+    url_env: DISCORD_ALERT_WEBHOOK
+    mention_role: "222222222222222222"
+  - type: discord_dm
+    users:
+      - "333333333333333333"
+    min_severity: medium
+
+heartbeat_url_env: HEARTBEAT_URL
