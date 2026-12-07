@@ -1,0 +1,13 @@
+{
+  "tier": "full",
+  "kind": "discord-bot",
+  "stack": "python",
+  "why": "Self-hosted Discord security watcher, no HTTP entry point. Full because it stores Discord user IDs and alert text in SQLite, and ships as a published container image with database migrations that cannot be pulled back within an hour.",
+  "full_conditions_met": [
+    "2: keeps other people's personal data in its own storage (docs/specs/2026-12-07-community-watcher-design.md, section 8: usual_senders and outbox tables)",
+    "5: a bad release cannot be undone within an hour (same spec, section 12: GHCR image and SQLite migrations on users' machines)"
+  ],
+  "escalate_on": ["intents or permissions requested", "token or secret loading", "a new input (HTTP listener, Discord command)", "stored data retention or migrations", "alert rendering of user-controlled text"],
+  "commit_gate": "observe",
+  "decided": "2026-12-07"
+}
