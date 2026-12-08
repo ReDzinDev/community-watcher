@@ -40,7 +40,7 @@ COPY --from=builder --chown=root:root /opt/venv /opt/venv
 COPY --chown=root:root config.example.yaml /app/config.example.yaml
 
 WORKDIR /app
-VOLUME ["/data"]
+# Mount /data at runtime (Docker Compose named volume or Railway Volume).
 USER 10001:10001
 
 ENTRYPOINT ["community-watcher"]

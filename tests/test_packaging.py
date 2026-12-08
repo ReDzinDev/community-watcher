@@ -48,6 +48,9 @@ def test_dockerfile_meets_security_and_packaging_policy() -> None:
 
     assert 'ENTRYPOINT ["community-watcher"]' in text
     assert 'CMD ["run"]' in text
+    assert not any(line.upper().startswith("VOLUME ") for line in lines), (
+        "Avoid Dockerfile VOLUME instruction (unsupported by Railway; mount /data at runtime)"
+    )
 
 
 def test_docker_compose_enforces_read_only_volume_and_restart_policy() -> None:
