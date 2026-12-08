@@ -1,0 +1,19 @@
+services:
+  community-watcher:
+    build: .
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    env_file: .env
+    environment:
+      DATA_DIR: /data
+      CONFIG_PATH: /app/config.yaml
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - cw-data:/data
+
+volumes:
+  cw-data: {}

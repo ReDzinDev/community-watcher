@@ -1,0 +1,80 @@
+"""Tests for container packaging and security invariants (Spec section 10 rule 9 & section 12)."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import cast
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DOCKERFILE = REPO_ROOT / "Dockerfile"
+COMPOSE_FILE = REPO_ROOT / "docker-compose.yml"
+DOCKERIGNORE = REPO_ROOT / ".dockerignore"
+
+_PINNED_FROM_RE = re.compile(r"^FROM\s+\S+@sha256:[0-9a-f]{64}(\s+AS\s+\S+)?$", re.IGNORECASE)
+
+
+def test_dockerfile_meets_security_and_packaging_policy() -> None:
+    assert DOCKERFILE.exists(), "Dockerfile is missing"
+    text = DOCKERFILE.read_text(encoding="utf-8")
+    lines = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+    from_lines = [line for line in lines if line.upper().startswith("FROM ")]
+    assert len(from_lines) >= 2, "Dockerfile must use a multi-stage build"
+    for line in from_lines:
+        assert _PINNED_FROM_RE.fullmatch(line), (
+            f"Base image must be pinned by sha256 digest: {line}"
+        )
+
+    assert "--require-hashes" in text
+    assert "requirements.lock" in text
+    assert "PYTHONDONTWRITEBYTECODE=1" in text
+    assert "PYTHONUNBUFFERED=1" in text
+    assert "DATA_DIR=/data" in text
+
+    user_lines = [line for line in lines if line.upper().startswith("USER ")]
+    assert user_lines, "Dockerfile must drop privileges with USER"
+    final_user = user_lines[-1].split(None, 1)[1].strip()
+    assert final_user not in {"0", "root", "0:0", "root:root"}
+
+    assert 'ENTRYPOINT ["community-watcher"]' in text
+    assert 'CMD ["run"]' in text
+
+
+def test_docker_compose_enforces_read_only_volume_and_restart_policy() -> None:
+    assert COMPOSE_FILE.exists(), "docker-compose.yml is missing"
+    raw: object = yaml.safe_load(COMPOSE_FILE.read_text(encoding="utf-8"))
+    assert isinstance(raw, dict)
+    doc = cast(dict[str, object], raw)
+
+    services = cast(dict[str, object], doc["services"])
+    svc = cast(dict[str, object], services["community-watcher"])
+    assert svc["restart"] == "unless-stopped"
+    assert svc["read_only"] is True
+    assert svc["env_file"] == ".env" or svc["env_file"] == [".env"]
+    assert "no-new-privileges:true" in cast(list[object], svc["security_opt"])
+    assert "ALL" in cast(list[object], svc["cap_drop"])
+
+    volumes = cast(list[str], svc["volumes"])
+    assert any(v.endswith(":/data") for v in volumes)
+    assert any(v.endswith(":/app/config.yaml:ro") for v in volumes)
+
+    top_volumes = cast(dict[str, object], doc["volumes"])
+    assert top_volumes, "docker-compose.yml must declare a named volume for /data"
+
+
+def test_dockerignore_excludes_secrets_state_and_dev_artifacts() -> None:
+    assert DOCKERIGNORE.exists(), ".dockerignore is missing"
+    entries = {
+        line.strip()
+        for line in DOCKERIGNORE.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    for required in (".env", ".git", ".venv", "data/", "HANDOFF.md", "*.db", "config.yaml"):
+        assert required in entries, f".dockerignore missing {required!r}"
