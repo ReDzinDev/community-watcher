@@ -159,7 +159,7 @@ def test_permissions_all_modules_prints_four_intents_and_66688() -> None:
     assert f"permissions={expected_int}" in out
     assert (
         "https://discord.com/oauth2/authorize"
-        "?client_id=123456789012345678&scope=bot&permissions=66688" in out
+        "?client_id=123456789012345678&scope=bot%20applications.commands&permissions=66688" in out
     )
 
 
@@ -1451,3 +1451,150 @@ def test_configure_logging_redacts_secrets_on_child_loggers() -> None:
     logged = stream.getvalue()
     assert "CHILD_LOG_SECRET_TOKEN" not in logged
     assert "[REDACTED]" in logged
+
+
+def test_zero_yaml_check_test_alerts_and_run_auto_enrolls_server_and_owner_dm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Ensure no ./config.yaml exists in CWD so Zero-YAML fallback activates.
+    monkeypatch.chdir(tmp_path)
+
+    # 1. check --offline succeeds with ONLY DISCORD_TOKEN.
+    code, out, err = _run_cli(
+        ["check", "--offline", "--data-dir", str(tmp_path / "data")],
+        env={"DISCORD_TOKEN": "FAKE_ZERO_YAML_ONLY_TOKEN"},
+    )
+    assert code == 0, err
+    assert "OK (offline): 0 server(s), 0 watched bot(s), 0 alert destination(s)." in out
+
+    # 2. Explicit --config to a missing file still fails closed with EX_CONFIG.
+    code, _, err = _run_cli(
+        ["check", "--offline", "--config", str(tmp_path / "missing.yaml")],
+        env={"DISCORD_TOKEN": "FAKE_ZERO_YAML_ONLY_TOKEN"},
+    )
+    assert code == EX_CONFIG
+    assert "missing.yaml" in err
+
+    # 3. test-alerts with zero alert destinations fails clearly with EX_CONFIG.
+    code, _, err = _run_cli(
+        ["test-alerts", "--data-dir", str(tmp_path / "data")],
+        env={"DISCORD_TOKEN": "FAKE_ZERO_YAML_ONLY_TOKEN"},
+    )
+    assert code == EX_CONFIG
+    assert "no alert destinations configured" in err
+
+    # 4. run boots with ONLY DISCORD_TOKEN, auto-enrolls guild + wick + owner DM, sends notice!
+    async def _exercise_zero_yaml_run() -> None:
+        dm_sent: list[tuple[str, str]] = []
+        dm_evt = asyncio.Event()
+        owner_id = "222222222222222222"
+
+        class _ZeroYamlClient:
+            runtime: Any = None
+            watcher_user_id: str = "999999999999999999"
+
+            def __init__(self, cfg: AppConfig, on_ready_cb: Any) -> None:
+                self._cfg = cfg
+                self._on_ready_cb = on_ready_cb
+                self._connected = False
+                self.updated_configs: list[AppConfig] = []
+
+            def is_connected(self) -> bool:
+                return self._connected
+
+            def update_config(self, new_cfg: AppConfig) -> None:
+                self._cfg = new_cfg
+                self.updated_configs.append(new_cfg)
+
+            async def discover_joined_guilds_for_setup(
+                self,
+                *,
+                skip_server_ids: Any = (),
+            ) -> list[tuple[str, str | None, tuple[str, ...]]]:
+                if WATCHED_SERVER in set(skip_server_ids):
+                    return []
+                return [(WATCHED_SERVER, owner_id, ("wick",))]
+
+            def get_guild(self, server_id: str) -> GuildSnapshot | None:
+                if server_id != WATCHED_SERVER:
+                    return None
+                return GuildSnapshot(
+                    guild_id=WATCHED_SERVER,
+                    name="Zero YAML Guild",
+                    available=True,
+                    everyone_role_id=WATCHED_SERVER,
+                    role_permissions={WATCHED_SERVER: 0, "555555555555555555": 128},
+                    channels=(),
+                )
+
+            async def fetch_self_member(self, _server_id: str) -> SelfMemberSnapshot:
+                return SelfMemberSnapshot(
+                    user_id=self.watcher_user_id,
+                    role_ids=(WATCHED_SERVER, "555555555555555555"),
+                )
+
+            async def fetch_member(self, _server_id: str, user_id: str) -> MemberLookupOutcome:
+                return MemberLookupOutcome(
+                    status=MemberLookupStatus.FOUND,
+                    member=MemberDetails(
+                        user_id=user_id,
+                        username="Wick",
+                        display_name="Wick",
+                        is_bot=True,
+                        role_ids=(WATCHED_SERVER,),
+                        role_names=(),
+                        joined_at=None,
+                    ),
+                )
+
+            async def query_members_with_presences(
+                self, _server_id: str, user_ids: list[str]
+            ) -> dict[str, Any]:
+                from community_watcher.gateway import PresenceState
+
+                return {uid: PresenceState.ONLINE for uid in user_ids}
+
+            async def send_dm(
+                self, user_id: str, content: str, _allowed: dict[str, list[str]]
+            ) -> None:
+                dm_sent.append((user_id, content))
+                dm_evt.set()
+
+            async def start(self, _token: str) -> None:
+                self._connected = True
+                await self._on_ready_cb(self)
+                await asyncio.wait_for(dm_evt.wait(), timeout=5.0)
+                raise asyncio.CancelledError()
+
+            async def close(self) -> None:
+                return None
+
+        created: list[_ZeroYamlClient] = []
+
+        def _make_client(cfg: AppConfig, cb: Any) -> _ZeroYamlClient:
+            c = _ZeroYamlClient(cfg, cb)
+            created.append(c)
+            return c
+
+        data_dir = tmp_path / "run_data"
+        code_r, _, err_r = await _run_cli_async(
+            ["run", "--data-dir", str(data_dir)],
+            env={"DISCORD_TOKEN": "FAKE_ZERO_YAML_RUN_TOKEN"},
+            deps=cli.CliDeps(client_factory=_make_client),
+        )
+        assert code_r == 0, err_r
+        assert len(dm_sent) == 1
+        assert dm_sent[0][0] == owner_id
+        assert "Watching 1 bots and 0 channels in 1 servers" in dm_sent[0][1]
+        assert created and len(created[0].updated_configs) == 1
+
+        # Persisted setup survives restart and is visible to `check --offline`.
+        code_c, out_c, err_c = await _run_cli_async(
+            ["check", "--offline", "--data-dir", str(data_dir)],
+            env={"DISCORD_TOKEN": "FAKE_ZERO_YAML_RUN_TOKEN"},
+        )
+        assert code_c == 0, err_c
+        assert "OK (offline): 1 server(s), 1 watched bot(s), 1 alert destination(s)." in out_c
+
+    asyncio.run(_exercise_zero_yaml_run())

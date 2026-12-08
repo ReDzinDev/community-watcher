@@ -1542,3 +1542,334 @@ def test_end_to_end_runtime_to_delivery_links_escaping_and_mentions(tmp_path: Pa
             await runner.cleanup()
 
     asyncio.run(_run())
+
+
+def test_hot_reload_runtime_and_delivery_updates_config_and_prunes_removed_incidents(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        beemo_id = "515067662028636170"
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        guild = _make_guild()
+        guild.members[beemo_id] = MemberDetails(
+            user_id=beemo_id,
+            username="Beemo",
+            display_name="Beemo",
+            is_bot=True,
+            role_ids=(SERVER_ID,),
+            role_names=(),
+            joined_at=clock.utc,
+        )
+        guild.presences[WICK_ID] = PresenceState.OFFLINE
+        guild.presences[beemo_id] = PresenceState.OFFLINE
+        backend.guilds[SERVER_ID] = guild
+
+        dm_calls: list[tuple[str, str]] = []
+        dm_evt = asyncio.Event()
+
+        async def _dm_transport(uid: str, content: str, _allowed: dict[str, list[str]]) -> None:
+            dm_calls.append((uid, content))
+            dm_evt.set()
+
+        cfg_initial = AppConfig(
+            discord_token_env="DISCORD_TOKEN",
+            discord_token=SecretStr("fake_tok"),
+            modules=ModulesConfig(
+                bot_watch=BotWatchModuleConfig(
+                    enabled=True, offline=True, offline_after_seconds=600
+                ),
+                bot_added=True,
+                channel_watch=False,
+            ),
+            custom_bots={},
+            servers=(
+                ServerConfig(
+                    id=SERVER_ID,
+                    bots=(
+                        WatchedBotConfig(user_id=WICK_ID, name="Wick", preset_key="wick"),
+                        WatchedBotConfig(user_id=beemo_id, name="Beemo", preset_key="beemo"),
+                    ),
+                    channels=ChannelWatchConfig(auto=True),
+                ),
+            ),
+            alerts=(),
+        )
+
+        with Store(tmp_path / "hotreload.db") as store:
+            delivery = DeliveryManager(
+                store=store,
+                destinations=(),
+                dm_transport=_dm_transport,
+                clock=lambda: clock.utc,
+            )
+            await delivery.start()
+            try:
+                rt = WatcherRuntime(
+                    config=cfg_initial,
+                    store=store,
+                    backend=backend,
+                    enqueue_alert=delivery.enqueue,
+                    mono_clock=lambda: clock.mono,
+                    utc_clock=lambda: clock.utc,
+                )
+                # Poll once -> both Wick and Beemo are PENDING offline.
+                await rt.run_poll()
+                active_targets = {r.key.target_id for r in rt.tracker.active_records()}
+                assert active_targets == {WICK_ID, beemo_id}
+
+                # Hot-reload: remove Beemo, lower offline_after to 240s, add Discord DM dest!
+                from community_watcher.config import DiscordDmAlertConfig
+
+                owner_id = "222222222222222222"
+                cfg_updated = AppConfig(
+                    discord_token_env="DISCORD_TOKEN",
+                    discord_token=SecretStr("fake_tok"),
+                    modules=ModulesConfig(
+                        bot_watch=BotWatchModuleConfig(
+                            enabled=True, offline=True, offline_after_seconds=240
+                        ),
+                        bot_added=True,
+                        channel_watch=False,
+                    ),
+                    custom_bots={},
+                    servers=(
+                        ServerConfig(
+                            id=SERVER_ID,
+                            bots=(
+                                WatchedBotConfig(user_id=WICK_ID, name="Wick", preset_key="wick"),
+                            ),
+                            channels=ChannelWatchConfig(auto=True),
+                        ),
+                    ),
+                    alerts=(
+                        DiscordDmAlertConfig(
+                            name="discord_dm",
+                            users=(owner_id,),
+                            min_severity=Severity.LOW,
+                        ),
+                    ),
+                )
+                await delivery.update_destinations(
+                    cfg_updated.alerts,
+                    allowed_status_urls={DISCORD_STATUS_URL},
+                )
+                rt.update_config(cfg_updated)
+
+                # Beemo's pending incident was pruned while Wick's pending incident survived!
+                remaining_targets = {r.key.target_id for r in rt.tracker.active_records()}
+                assert remaining_targets == {WICK_ID}
+
+                # Advance 240s (new threshold) + 1 quiet poll -> Wick offline DM delivered!
+                clock.advance(240)
+                await rt.run_poll()
+                clock.advance(120)
+                await rt.run_poll()
+                await asyncio.wait_for(dm_evt.wait(), timeout=5.0)
+                assert len(dm_calls) == 1
+                assert dm_calls[0][0] == owner_id
+                assert "Wick" in dm_calls[0][1]
+                assert "Beemo" not in dm_calls[0][1]
+            finally:
+                await delivery.stop()
+
+    asyncio.run(_run())
+
+
+def test_setup_slash_commands_enforce_server_owner_and_hot_reload_without_leaking_secrets(
+    tmp_path: Path,
+) -> None:
+    from community_watcher.setup_state import SetupController
+
+    class _FakeResponse:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, Any]] = []
+            self.deferred = False
+
+        def is_done(self) -> bool:
+            return self.deferred or bool(self.messages)
+
+        async def send_message(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+        async def defer(self, **kwargs: Any) -> None:
+            self.deferred = True
+            self.defer_kwargs = kwargs
+
+    class _FakeFollowup:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, Any]] = []
+
+        async def send(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+    class _FakeInteraction:
+        def __init__(self, *, user_id: int, guild: Any) -> None:
+            self.user = SimpleNamespace(id=user_id)
+            self.guild = guild
+            self.response = _FakeResponse()
+            self.followup = _FakeFollowup()
+
+    async def _run() -> None:
+        owner_id = 222222222222222222
+        other_admin_id = 333333333333333333
+        custom_bot_id = 444444444444444444
+        env = {
+            "DISCORD_TOKEN": "SUPER_SECRET_DISCORD_SETUP_TOK",
+            "SLACK_WEBHOOK_URL": "https://hooks.slack.com/services/T1/B1/SUPER_SECRET_SLACK_URL",
+            "TELEGRAM_BOT_TOKEN": "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+            "DISCORD_ALERT_WEBHOOK": "https://discord.com/api/webhooks/111111111111111111/SUPER_SECRET_WH",
+        }
+        with Store(tmp_path / "slash.db") as store:
+            ctrl = SetupController(store=store, env=env)
+            reloaded: list[AppConfig] = []
+            audit_alerts: list[Alert] = []
+            test_alert_calls = {"count": 0}
+
+            async def _on_updated(new_cfg: AppConfig) -> None:
+                reloaded.append(new_cfg)
+
+            def _enqueue_tests() -> tuple[int, int]:
+                test_alert_calls["count"] += 1
+                return 5, len(ctrl.current_config().alerts)
+
+            client = DiscordPyClient(
+                config=ctrl.current_config(),
+                setup_controller=ctrl,
+                on_config_updated=_on_updated,
+                enqueue_test_alerts=_enqueue_tests,
+                enqueue_audit_alert=audit_alerts.append,
+            )
+            cast(Any, client)._connection.user = SimpleNamespace(id=int(WATCHER_ID))
+
+            # 1. Verify /setup group & all 8 subcommands registered with guild_only + admin perm.
+            top_cmds = client.tree.get_commands()
+            assert len(top_cmds) == 1
+            setup_grp = top_cmds[0]
+            assert setup_grp.name == "setup"
+            assert setup_grp.guild_only is True
+            assert setup_grp.default_permissions is not None
+            assert setup_grp.default_permissions.administrator is True
+            sub_names = {c.name for c in cast(Any, setup_grp).commands}
+            assert sub_names == {
+                "status",
+                "modules",
+                "bot-add",
+                "bot-remove",
+                "bot-detect",
+                "channels",
+                "alerts",
+                "test-alerts",
+            }
+
+            class _FakeGuildObj:
+                def __init__(self) -> None:
+                    self.id = int(SERVER_ID)
+                    self.name = "Owner Server"
+                    self.owner_id = owner_id
+                    self.unavailable = False
+                    self.roles = [
+                        SimpleNamespace(
+                            id=777,
+                            tags=SimpleNamespace(bot_id=custom_bot_id),
+                        )
+                    ]
+
+                async def fetch_member(self, uid: int) -> Any:
+                    if uid == int(WICK_ID):
+                        return SimpleNamespace(id=uid, bot=True, name="Wick", display_name="Wick")
+                    if uid == custom_bot_id:
+                        return SimpleNamespace(
+                            id=uid, bot=True, name="HouseBot", display_name="HouseBot"
+                        )
+                    raise discord.NotFound(
+                        SimpleNamespace(status=404, reason="Not Found"),  # type: ignore[arg-type]
+                        "not found",
+                    )
+
+            fake_guild = _FakeGuildObj()
+            grp = cast(Any, client.tree.get_command("setup"))
+
+            # 2. Non-owner admin is strictly rejected (and gets empty autocomplete choices).
+            bad_inter = _FakeInteraction(user_id=other_admin_id, guild=fake_guild)
+            await grp.modules.callback(grp, bad_inter, bot_watch=False)
+            assert len(bad_inter.response.messages) == 1
+            assert "Only the server owner" in bad_inter.response.messages[0]["content"]
+            assert bad_inter.response.messages[0]["ephemeral"] is True
+            assert reloaded == []
+            assert await grp._preset_autocomplete(bad_inter, "wick") == []
+
+            # 3. Owner runs /setup bot-detect -> defers, detects Wick, hot-reloads, emits LOW audit!
+            detect_inter = _FakeInteraction(user_id=owner_id, guild=fake_guild)
+            await grp.bot_detect.callback(grp, detect_inter, include_other_bots=False)
+            assert detect_inter.response.deferred is True
+            assert len(detect_inter.followup.messages) == 1
+            assert "Wick" in detect_inter.followup.messages[0]["content"]
+            assert len(reloaded) == 1
+            assert [b.preset_key for b in reloaded[-1].servers[0].bots] == ["wick"]
+            assert len(audit_alerts) == 1
+            assert audit_alerts[0].severity is Severity.LOW
+            assert audit_alerts[0].mention is False
+
+            # 4. Owner runs /setup bot-add with human user -> rejected safely!
+            human_inter = _FakeInteraction(user_id=owner_id, guild=fake_guild)
+            await grp.bot_add.callback(
+                grp,
+                human_inter,
+                bot=SimpleNamespace(
+                    id=other_admin_id, bot=False, name="Human", display_name="Human"
+                ),
+            )
+            assert "not a Discord bot" in human_inter.response.messages[0]["content"]
+
+            # 5. Owner runs /setup alerts + /setup channels + /setup modules + /setup test-alerts.
+            alert_inter = _FakeInteraction(user_id=owner_id, guild=fake_guild)
+            await grp.alerts.callback(
+                grp,
+                alert_inter,
+                dm_add=SimpleNamespace(id=owner_id),
+                telegram_chat_id="-1009876543210",
+                min_severity="medium",
+                destination="slack",
+            )
+            assert alert_inter.response.messages[0]["ephemeral"] is True
+            assert alert_inter.response.messages[0]["allowed_mentions"].to_dict() == {"parse": []}
+
+            test_inter = _FakeInteraction(user_id=owner_id, guild=fake_guild)
+            await grp.test_alerts.callback(grp, test_inter)
+            assert test_alert_calls["count"] == 1
+            assert "[TEST]" in test_inter.response.messages[0]["content"]
+
+            # 6. Owner runs /setup status -> interactive view (owner-gated) & ZERO secrets!
+            status_inter = _FakeInteraction(user_id=owner_id, guild=fake_guild)
+            await grp.status.callback(grp, status_inter)
+            status_text = status_inter.response.messages[0]["content"]
+            status_view = status_inter.response.messages[0]["view"]
+            assert "Owner Server" in status_text
+            assert "Wick" in status_text
+            for secret in (
+                "SUPER_SECRET_DISCORD_SETUP_TOK",
+                "SUPER_SECRET_SLACK_URL",
+                "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+                "SUPER_SECRET_WH",
+            ):
+                assert secret not in status_text
+            # Button view interaction_check also rejects non-owner!
+            non_owner_btn_inter = _FakeInteraction(user_id=other_admin_id, guild=fake_guild)
+            assert await status_view.interaction_check(non_owner_btn_inter) is False
+            assert await status_view.interaction_check(status_inter) is True
+
+            # 7. YAML-mode client allows /setup status read-only and blocks edits.
+            yaml_client = DiscordPyClient(config=_make_config(), setup_controller=None)
+            yaml_grp = cast(Any, yaml_client.tree.get_command("setup"))
+            yaml_status_inter = _FakeInteraction(user_id=owner_id, guild=fake_guild)
+            await yaml_grp.status.callback(yaml_grp, yaml_status_inter)
+            assert "YAML config (read-only)" in yaml_status_inter.response.messages[0]["content"]
+            yaml_edit_inter = _FakeInteraction(user_id=owner_id, guild=fake_guild)
+            await yaml_grp.modules.callback(yaml_grp, yaml_edit_inter, bot_watch=False)
+            assert "YAML config mode" in yaml_edit_inter.response.messages[0]["content"]
+
+            await client.close()
+            await yaml_client.close()
+
+    asyncio.run(_run())

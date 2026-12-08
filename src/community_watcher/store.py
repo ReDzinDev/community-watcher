@@ -373,6 +373,37 @@ class Store:
                 (key, value),
             )
 
+    # --- Setup state (non-secret /setup configuration persisted in meta) ---
+
+    def get_setup_global(self) -> str | None:
+        return self.get_meta("setup:global")
+
+    def set_setup_global(self, payload_json: str) -> None:
+        self.set_meta("setup:global", payload_json)
+
+    def get_guild_setup(self, server_id: str) -> str | None:
+        return self.get_meta(f"setup:guild:{server_id}")
+
+    def set_guild_setup(self, server_id: str, payload_json: str) -> None:
+        self.set_meta(f"setup:guild:{server_id}", payload_json)
+
+    def list_guild_setups(self) -> dict[str, str]:
+        prefix = "setup:guild:"
+        with self._lock:
+            self._ensure_open()
+            rows = self._conn.execute(
+                "SELECT key, value FROM meta WHERE key LIKE 'setup:guild:%' ORDER BY key ASC"
+            ).fetchall()
+            return {
+                str(r["key"])[len(prefix) :]: str(r["value"])
+                for r in rows
+                if str(r["key"]).startswith(prefix)
+            }
+
+    def delete_guild_setup(self, server_id: str) -> None:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM meta WHERE key = ?", (f"setup:guild:{server_id}",))
+
     # --- Incidents ---
 
     def list_incidents(self) -> list[IncidentRow]:

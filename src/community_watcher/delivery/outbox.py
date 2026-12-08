@@ -109,6 +109,7 @@ class _DestinationState:
     failing: bool = False
     ever_failed: bool = False
     busy: bool = False
+    stopped: bool = False
     task: asyncio.Task[None] | None = None
 
 
@@ -128,11 +129,13 @@ class DeliveryManager:
     ) -> None:
         self._store = store
         self._allowed_status_urls = frozenset(allowed_status_urls)
+        self._dm_transport = dm_transport
         self._clock: Callable[[], dt.datetime] = (
             clock if clock is not None else lambda: dt.datetime.now(dt.UTC)
         )
         self._stall_after = stall_after
         self._stop_event = asyncio.Event()
+        self._config_lock = asyncio.Lock()
         self._session: aiohttp.ClientSession | None = None
         self._started = False
 
@@ -162,10 +165,59 @@ class DeliveryManager:
 
     def set_dm_transport(self, transport: DmTransportFn) -> None:
         """Attach the live Discord DM transport to all discord_dm senders."""
+        self._dm_transport = transport
         for st in self._states.values():
             if isinstance(st.sender, DiscordDmSender):
                 st.sender.set_transport(transport)
                 st.wakeup.set()
+
+    async def update_destinations(
+        self,
+        destinations: Sequence[AlertDestinationConfig],
+        *,
+        allowed_status_urls: Collection[str],
+        senders: Mapping[str, DestinationSender] | None = None,
+    ) -> None:
+        """Hot-reload destination workers in place without disrupting unchanged destinations."""
+        async with self._config_lock:
+            self._allowed_status_urls = frozenset(allowed_status_urls)
+            desired: dict[str, AlertDestinationConfig] = {d.name: d for d in destinations}
+
+            to_stop: list[_DestinationState] = []
+            for name in list(self._states):
+                existing = self._states[name]
+                if name not in desired or existing.config != desired[name]:
+                    to_stop.append(self._states.pop(name))
+
+            for st in to_stop:
+                st.stopped = True
+                st.wakeup.set()
+            tasks = [st.task for st in to_stop if st.task is not None]
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            for st in to_stop:
+                st.task = None
+
+            for dest in destinations:
+                if dest.name in self._states:
+                    continue
+                if senders is not None and dest.name in senders:
+                    sender = senders[dest.name]
+                else:
+                    sender = self._build_sender(dest, dm_transport=self._dm_transport)
+                if isinstance(sender, TelegramSender):
+                    sender.set_chat_migrated_callback(self._handle_telegram_chat_migrated)
+                st = _DestinationState(config=dest, sender=sender)
+                self._states[dest.name] = st
+                if self._started:
+                    if not st.sender.is_enabled:
+                        st.failing = True
+                        st.ever_failed = True
+                        logger.error("delivery destination=%s error=StartupDisabled", dest.name)
+                    else:
+                        st.task = asyncio.create_task(
+                            self._worker_loop(st), name=f"delivery-{dest.name}"
+                        )
 
     def is_destination_failing(self, name: str) -> bool:
         """Return True if destination `name` is currently in a failing or disabled state."""
@@ -223,7 +275,9 @@ class DeliveryManager:
         )
 
     def _notify_cant_deliver(self, dest_name: str) -> None:
-        st = self._states[dest_name]
+        st = self._states.get(dest_name)
+        if st is None:
+            return
         st.ever_failed = True
         if st.failing:
             return
@@ -239,8 +293,8 @@ class DeliveryManager:
         )
 
     def _notify_recovered(self, dest_name: str) -> None:
-        st = self._states[dest_name]
-        if not st.failing:
+        st = self._states.get(dest_name)
+        if st is None or not st.failing:
             return
         st.failing = False
         self.enqueue(
@@ -320,7 +374,7 @@ class DeliveryManager:
         if seconds <= 0:
             return
         st.wakeup.clear()
-        if self._stop_event.is_set():
+        if self._stop_event.is_set() or st.stopped:
             return
         wait_wake = asyncio.create_task(st.wakeup.wait())
         wait_stop = asyncio.create_task(self._stop_event.wait())
@@ -341,7 +395,7 @@ class DeliveryManager:
         if session is None:
             raise RuntimeError("delivery worker started without an active HTTP session")
         dest_name = st.config.name
-        while not self._stop_event.is_set():
+        while not self._stop_event.is_set() and not st.stopped:
             row = self._store.peek_oldest_outbox(dest_name)
             if row is None:
                 await self._sleep_interruptible(st, 1.0)

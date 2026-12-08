@@ -1,0 +1,1107 @@
+"""Zero-YAML environment config loader and SQLite-backed /setup state controller."""
+
+from __future__ import annotations
+
+import json
+import os
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from typing import cast
+from urllib.parse import urlparse
+
+from community_watcher.config import (
+    DEFAULT_OFFLINE_AFTER_SECONDS,
+    DISCORD_WEBHOOK_URL_RE,
+    DURATION_RE,
+    MIN_OFFLINE_AFTER_SECONDS,
+    TELEGRAM_CHAT_ID_RE,
+    AlertDestinationConfig,
+    AppConfig,
+    BotWatchModuleConfig,
+    ChannelWatchConfig,
+    ConfigError,
+    CustomBotConfig,
+    DiscordDmAlertConfig,
+    DiscordWebhookAlertConfig,
+    ModulesConfig,
+    SecretStr,
+    ServerConfig,
+    Severity,
+    SlackAlertConfig,
+    TelegramAlertConfig,
+    WatchedBotConfig,
+)
+from community_watcher.presets import SNOWFLAKE_RE, load_presets, preset_by_user_id
+from community_watcher.store import Store
+
+_STRIP_CHARS = " \t\r\n\ufeff"
+_VALID_DEST_TYPES = frozenset({"slack", "telegram", "discord_webhook", "discord_dm"})
+_ENV_DISCORD_KEY = "DISCORD_TOKEN"
+_ENV_TELEGRAM_KEY = "TELEGRAM_BOT_TOKEN"
+
+
+def is_server_owner(actor_id: str, guild_owner_id: str | None) -> bool:
+    """Strictly authorize only the Discord server owner (never arbitrary admins)."""
+    return bool(actor_id) and guild_owner_id is not None and actor_id == guild_owner_id
+
+
+def _has_control_or_space(value: str) -> bool:
+    return any(
+        ch.isspace() or ch == "\ufeff" or ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in value
+    )
+
+
+def _sanitize_label(text: str, *, max_len: int = 80) -> str:
+    cleaned = "".join(
+        " "
+        if (ch in "\r\n\t\ufeff\u0085\u2028\u2029" or ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F)
+        else ch
+        for ch in text
+    )
+    return " ".join(cleaned.split())[:max_len]
+
+
+def _validate_https_url(value: str, field_name: str) -> None:
+    if not value or _has_control_or_space(value):
+        raise ConfigError(f"{field_name}: must be a valid https:// URL without whitespace")
+    try:
+        parsed = urlparse(value)
+        port = parsed.port
+    except ValueError:
+        raise ConfigError(f"{field_name}: must be a valid https:// URL") from None
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or "\\" in parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or (port is not None and not (1 <= port <= 65535))
+    ):
+        raise ConfigError(f"{field_name}: must be a valid https:// URL with no credentials")
+
+
+def _parse_env_bool(env: Mapping[str, str], key: str, default: bool) -> bool:
+    raw = env.get(key)
+    if raw is None or not raw.strip(_STRIP_CHARS):
+        return default
+    val = raw.strip(_STRIP_CHARS).lower()
+    if val in {"1", "true", "yes", "on"}:
+        return True
+    if val in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigError(f"{key}: expected boolean (true/false)")
+
+
+def _parse_env_duration_seconds(env: Mapping[str, str], key: str, default: int) -> int:
+    raw = env.get(key)
+    if raw is None or not raw.strip(_STRIP_CHARS):
+        return default
+    cleaned = raw.strip(_STRIP_CHARS)
+    if cleaned.isdigit():
+        seconds = int(cleaned)
+    else:
+        m = DURATION_RE.fullmatch(cleaned)
+        if not m or not any(m.group(g) for g in ("h", "m", "s")):
+            raise ConfigError(f"{key}: expected duration like '10m' or '600s'")
+        seconds = (
+            int(m.group("h") or 0) * 3600 + int(m.group("m") or 0) * 60 + int(m.group("s") or 0)
+        )
+    if seconds < MIN_OFFLINE_AFTER_SECONDS:
+        raise ConfigError(f"{key}: must be at least {MIN_OFFLINE_AFTER_SECONDS}s (4m)")
+    return seconds
+
+
+def _parse_env_severity(
+    env: Mapping[str, str],
+    key: str,
+    default: Severity = Severity.LOW,
+) -> Severity:
+    raw = env.get(key)
+    if raw is None or not raw.strip(_STRIP_CHARS):
+        return default
+    val = raw.strip(_STRIP_CHARS).lower()
+    try:
+        return Severity(val)
+    except ValueError:
+        raise ConfigError(f"{key}: must be one of low, medium, or high") from None
+
+
+def _parse_env_secret(
+    env: Mapping[str, str],
+    key: str,
+    *,
+    required: bool = False,
+    allow_internal_control: bool = False,
+) -> SecretStr | None:
+    raw = env.get(key)
+    if raw is None or not raw.strip(_STRIP_CHARS):
+        if required:
+            raise ConfigError(f"{key}: environment variable is missing or empty")
+        return None
+    stripped = raw.strip(_STRIP_CHARS)
+    if not allow_internal_control and _has_control_or_space(stripped):
+        raise ConfigError(f"{key}: contains invalid whitespace or control characters")
+    return SecretStr(stripped, raw=raw)
+
+
+def _parse_csv_snowflakes(raw: str | None, field_name: str) -> tuple[str, ...]:
+    if raw is None or not raw.strip(_STRIP_CHARS):
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(","):
+        item = part.strip(_STRIP_CHARS)
+        if not item:
+            continue
+        if not SNOWFLAKE_RE.fullmatch(item):
+            raise ConfigError(f"{field_name}: {item!r} is not a 15-21 digit numeric Discord ID")
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return tuple(out)
+
+
+def _empty_str_dict() -> dict[str, str]:
+    return {}
+
+
+@dataclass(frozen=True, slots=True)
+class SetupGlobalState:
+    """Non-secret global overrides configured via /setup and stored in SQLite."""
+
+    bot_watch_enabled: bool | None = None
+    bot_watch_offline: bool | None = None
+    bot_watch_offline_after_seconds: int | None = None
+    bot_added: bool | None = None
+    channel_watch: bool | None = None
+    dm_users: tuple[str, ...] = ()
+    dm_users_override: bool = False
+    telegram_chat_id: str | None = None
+    discord_webhook_mention_role: str | None = None
+    slack_mention: str | None = None
+    telegram_mention: str | None = None
+    min_severity_by_type: dict[str, str] = field(default_factory=_empty_str_dict)
+
+    def to_json(self) -> str:
+        return json.dumps(
+            {
+                "bot_watch_enabled": self.bot_watch_enabled,
+                "bot_watch_offline": self.bot_watch_offline,
+                "bot_watch_offline_after_seconds": self.bot_watch_offline_after_seconds,
+                "bot_added": self.bot_added,
+                "channel_watch": self.channel_watch,
+                "dm_users": list(self.dm_users),
+                "dm_users_override": self.dm_users_override,
+                "telegram_chat_id": self.telegram_chat_id,
+                "discord_webhook_mention_role": self.discord_webhook_mention_role,
+                "slack_mention": self.slack_mention,
+                "telegram_mention": self.telegram_mention,
+                "min_severity_by_type": dict(self.min_severity_by_type),
+            },
+            sort_keys=True,
+        )
+
+    @classmethod
+    def from_json(cls, raw: str | None) -> SetupGlobalState:
+        if not raw:
+            return cls()
+        try:
+            obj: object = json.loads(raw)
+        except json.JSONDecodeError:
+            return cls()
+        if not isinstance(obj, dict):
+            return cls()
+        d = cast(dict[str, object], obj)
+
+        def _opt_bool(k: str) -> bool | None:
+            v = d.get(k)
+            return v if isinstance(v, bool) else None
+
+        def _opt_int(k: str) -> int | None:
+            v = d.get(k)
+            if isinstance(v, int) and not isinstance(v, bool) and v >= MIN_OFFLINE_AFTER_SECONDS:
+                return v
+            return None
+
+        def _opt_str(k: str) -> str | None:
+            v = d.get(k)
+            return v if isinstance(v, str) and v.strip() else None
+
+        raw_dm = d.get("dm_users")
+        dm_users: tuple[str, ...] = ()
+        if isinstance(raw_dm, list):
+            dm_users = tuple(
+                str(u)
+                for u in cast(list[object], raw_dm)
+                if isinstance(u, str) and SNOWFLAKE_RE.fullmatch(u)
+            )
+        raw_sev = d.get("min_severity_by_type")
+        sev_map: dict[str, str] = {}
+        if isinstance(raw_sev, dict):
+            for k, v in cast(dict[object, object], raw_sev).items():
+                if (
+                    isinstance(k, str)
+                    and k in _VALID_DEST_TYPES
+                    and isinstance(v, str)
+                    and v in {"low", "medium", "high"}
+                ):
+                    sev_map[k] = v
+        tg_chat = _opt_str("telegram_chat_id")
+        if tg_chat is not None and not TELEGRAM_CHAT_ID_RE.fullmatch(tg_chat):
+            tg_chat = None
+        wh_role = _opt_str("discord_webhook_mention_role")
+        if wh_role is not None and not SNOWFLAKE_RE.fullmatch(wh_role):
+            wh_role = None
+
+        return cls(
+            bot_watch_enabled=_opt_bool("bot_watch_enabled"),
+            bot_watch_offline=_opt_bool("bot_watch_offline"),
+            bot_watch_offline_after_seconds=_opt_int("bot_watch_offline_after_seconds"),
+            bot_added=_opt_bool("bot_added"),
+            channel_watch=_opt_bool("channel_watch"),
+            dm_users=dm_users,
+            dm_users_override=bool(d.get("dm_users_override", False)),
+            telegram_chat_id=tg_chat,
+            discord_webhook_mention_role=wh_role,
+            slack_mention=_opt_str("slack_mention"),
+            telegram_mention=_opt_str("telegram_mention"),
+            min_severity_by_type=sev_map,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SetupGuildState:
+    """Non-secret per-server monitoring setup stored in SQLite."""
+
+    server_id: str
+    enabled: bool = True
+    bot_refs: tuple[str, ...] = ()
+    custom_bot_names: dict[str, str] = field(default_factory=_empty_str_dict)
+    channels: ChannelWatchConfig = field(default_factory=ChannelWatchConfig)
+
+    def to_json(self) -> str:
+        return json.dumps(
+            {
+                "server_id": self.server_id,
+                "enabled": self.enabled,
+                "bot_refs": list(self.bot_refs),
+                "custom_bot_names": dict(self.custom_bot_names),
+                "channels": {
+                    "auto": self.channels.auto,
+                    "member_role": self.channels.member_role,
+                    "include": list(self.channels.include),
+                    "exclude": list(self.channels.exclude),
+                },
+            },
+            sort_keys=True,
+        )
+
+    @classmethod
+    def from_json(cls, server_id: str, raw: str) -> SetupGuildState | None:
+        if not SNOWFLAKE_RE.fullmatch(server_id):
+            return None
+        try:
+            obj: object = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(obj, dict):
+            return None
+        d = cast(dict[str, object], obj)
+        presets = load_presets()
+
+        bot_refs: list[str] = []
+        raw_bots = d.get("bot_refs")
+        if isinstance(raw_bots, list):
+            for item in cast(list[object], raw_bots):
+                if isinstance(item, str) and (item in presets or SNOWFLAKE_RE.fullmatch(item)):
+                    bot_refs.append(item)
+
+        custom_names: dict[str, str] = {}
+        raw_names = d.get("custom_bot_names")
+        if isinstance(raw_names, dict):
+            for k, v in cast(dict[object, object], raw_names).items():
+                if isinstance(k, str) and SNOWFLAKE_RE.fullmatch(k) and isinstance(v, str):
+                    clean = _sanitize_label(v)
+                    if clean:
+                        custom_names[k] = clean
+
+        ch_auto = True
+        member_role: str | None = None
+        include: tuple[str, ...] = ()
+        exclude: tuple[str, ...] = ()
+        raw_ch = d.get("channels")
+        if isinstance(raw_ch, dict):
+            ch = cast(dict[str, object], raw_ch)
+            if isinstance(ch.get("auto"), bool):
+                ch_auto = cast(bool, ch["auto"])
+            mr = ch.get("member_role")
+            if isinstance(mr, str) and SNOWFLAKE_RE.fullmatch(mr):
+                member_role = mr
+            raw_inc = ch.get("include")
+            if isinstance(raw_inc, list):
+                include = tuple(
+                    s
+                    for s in cast(list[object], raw_inc)
+                    if isinstance(s, str) and SNOWFLAKE_RE.fullmatch(s)
+                )
+            raw_exc = ch.get("exclude")
+            if isinstance(raw_exc, list):
+                exclude = tuple(
+                    s
+                    for s in cast(list[object], raw_exc)
+                    if isinstance(s, str) and SNOWFLAKE_RE.fullmatch(s)
+                )
+
+        raw_enabled = d.get("enabled")
+        enabled = raw_enabled if isinstance(raw_enabled, bool) else True
+
+        return cls(
+            server_id=server_id,
+            enabled=enabled,
+            bot_refs=tuple(bot_refs),
+            custom_bot_names=custom_names,
+            channels=ChannelWatchConfig(
+                auto=ch_auto,
+                member_role=member_role,
+                include=include,
+                exclude=exclude,
+            ),
+        )
+
+
+def _parse_env_watch_bots(env: Mapping[str, str]) -> tuple[str, ...] | None:
+    """Parse optional `WATCH_BOTS` env var (`None` when unset or `auto`)."""
+    raw = env.get("WATCH_BOTS", "").strip(_STRIP_CHARS)
+    if not raw or raw.lower() == "auto":
+        return None
+    presets = load_presets()
+    refs: list[str] = []
+    for part in raw.split(","):
+        ref = part.strip(_STRIP_CHARS)
+        if not ref:
+            continue
+        if ref not in presets and not SNOWFLAKE_RE.fullmatch(ref):
+            raise ConfigError(f"WATCH_BOTS: unknown preset key or invalid bot ID {ref!r}")
+        refs.append(ref)
+    return tuple(refs)
+
+
+def _resolve_bot_refs(
+    refs: Sequence[str],
+    custom_bots: Mapping[str, CustomBotConfig],
+) -> tuple[WatchedBotConfig, ...]:
+    presets = load_presets()
+    resolved: list[WatchedBotConfig] = []
+    seen_ids: set[str] = set()
+    for ref in refs:
+        if ref in presets:
+            preset = presets[ref]
+            if preset.user_id in seen_ids:
+                continue
+            seen_ids.add(preset.user_id)
+            custom = custom_bots.get(preset.user_id)
+            resolved.append(
+                WatchedBotConfig(
+                    user_id=preset.user_id,
+                    name=custom.name if custom is not None else preset.name,
+                    preset_key=preset.key,
+                    application_id=preset.application_id,
+                    status_page=preset.status_page,
+                )
+            )
+        elif SNOWFLAKE_RE.fullmatch(ref):
+            if ref in seen_ids:
+                continue
+            seen_ids.add(ref)
+            preset = preset_by_user_id(ref)
+            custom = custom_bots.get(ref)
+            name = (
+                custom.name
+                if custom is not None
+                else (preset.name if preset is not None else f"Bot {ref}")
+            )
+            resolved.append(
+                WatchedBotConfig(
+                    user_id=ref,
+                    name=name,
+                    preset_key=preset.key if preset is not None else None,
+                    application_id=preset.application_id if preset is not None else None,
+                    status_page=preset.status_page if preset is not None else None,
+                )
+            )
+    return tuple(resolved)
+
+
+def load_zero_yaml_config(
+    *,
+    env: Mapping[str, str] | None = None,
+    store: Store | None = None,
+) -> AppConfig:
+    """Build an `AppConfig` purely from environment variables + persisted SQLite /setup state."""
+    resolved_env: Mapping[str, str] = os.environ if env is None else env
+    discord_token = _parse_env_secret(resolved_env, "DISCORD_TOKEN", required=True)
+    if discord_token is None:  # pragma: no cover - required=True raises above
+        raise ConfigError("DISCORD_TOKEN: environment variable is missing or empty")
+
+    global_state = (
+        SetupGlobalState.from_json(store.get_setup_global())
+        if store is not None
+        else SetupGlobalState()
+    )
+
+    env_bw = _parse_env_bool(resolved_env, "WATCH_BOT_WATCH", True)
+    env_off = _parse_env_bool(resolved_env, "WATCH_OFFLINE", True)
+    env_off_after = _parse_env_duration_seconds(
+        resolved_env, "WATCH_OFFLINE_AFTER", DEFAULT_OFFLINE_AFTER_SECONDS
+    )
+    env_ba = _parse_env_bool(resolved_env, "WATCH_BOT_ADDED", True)
+    env_cw = _parse_env_bool(resolved_env, "WATCH_CHANNEL_WATCH", True)
+
+    modules = ModulesConfig(
+        bot_watch=BotWatchModuleConfig(
+            enabled=(
+                global_state.bot_watch_enabled
+                if global_state.bot_watch_enabled is not None
+                else env_bw
+            ),
+            offline=(
+                global_state.bot_watch_offline
+                if global_state.bot_watch_offline is not None
+                else env_off
+            ),
+            offline_after_seconds=(
+                global_state.bot_watch_offline_after_seconds
+                if global_state.bot_watch_offline_after_seconds is not None
+                else env_off_after
+            ),
+        ),
+        bot_added=(global_state.bot_added if global_state.bot_added is not None else env_ba),
+        channel_watch=(
+            global_state.channel_watch if global_state.channel_watch is not None else env_cw
+        ),
+    )
+
+    parsed_env_bots = _parse_env_watch_bots(resolved_env)
+    env_bot_refs: tuple[str, ...] = () if parsed_env_bots is None else parsed_env_bots
+
+    env_server_ids = _parse_csv_snowflakes(resolved_env.get("WATCH_SERVERS"), "WATCH_SERVERS")
+
+    guild_states: dict[str, SetupGuildState] = {}
+    if store is not None:
+        for sid, raw_json in store.list_guild_setups().items():
+            parsed_gs = SetupGuildState.from_json(sid, raw_json)
+            if parsed_gs is not None:
+                guild_states[sid] = parsed_gs
+
+    custom_bots: dict[str, CustomBotConfig] = {}
+    for gs in guild_states.values():
+        for bid, bname in gs.custom_bot_names.items():
+            custom_bots[bid] = CustomBotConfig(user_id=bid, name=bname)
+
+    servers: list[ServerConfig] = []
+    seen_server_ids: set[str] = set()
+    for sid in env_server_ids:
+        seen_server_ids.add(sid)
+        gs = guild_states.get(sid)
+        if gs is not None:
+            if gs.enabled:
+                servers.append(
+                    ServerConfig(
+                        id=sid,
+                        bots=_resolve_bot_refs(gs.bot_refs, custom_bots),
+                        channels=gs.channels,
+                    )
+                )
+        else:
+            servers.append(
+                ServerConfig(
+                    id=sid,
+                    bots=_resolve_bot_refs(env_bot_refs, custom_bots),
+                    channels=ChannelWatchConfig(auto=True),
+                )
+            )
+
+    for sid, gs in sorted(guild_states.items()):
+        if sid in seen_server_ids or not gs.enabled:
+            continue
+        seen_server_ids.add(sid)
+        servers.append(
+            ServerConfig(
+                id=sid,
+                bots=_resolve_bot_refs(gs.bot_refs, custom_bots),
+                channels=gs.channels,
+            )
+        )
+
+    def _dest_severity(dest_type: str, env_key: str) -> Severity:
+        override = global_state.min_severity_by_type.get(dest_type)
+        if override is not None:
+            return Severity(override)
+        return _parse_env_severity(resolved_env, env_key, Severity.LOW)
+
+    alerts: list[AlertDestinationConfig] = []
+
+    slack_url = _parse_env_secret(resolved_env, "SLACK_WEBHOOK_URL")
+    if slack_url is not None:
+        _validate_https_url(slack_url.get_secret_value(), "SLACK_WEBHOOK_URL")
+        slack_mention = (
+            global_state.slack_mention
+            if global_state.slack_mention is not None
+            else (resolved_env.get("SLACK_MENTION", "").strip(_STRIP_CHARS) or None)
+        )
+        alerts.append(
+            SlackAlertConfig(
+                name="slack",
+                webhook_env="SLACK_WEBHOOK_URL",
+                webhook_url=slack_url,
+                mention=slack_mention,
+                min_severity=_dest_severity("slack", "SLACK_MIN_SEVERITY"),
+            )
+        )
+
+    tg_token = _parse_env_secret(resolved_env, "TELEGRAM_BOT_TOKEN", allow_internal_control=True)
+    tg_chat = global_state.telegram_chat_id or (
+        resolved_env.get("TELEGRAM_CHAT_ID", "").strip(_STRIP_CHARS) or None
+    )
+    if tg_token is not None and tg_chat is not None:
+        if not TELEGRAM_CHAT_ID_RE.fullmatch(tg_chat):
+            raise ConfigError("TELEGRAM_CHAT_ID: must be a non-zero numeric Telegram chat ID")
+        tg_mention = (
+            global_state.telegram_mention
+            if global_state.telegram_mention is not None
+            else (resolved_env.get("TELEGRAM_MENTION", "").strip(_STRIP_CHARS) or None)
+        )
+        alerts.append(
+            TelegramAlertConfig(
+                name="telegram",
+                token_env=_ENV_TELEGRAM_KEY,
+                token=tg_token,
+                chat_id=tg_chat,
+                mention=tg_mention,
+                min_severity=_dest_severity("telegram", "TELEGRAM_MIN_SEVERITY"),
+            )
+        )
+
+    dwh_url = _parse_env_secret(resolved_env, "DISCORD_ALERT_WEBHOOK")
+    if dwh_url is not None:
+        match = DISCORD_WEBHOOK_URL_RE.fullmatch(dwh_url.get_secret_value())
+        if not match:
+            raise ConfigError(
+                "DISCORD_ALERT_WEBHOOK: must be a https://discord.com/api/webhooks/<id>/<token> URL"
+            )
+        env_role = resolved_env.get("DISCORD_WEBHOOK_MENTION_ROLE", "").strip(_STRIP_CHARS) or None
+        if env_role is not None and not SNOWFLAKE_RE.fullmatch(env_role):
+            raise ConfigError(
+                "DISCORD_WEBHOOK_MENTION_ROLE: must be a 15-21 digit numeric Discord role ID"
+            )
+        mention_role = global_state.discord_webhook_mention_role or env_role
+        alerts.append(
+            DiscordWebhookAlertConfig(
+                name="discord_webhook",
+                url_env="DISCORD_ALERT_WEBHOOK",
+                webhook_url=dwh_url,
+                webhook_id=match.group("id"),
+                mention_role=mention_role,
+                min_severity=_dest_severity("discord_webhook", "DISCORD_WEBHOOK_MIN_SEVERITY"),
+            )
+        )
+
+    env_dm_users = _parse_csv_snowflakes(resolved_env.get("DISCORD_DM_USERS"), "DISCORD_DM_USERS")
+    if global_state.dm_users_override:
+        dm_users = global_state.dm_users
+    else:
+        combined_dm: list[str] = list(env_dm_users)
+        for uid in global_state.dm_users:
+            if uid not in combined_dm:
+                combined_dm.append(uid)
+        dm_users = tuple(combined_dm)
+    if dm_users:
+        alerts.append(
+            DiscordDmAlertConfig(
+                name="discord_dm",
+                users=dm_users,
+                min_severity=_dest_severity("discord_dm", "DISCORD_DM_MIN_SEVERITY"),
+            )
+        )
+
+    hb_url = _parse_env_secret(resolved_env, "HEARTBEAT_URL")
+    if hb_url is not None:
+        _validate_https_url(hb_url.get_secret_value(), "HEARTBEAT_URL")
+
+    return AppConfig(
+        discord_token_env=_ENV_DISCORD_KEY,
+        discord_token=discord_token,
+        modules=modules,
+        custom_bots=custom_bots,
+        servers=tuple(servers),
+        alerts=tuple(alerts),
+        heartbeat_url_env="HEARTBEAT_URL" if hb_url is not None else None,
+        heartbeat_url=hb_url,
+    )
+
+
+class SetupController:
+    """Pure, SQLite-backed controller for /setup commands (never stores or displays secrets)."""
+
+    def __init__(self, *, store: Store, env: Mapping[str, str]) -> None:
+        self._store = store
+        self._env = env
+
+    def current_config(self) -> AppConfig:
+        return load_zero_yaml_config(env=self._env, store=self._store)
+
+    def has_guild_setup(self, server_id: str) -> bool:
+        """Return True if `server_id` has persisted /setup state in SQLite."""
+        return self._store.get_guild_setup(server_id) is not None
+
+    def _load_global(self) -> SetupGlobalState:
+        return SetupGlobalState.from_json(self._store.get_setup_global())
+
+    def _load_or_init_guild(self, server_id: str) -> SetupGuildState:
+        raw = self._store.get_guild_setup(server_id)
+        if raw is not None:
+            parsed = SetupGuildState.from_json(server_id, raw)
+            if parsed is not None:
+                return parsed
+        env_bots = _parse_env_watch_bots(self._env)
+        return SetupGuildState(server_id=server_id, bot_refs=env_bots or ())
+
+    def auto_enroll_guild(
+        self,
+        server_id: str,
+        *,
+        owner_id: str | None,
+        detected_presets: Sequence[str],
+    ) -> tuple[AppConfig, bool]:
+        """Auto-enroll a server on first connect if not yet saved in SQLite."""
+        if not SNOWFLAKE_RE.fullmatch(server_id):
+            return self.current_config(), False
+        if self._store.get_guild_setup(server_id) is not None:
+            return self.current_config(), False
+        env_servers = _parse_csv_snowflakes(self._env.get("WATCH_SERVERS"), "WATCH_SERVERS")
+        if env_servers and server_id not in env_servers:
+            return self.current_config(), False
+
+        env_bots = _parse_env_watch_bots(self._env)
+        if env_bots is not None:
+            initial_refs = env_bots
+        else:
+            presets = load_presets()
+            initial_refs = tuple(dict.fromkeys(k for k in detected_presets if k in presets))
+        gs = SetupGuildState(
+            server_id=server_id,
+            bot_refs=initial_refs,
+            channels=ChannelWatchConfig(auto=True),
+        )
+        with self._store.transaction():
+            self._store.set_guild_setup(server_id, gs.to_json())
+            # If zero alert destinations exist anywhere, default to DMing the server owner.
+            cfg_now = self.current_config()
+            if not cfg_now.alerts and owner_id is not None and SNOWFLAKE_RE.fullmatch(owner_id):
+                g_state = self._load_global()
+                if not g_state.dm_users_override and not g_state.dm_users:
+                    updated_g = replace(
+                        g_state,
+                        dm_users=(owner_id,),
+                        dm_users_override=True,
+                    )
+                    self._store.set_setup_global(updated_g.to_json())
+        return self.current_config(), True
+
+    def set_server_enabled(self, server_id: str, *, enabled: bool) -> tuple[AppConfig, str]:
+        """Enable or disable monitoring for one server (useful for unwatched DM-only servers)."""
+        gs = self._load_or_init_guild(server_id)
+        updated = replace(gs, enabled=enabled)
+        self._store.set_guild_setup(server_id, updated.to_json())
+        state_txt = "enabled" if enabled else "disabled (unwatched)"
+        return self.current_config(), f"Monitoring for this server is now {state_txt}."
+
+    def update_modules(
+        self,
+        *,
+        bot_watch: bool | None = None,
+        offline: bool | None = None,
+        offline_after_minutes: int | None = None,
+        bot_added: bool | None = None,
+        channel_watch: bool | None = None,
+    ) -> tuple[AppConfig, str]:
+        if offline_after_minutes is not None and not (4 <= offline_after_minutes <= 60):
+            raise ValueError("offline_after_minutes must be between 4 and 60 minutes")
+        g_state = self._load_global()
+        updated = replace(
+            g_state,
+            bot_watch_enabled=(bot_watch if bot_watch is not None else g_state.bot_watch_enabled),
+            bot_watch_offline=offline if offline is not None else g_state.bot_watch_offline,
+            bot_watch_offline_after_seconds=(
+                offline_after_minutes * 60
+                if offline_after_minutes is not None
+                else g_state.bot_watch_offline_after_seconds
+            ),
+            bot_added=bot_added if bot_added is not None else g_state.bot_added,
+            channel_watch=(channel_watch if channel_watch is not None else g_state.channel_watch),
+        )
+        self._store.set_setup_global(updated.to_json())
+        cfg = self.current_config()
+        m = cfg.modules
+        summary = (
+            f"Modules updated: bot_watch={'on' if m.bot_watch.enabled else 'off'} "
+            f"(offline={'on' if m.bot_watch.offline_enabled else 'off'}, "
+            f"after={m.bot_watch.offline_after_seconds // 60}m), "
+            f"bot_added={'on' if m.bot_added else 'off'}, "
+            f"channel_watch={'on' if m.channel_watch else 'off'}."
+        )
+        return cfg, summary
+
+    def add_bot(
+        self,
+        server_id: str,
+        *,
+        ref: str,
+        custom_name: str | None = None,
+    ) -> tuple[AppConfig, str]:
+        cleaned = ref.strip(_STRIP_CHARS)
+        presets = load_presets()
+        gs = self._load_or_init_guild(server_id)
+        custom_names = dict(gs.custom_bot_names)
+
+        if cleaned in presets:
+            canonical_ref = cleaned
+            target_uid = presets[cleaned].user_id
+            label = f"{presets[cleaned].name} ({cleaned})"
+        elif SNOWFLAKE_RE.fullmatch(cleaned):
+            preset = preset_by_user_id(cleaned)
+            if preset is not None:
+                canonical_ref = preset.key
+                target_uid = preset.user_id
+                label = f"{preset.name} ({preset.key})"
+            else:
+                canonical_ref = cleaned
+                target_uid = cleaned
+                safe_name = _sanitize_label(custom_name or "") or f"Bot {cleaned}"
+                custom_names[cleaned] = safe_name
+                label = f"{safe_name} ({cleaned})"
+        else:
+            raise ValueError(f"Unknown preset key or invalid bot ID: {cleaned!r}")
+
+        # Deduplicate by resolved user ID.
+        new_refs: list[str] = []
+        already_present = False
+        for existing in gs.bot_refs:
+            existing_uid = presets[existing].user_id if existing in presets else existing
+            if existing_uid == target_uid:
+                already_present = True
+                new_refs.append(canonical_ref)
+            else:
+                new_refs.append(existing)
+        if not already_present:
+            new_refs.append(canonical_ref)
+
+        updated = replace(gs, bot_refs=tuple(new_refs), custom_bot_names=custom_names)
+        self._store.set_guild_setup(server_id, updated.to_json())
+        action = "Updated" if already_present else "Added"
+        return self.current_config(), f"{action} watched bot: {label}."
+
+    def remove_bot(self, server_id: str, *, ref: str) -> tuple[AppConfig, str]:
+        cleaned = ref.strip(_STRIP_CHARS)
+        presets = load_presets()
+        gs = self._load_or_init_guild(server_id)
+        target_uid = presets[cleaned].user_id if cleaned in presets else cleaned
+
+        new_refs: list[str] = []
+        removed = False
+        for existing in gs.bot_refs:
+            existing_uid = presets[existing].user_id if existing in presets else existing
+            if existing == cleaned or existing_uid == target_uid:
+                removed = True
+                continue
+            new_refs.append(existing)
+
+        if not removed:
+            return self.current_config(), f"Bot {cleaned!r} was not in the watched list."
+
+        custom_names = dict(gs.custom_bot_names)
+        custom_names.pop(target_uid, None)
+        updated = replace(gs, bot_refs=tuple(new_refs), custom_bot_names=custom_names)
+        self._store.set_guild_setup(server_id, updated.to_json())
+        return self.current_config(), f"Removed watched bot: {cleaned}."
+
+    def apply_detected_bots(
+        self,
+        server_id: str,
+        *,
+        preset_keys: Sequence[str],
+        other_bots: Sequence[tuple[str, str]] = (),
+    ) -> tuple[AppConfig, str]:
+        added_labels: list[str] = []
+        cfg = self.current_config()
+        before_ids = {b.user_id for s in cfg.servers if s.id == server_id for b in s.bots}
+        for key in preset_keys:
+            presets = load_presets()
+            if key in presets and presets[key].user_id not in before_ids:
+                cfg, _ = self.add_bot(server_id, ref=key)
+                before_ids.add(presets[key].user_id)
+                added_labels.append(f"{presets[key].name} ({key})")
+        for uid, name in other_bots:
+            if SNOWFLAKE_RE.fullmatch(uid) and uid not in before_ids:
+                cfg, _ = self.add_bot(server_id, ref=uid, custom_name=name)
+                before_ids.add(uid)
+                added_labels.append(f"{_sanitize_label(name) or uid} ({uid})")
+        if not added_labels:
+            return cfg, "No new bots found to add (all detected bots are already watched)."
+        return cfg, f"Added {len(added_labels)} detected bot(s): {', '.join(added_labels)}."
+
+    def update_channels(
+        self,
+        server_id: str,
+        *,
+        auto: bool | None = None,
+        member_role: str | None = None,
+        clear_member_role: bool = False,
+        include_add: str | None = None,
+        exclude_add: str | None = None,
+        remove_override: str | None = None,
+    ) -> tuple[AppConfig, str]:
+        gs = self._load_or_init_guild(server_id)
+        ch = gs.channels
+
+        next_auto = ch.auto if auto is None else auto
+        if clear_member_role:
+            next_member_role = None
+        elif member_role is not None:
+            if not SNOWFLAKE_RE.fullmatch(member_role):
+                raise ValueError("member_role must be a valid Discord role ID")
+            next_member_role = member_role
+        else:
+            next_member_role = ch.member_role
+
+        inc = list(ch.include)
+        exc = list(ch.exclude)
+        if include_add is not None:
+            if not SNOWFLAKE_RE.fullmatch(include_add):
+                raise ValueError("include_channel must be a valid channel ID")
+            if include_add not in inc:
+                inc.append(include_add)
+            if include_add in exc:
+                exc.remove(include_add)
+        if exclude_add is not None:
+            if not SNOWFLAKE_RE.fullmatch(exclude_add):
+                raise ValueError("exclude_channel must be a valid channel ID")
+            if exclude_add not in exc:
+                exc.append(exclude_add)
+            if exclude_add in inc:
+                inc.remove(exclude_add)
+        if remove_override is not None:
+            if remove_override in inc:
+                inc.remove(remove_override)
+            if remove_override in exc:
+                exc.remove(remove_override)
+
+        updated = replace(
+            gs,
+            channels=ChannelWatchConfig(
+                auto=next_auto,
+                member_role=next_member_role,
+                include=tuple(inc),
+                exclude=tuple(exc),
+            ),
+        )
+        self._store.set_guild_setup(server_id, updated.to_json())
+        mr_txt = f"<@&{next_member_role}>" if next_member_role else "none"
+        return (
+            self.current_config(),
+            f"Channel watch updated: auto={'on' if next_auto else 'off'}, "
+            f"member_role={mr_txt}, include={len(inc)}, exclude={len(exc)}.",
+        )
+
+    def add_dm_user(self, user_id: str) -> tuple[AppConfig, str]:
+        if not SNOWFLAKE_RE.fullmatch(user_id):
+            raise ValueError("user_id must be a valid 15-21 digit Discord user ID")
+        cfg = self.current_config()
+        current_dm = [
+            uid for d in cfg.alerts if isinstance(d, DiscordDmAlertConfig) for uid in d.users
+        ]
+        if user_id not in current_dm:
+            current_dm.append(user_id)
+        g_state = self._load_global()
+        updated = replace(g_state, dm_users=tuple(current_dm), dm_users_override=True)
+        self._store.set_setup_global(updated.to_json())
+        return self.current_config(), f"Added Discord DM recipient: `{user_id}`."
+
+    def remove_dm_user(self, user_id: str) -> tuple[AppConfig, str]:
+        cfg = self.current_config()
+        current_dm = [
+            uid
+            for d in cfg.alerts
+            if isinstance(d, DiscordDmAlertConfig)
+            for uid in d.users
+            if uid != user_id
+        ]
+        g_state = self._load_global()
+        updated = replace(g_state, dm_users=tuple(current_dm), dm_users_override=True)
+        self._store.set_setup_global(updated.to_json())
+        return self.current_config(), f"Removed Discord DM recipient: `{user_id}`."
+
+    def update_alert_options(
+        self,
+        *,
+        telegram_chat_id: str | None = None,
+        discord_mention_role: str | None = None,
+        clear_discord_mention_role: bool = False,
+        slack_mention: str | None = None,
+        telegram_mention: str | None = None,
+        dest_type: str | None = None,
+        min_severity: str | None = None,
+    ) -> tuple[AppConfig, str]:
+        g_state = self._load_global()
+        next_tg_chat = g_state.telegram_chat_id
+        if telegram_chat_id is not None:
+            cleaned_chat = telegram_chat_id.strip(_STRIP_CHARS)
+            if not TELEGRAM_CHAT_ID_RE.fullmatch(cleaned_chat):
+                raise ValueError("telegram_chat_id must be a non-zero numeric chat ID")
+            next_tg_chat = cleaned_chat
+
+        next_wh_role = g_state.discord_webhook_mention_role
+        if clear_discord_mention_role:
+            next_wh_role = None
+        elif discord_mention_role is not None:
+            if not SNOWFLAKE_RE.fullmatch(discord_mention_role):
+                raise ValueError("discord_mention_role must be a valid Discord role ID")
+            next_wh_role = discord_mention_role
+
+        next_slack_mention = g_state.slack_mention
+        if slack_mention is not None:
+            cleaned_sm = _sanitize_label(slack_mention, max_len=64)
+            next_slack_mention = None if cleaned_sm.lower() in {"", "none", "clear"} else cleaned_sm
+
+        next_tg_mention = g_state.telegram_mention
+        if telegram_mention is not None:
+            cleaned_tm = _sanitize_label(telegram_mention, max_len=64)
+            next_tg_mention = None if cleaned_tm.lower() in {"", "none", "clear"} else cleaned_tm
+
+        sev_map = dict(g_state.min_severity_by_type)
+        if min_severity is not None:
+            sev_val = min_severity.strip().lower()
+            if sev_val not in {"low", "medium", "high"}:
+                raise ValueError("min_severity must be low, medium, or high")
+            if dest_type is not None:
+                if dest_type not in _VALID_DEST_TYPES:
+                    raise ValueError(f"Unknown destination type: {dest_type}")
+                sev_map[dest_type] = sev_val
+            else:
+                for dt_key in _VALID_DEST_TYPES:
+                    sev_map[dt_key] = sev_val
+
+        updated = replace(
+            g_state,
+            telegram_chat_id=next_tg_chat,
+            discord_webhook_mention_role=next_wh_role,
+            slack_mention=next_slack_mention,
+            telegram_mention=next_tg_mention,
+            min_severity_by_type=sev_map,
+        )
+        self._store.set_setup_global(updated.to_json())
+        return self.current_config(), "Alert destination settings updated."
+
+    def format_status_summary(
+        self,
+        server_id: str,
+        *,
+        guild_name: str,
+        watched_channel_count: int,
+    ) -> str:
+        """Render a concise, secret-free status overview for `/setup status`."""
+        cfg = self.current_config()
+        tg_tok_set = bool(self._env.get("TELEGRAM_BOT_TOKEN", "").strip(_STRIP_CHARS))
+        return format_config_status_summary(
+            cfg,
+            server_id=server_id,
+            guild_name=guild_name,
+            watched_channel_count=watched_channel_count,
+            yaml_mode=False,
+            telegram_token_present=tg_tok_set,
+        )
+
+
+def format_config_status_summary(
+    cfg: AppConfig,
+    *,
+    server_id: str,
+    guild_name: str,
+    watched_channel_count: int,
+    yaml_mode: bool = False,
+    telegram_token_present: bool = False,
+) -> str:
+    """Render a secret-free status overview from any `AppConfig` (Zero-YAML or YAML mode)."""
+    m = cfg.modules
+    srv = next((s for s in cfg.servers if s.id == server_id), None)
+    mode_label = "YAML config (read-only)" if yaml_mode else "Zero-YAML + /setup"
+
+    lines: list[str] = [
+        f"**community-watcher setup — {_sanitize_label(guild_name)}** (`{server_id}`)",
+        f"Mode: `{mode_label}`",
+        "",
+        "**Modules**",
+        (
+            f"- `bot_watch`: {'on' if m.bot_watch.enabled else 'off'} "
+            f"(offline: {'on' if m.bot_watch.offline_enabled else 'off'}, "
+            f"after: {m.bot_watch.offline_after_seconds // 60}m)"
+        ),
+        f"- `bot_added`: {'on' if m.bot_added else 'off'}",
+        f"- `channel_watch`: {'on' if m.channel_watch else 'off'}",
+        "",
+        "**Watched bots in this server**",
+    ]
+    if srv is not None and srv.bots:
+        for bot in srv.bots:
+            key_tag = f" `{bot.preset_key}`" if bot.preset_key else ""
+            lines.append(f"- {_sanitize_label(bot.name)}{key_tag} (`{bot.user_id}`)")
+    else:
+        lines.append("- *(none — run `/setup bot-detect` or `/setup bot-add`)*")
+
+    lines.append("")
+    lines.append("**Watched channels in this server**")
+    if srv is not None:
+        ch = srv.channels
+        lines.append(
+            f"- Auto read-only/announcement: {'on' if ch.auto else 'off'} "
+            f"({watched_channel_count} active)"
+        )
+        lines.append(f"- Member role: {f'`{ch.member_role}`' if ch.member_role else 'none'}")
+        lines.append(
+            f"- Include overrides: {len(ch.include)} | Exclude overrides: {len(ch.exclude)}"
+        )
+    else:
+        lines.append("- *(server not yet enrolled)*")
+
+    lines.append("")
+    lines.append("**Alert destinations** *(secrets stay in Railway / host env vars)*")
+    if cfg.alerts:
+        for dest in cfg.alerts:
+            if isinstance(dest, SlackAlertConfig):
+                lines.append(f"- Slack (`{dest.webhook_env}` set, min={dest.min_severity.value})")
+            elif isinstance(dest, TelegramAlertConfig):
+                lines.append(
+                    f"- Telegram (`{dest.token_env}` set, chat=`{dest.chat_id}`, "
+                    f"min={dest.min_severity.value})"
+                )
+            elif isinstance(dest, DiscordWebhookAlertConfig):
+                lines.append(
+                    f"- Discord webhook (`{dest.url_env}` set, min={dest.min_severity.value})"
+                )
+            else:
+                lines.append(
+                    f"- Discord DM ({len(dest.users)} user(s): "
+                    f"{', '.join(f'`{u}`' for u in dest.users)}, min={dest.min_severity.value})"
+                )
+    else:
+        lines.append("- *(none configured — add a DM user via `/setup alerts` or set env vars)*")
+
+    if telegram_token_present and not any(isinstance(d, TelegramAlertConfig) for d in cfg.alerts):
+        lines.append(
+            "- *Tip: `TELEGRAM_BOT_TOKEN` is set; run `/setup alerts telegram_chat_id:...` "
+            "to activate Telegram.*"
+        )
+    lines.append(
+        f"- Heartbeat (`HEARTBEAT_URL`): {'configured' if cfg.heartbeat_url else 'not set'}"
+    )
+    return "\n".join(lines)[:1950]

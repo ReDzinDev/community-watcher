@@ -88,6 +88,7 @@ from community_watcher.health import (
     handle_fatal_error,
 )
 from community_watcher.presets import SNOWFLAKE_RE
+from community_watcher.setup_state import SetupController, load_zero_yaml_config
 from community_watcher.store import Store, StoreError
 
 logger = logging.getLogger(__name__)
@@ -239,7 +240,8 @@ def _fatal_message_for_reason(reason: str) -> str:
     if reason == "privileged_intent_refused":
         return (
             "Discord refused a required privileged gateway intent (Guild Presences); "
-            "enable it in the Discord Developer Portal or set modules.bot_watch.offline: false."
+            "enable it in the Discord Developer Portal or set WATCH_OFFLINE=false "
+            "(or modules.bot_watch.offline: false in YAML)."
         )
     return f"Fatal Discord connection error ({reason})."
 
@@ -580,6 +582,14 @@ def _resolve_config_source(
     return Path("config.yaml"), None, False
 
 
+def _has_yaml_source(args: argparse.Namespace, env: Mapping[str, str]) -> bool:
+    """Return True if an explicit YAML source or local `./config.yaml` exists."""
+    cfg_path, inline_yaml, explicit = _resolve_config_source(args, env)
+    if explicit or inline_yaml is not None:
+        return True
+    return cfg_path is not None and cfg_path.exists()
+
+
 def _load_app_config(args: argparse.Namespace, env: Mapping[str, str]) -> AppConfig:
     cfg_path, inline_yaml, _ = _resolve_config_source(args, env)
     if inline_yaml is not None:
@@ -587,6 +597,17 @@ def _load_app_config(args: argparse.Namespace, env: Mapping[str, str]) -> AppCon
     if cfg_path is None:
         raise ConfigError("config: no configuration file path provided")
     return load_config(cfg_path, env=env)
+
+
+def _load_app_config_or_zero_yaml(args: argparse.Namespace, env: Mapping[str, str]) -> AppConfig:
+    """Load YAML config if present/explicit, otherwise load Zero-YAML env + SQLite state."""
+    if _has_yaml_source(args, env):
+        return _load_app_config(args, env)
+    db_path = _resolve_data_dir(args, env) / "watcher.db"
+    if db_path.exists():
+        with Store(db_path) as store:
+            return load_zero_yaml_config(env=env, store=store)
+    return load_zero_yaml_config(env=env, store=None)
 
 
 def _resolve_data_dir(args: argparse.Namespace, env: Mapping[str, str]) -> Path:
@@ -667,9 +688,12 @@ async def _cmd_check(
     deps: CliDeps,
 ) -> int:
     try:
-        config = _load_app_config(args, env)
+        config = _load_app_config_or_zero_yaml(args, env)
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=stderr)
+        return EX_CONFIG
+    except (StoreError, sqlite3.Error, OSError) as exc:
+        print(f"Storage error: {type(exc).__name__}", file=stderr)
         return EX_CONFIG
 
     warnings: list[StartupWarning] = list(collect_static_startup_warnings(config))
@@ -910,9 +934,21 @@ async def _cmd_test_alerts(
     deps: CliDeps,
 ) -> int:
     try:
-        config = _load_app_config(args, env)
+        config = _load_app_config_or_zero_yaml(args, env)
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=stderr)
+        return EX_CONFIG
+    except (StoreError, sqlite3.Error, OSError) as exc:
+        print(f"Storage error: {type(exc).__name__}", file=stderr)
+        return EX_CONFIG
+
+    if not config.alerts:
+        print(
+            "Configuration error: no alert destinations configured; set alert env vars "
+            "(SLACK_WEBHOOK_URL, TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID, "
+            "DISCORD_ALERT_WEBHOOK, DISCORD_DM_USERS) or configure them via /setup alerts.",
+            file=stderr,
+        )
         return EX_CONFIG
 
     data_dir = _resolve_data_dir(args, env)
@@ -1078,8 +1114,11 @@ async def _cmd_run(
     deps: CliDeps,
 ) -> int:
     _ = stdout
+    yaml_mode = _has_yaml_source(args, env)
     try:
-        config = _load_app_config(args, env)
+        config = (
+            _load_app_config(args, env) if yaml_mode else load_zero_yaml_config(env=env, store=None)
+        )
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=stderr)
         return EX_CONFIG
@@ -1089,9 +1128,6 @@ async def _cmd_run(
         replace_handlers=(deps.client_factory is None),
     )
 
-    for warn in collect_static_startup_warnings(config):
-        logger.warning("startup_warning code=%s message=%s", warn.code, warn.message)
-
     data_dir = _resolve_data_dir(args, env)
     try:
         store = Store(data_dir / "watcher.db")
@@ -1100,6 +1136,26 @@ async def _cmd_run(
         if deps.client_factory is not None:
             logging.getLogger().removeHandler(handler)
         return EX_CONFIG
+
+    setup_controller: SetupController | None = None
+    if not yaml_mode:
+        setup_controller = SetupController(store=store, env=env)
+        try:
+            config = setup_controller.current_config()
+        except ConfigError as exc:
+            store.close()
+            print(f"Configuration error: {exc}", file=stderr)
+            if deps.client_factory is not None:
+                logging.getLogger().removeHandler(handler)
+            return EX_CONFIG
+        logger.info(
+            "startup_mode mode=zero_yaml servers=%d alerts=%d",
+            len(config.servers),
+            len(config.alerts),
+        )
+
+    for warn in collect_static_startup_warnings(config):
+        logger.warning("startup_warning code=%s message=%s", warn.code, warn.message)
 
     loop = asyncio.get_running_loop()
     installed_signals: list[signal.Signals] = []
@@ -1147,9 +1203,66 @@ async def _cmd_run(
         startup_notice_sent = False
         gateway_retry_attempt = 0
 
+        async def _apply_hot_config(new_cfg: AppConfig) -> None:
+            nonlocal config
+            config = new_cfg
+            new_allowed = {DISCORD_STATUS_URL} | {
+                bot.status_page
+                for srv in new_cfg.servers
+                for bot in srv.bots
+                if bot.status_page is not None
+            }
+            new_senders = deps.sender_factory(new_cfg) if deps.sender_factory is not None else None
+            await active_delivery.update_destinations(
+                new_cfg.alerts,
+                allowed_status_urls=new_allowed,
+                senders=new_senders,
+            )
+            if runtime is not None:
+                runtime.update_config(new_cfg)
+            if client is not None and hasattr(client, "update_config"):
+                client.update_config(new_cfg)
+
+        def _enqueue_setup_test_alerts() -> tuple[int, int]:
+            samples = build_test_alert_samples()
+            if not config.alerts:
+                return len(samples), 0
+            for sample in samples:
+                active_delivery.enqueue(sample)
+            return len(samples), len(config.alerts)
+
         async def _on_ready(ready_client: Any) -> None:
             nonlocal startup_notice_sent, gateway_retry_attempt
             gateway_retry_attempt = 0
+            if setup_controller is not None:
+                discover_fn = getattr(ready_client, "discover_joined_guilds_for_setup", None)
+                if discover_fn is not None:
+                    already_enrolled = set(store.list_guild_setups())
+                    try:
+                        joined_info = cast(
+                            list[tuple[str, str | None, tuple[str, ...]]],
+                            await discover_fn(skip_server_ids=already_enrolled),
+                        )
+                    except Exception as exc:
+                        logger.warning("guild_auto_enroll_scan_failed error=%s", type(exc).__name__)
+                        joined_info = []
+                    any_enrolled = False
+                    latest_cfg = config
+                    for gid, owner_id, preset_keys in joined_info:
+                        latest_cfg, enrolled = setup_controller.auto_enroll_guild(
+                            gid,
+                            owner_id=owner_id,
+                            detected_presets=preset_keys,
+                        )
+                        if enrolled:
+                            any_enrolled = True
+                            logger.info(
+                                "guild_auto_enrolled server=%s presets=%d",
+                                gid,
+                                len(preset_keys),
+                            )
+                    if any_enrolled:
+                        await _apply_hot_config(latest_cfg)
             if not startup_notice_sent:
                 overrides = deps.webhook_endpoint_overrides or {}
 
@@ -1221,7 +1334,14 @@ async def _cmd_run(
             return (
                 deps.client_factory(config, _on_ready)
                 if deps.client_factory is not None
-                else DiscordPyClient(config=config, on_ready_callback=_on_ready)
+                else DiscordPyClient(
+                    config=config,
+                    on_ready_callback=_on_ready,
+                    setup_controller=setup_controller,
+                    on_config_updated=_apply_hot_config,
+                    enqueue_test_alerts=_enqueue_setup_test_alerts,
+                    enqueue_audit_alert=active_delivery.enqueue,
+                )
             )
 
         client = _create_client()

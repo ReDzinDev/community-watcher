@@ -333,6 +333,44 @@ class IncidentTracker:
             self._resolved_hold = snap_resolved
             raise
 
+    def set_offline_after_seconds(self, seconds: int) -> None:
+        """Update the offline confirmation window for subsequent polls."""
+        if seconds < MIN_OFFLINE_AFTER_SECONDS:
+            raise ValueError(
+                f"offline_after_seconds must be >= {MIN_OFFLINE_AFTER_SECONDS}, got {seconds}"
+            )
+        self._offline_after_seconds = seconds
+
+    def prune_unmonitored(self, is_monitored: Callable[[IncidentKind, str, str], bool]) -> None:
+        """Drop active, buffered, and persisted incidents that are no longer monitored."""
+
+        def _work() -> None:
+            for key in list(self._active):
+                if not is_monitored(key.kind, key.server_id, key.target_id):
+                    self._active.pop(key, None)
+                    self._remove_from_open_hold(key)
+                    self._pop_from_resolved_hold(key)
+                    self._delete_persisted(key)
+            for kind in list(self._resolved_hold):
+                bucket = self._resolved_hold[kind]
+                for key in list(bucket.items):
+                    if not is_monitored(key.kind, key.server_id, key.target_id):
+                        bucket.items.pop(key, None)
+                        self._delete_persisted(key)
+                if not bucket.items:
+                    del self._resolved_hold[kind]
+            if self._store is not None:
+                for row in self._store.list_incidents():
+                    try:
+                        kind = IncidentKind(row.kind)
+                    except ValueError:
+                        self._store.delete_incident(row.incident_key)
+                        continue
+                    if not is_monitored(kind, row.server_id, row.target_id):
+                        self._store.delete_incident(row.incident_key)
+
+        self._run_atomic(_work)
+
     def active_records(self) -> tuple[IncidentRecord, ...]:
         """Return currently active (pending, open, or clearing) incident records."""
         return tuple(self._active.values())

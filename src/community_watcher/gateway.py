@@ -7,14 +7,15 @@ import datetime as dt
 import json
 import logging
 import time
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Protocol, cast
+from typing import Literal, Protocol, cast
 from urllib.parse import urlparse
 
 import aiohttp
 import discord
+from discord import app_commands
 
 from community_watcher.alerts.model import Alert, AlertLink
 from community_watcher.config import (
@@ -56,6 +57,11 @@ from community_watcher.delivery.base import HTTP_TIMEOUT_SECONDS, MAX_RESPONSE_B
 from community_watcher.delivery.discord_dm import DmSendError
 from community_watcher.health import EX_CONFIG as EX_CONFIG
 from community_watcher.presets import load_presets, preset_by_user_id
+from community_watcher.setup_state import (
+    SetupController,
+    format_config_status_summary,
+    is_server_owner,
+)
 from community_watcher.store import Store
 
 logger = logging.getLogger(__name__)
@@ -244,11 +250,11 @@ def required_permission_names(modules: ModulesConfig) -> tuple[str, ...]:
 
 
 def build_invite_url(application_id: str, modules: ModulesConfig) -> str:
-    """Build an OAuth2 bot invite URL with only the required permission bits."""
+    """Build an OAuth2 bot invite URL with only the required permissions and slash commands."""
     perms = required_permissions_int(modules)
     return (
         f"https://discord.com/oauth2/authorize"
-        f"?client_id={application_id}&scope=bot&permissions={perms}"
+        f"?client_id={application_id}&scope=bot%20applications.commands&permissions={perms}"
     )
 
 
@@ -438,6 +444,68 @@ class WatcherRuntime:
     def set_backend(self, backend: DiscordBackend) -> None:
         """Swap the underlying Discord backend (e.g. after a fresh client retry)."""
         self._backend = backend
+
+    def update_config(self, new_config: AppConfig) -> None:
+        """Hot-reload monitoring config without dropping active incidents for kept targets."""
+        prev_servers = dict(self._servers_by_id)
+        was_audit = self._config.modules.bot_watch.enabled or self._config.modules.bot_added
+
+        self._config = new_config
+        self._servers_by_id = {s.id: s for s in new_config.servers}
+        self._tracker.set_offline_after_seconds(new_config.modules.bot_watch.offline_after_seconds)
+        self._tracker.prune_unmonitored(self._is_incident_monitored)
+
+        utc_now = self._utc_clock()
+        active_servers = set(self._servers_by_id)
+        with self._store.transaction():
+            self._store.purge_removed_servers(active_servers)
+            for ch_row in self._store.list_channels():
+                if ch_row.unwatched_since is not None:
+                    continue
+                if not new_config.modules.channel_watch or ch_row.server_id not in active_servers:
+                    self._store.mark_channel_unwatched(ch_row.channel_id, utc_now)
+
+        if not new_config.modules.channel_watch:
+            self._readable_channel_ids.clear()
+        else:
+            for sid in list(self._readable_channel_ids):
+                srv = self._servers_by_id.get(sid)
+                prev_srv = prev_servers.get(sid)
+                if srv is None or (prev_srv is not None and srv.channels != prev_srv.channels):
+                    self._readable_channel_ids.pop(sid, None)
+
+        now_audit = new_config.modules.bot_watch.enabled or new_config.modules.bot_added
+        new_servers = active_servers - set(prev_servers)
+        if now_audit and not was_audit:
+            self.mark_catchup_pending(active_servers)
+        elif new_servers:
+            self.mark_catchup_pending(new_servers)
+        self.trigger_poll()
+
+    def watched_channel_count_for(self, server_id: str) -> int:
+        """Return currently computed watched channel count for `server_id`."""
+        if not self._config.modules.channel_watch:
+            return 0
+        srv = self._servers_by_id.get(server_id)
+        if srv is None:
+            return 0
+        snap = self._backend.get_guild(server_id)
+        if snap is None or not snap.available:
+            return 0
+        everyone_perms = snap.role_permissions.get(snap.everyone_role_id, 0)
+        mr_perms = (
+            snap.role_permissions.get(srv.channels.member_role)
+            if srv.channels.member_role is not None
+            else None
+        )
+        res = compute_watched_channels(
+            snap.channels,
+            everyone_role_id=snap.everyone_role_id,
+            everyone_permissions=everyone_perms,
+            member_role_permissions=mr_perms,
+            config=srv.channels,
+        )
+        return len(res.watched)
 
     def mark_catchup_pending(self, server_ids: Iterable[str] | None = None) -> None:
         """Prevent live audit entries from advancing SQLite cursor until catch-up finishes."""
@@ -1534,6 +1602,662 @@ def _convert_channel_snapshots(
     return tuple(channels)
 
 
+async def _detect_guild_bots(
+    guild: discord.Guild,
+    watcher_uid: str,
+) -> tuple[tuple[DiscoveredBot, ...], tuple[DiscoveredBot, ...]]:
+    """Detect preset and other bots in `guild` via role tags + REST (zero Members intent)."""
+    presets = load_presets()
+    candidate_ids: set[str] = {p.user_id for p in presets.values()}
+    for role in guild.roles:
+        tags = role.tags
+        if tags is not None and tags.bot_id is not None:
+            candidate_ids.add(str(tags.bot_id))
+    candidate_ids.discard(watcher_uid)
+
+    found_presets: list[DiscoveredBot] = []
+    found_others: list[DiscoveredBot] = []
+    for cid in sorted(candidate_ids):
+        try:
+            member = await guild.fetch_member(int(cid))
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            continue
+        if not member.bot:
+            continue
+        preset = preset_by_user_id(cid)
+        if preset is not None:
+            found_presets.append(
+                DiscoveredBot(user_id=cid, name=preset.name, preset_key=preset.key)
+            )
+        else:
+            display = member.display_name or member.name or f"Bot {cid}"
+            found_others.append(DiscoveredBot(user_id=cid, name=display, preset_key=None))
+
+    found_presets.sort(key=lambda b: b.preset_key or b.user_id)
+    found_others.sort(key=lambda b: b.user_id)
+    return tuple(found_presets), tuple(found_others)
+
+
+class _SetupStatusView(discord.ui.View):
+    """Owner-only quick action buttons attached to `/setup status`."""
+
+    def __init__(self, client: DiscordPyClient, *, guild_id: int, owner_id: str) -> None:
+        super().__init__(timeout=300)
+        self._client = client
+        self._guild_id = guild_id
+        self._owner_id = owner_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not is_server_owner(str(interaction.user.id), self._owner_id):
+            await interaction.response.send_message(
+                "Only the server owner can use `/setup` controls.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="Auto-detect bots", style=discord.ButtonStyle.primary)
+    async def detect_bots_btn(
+        self,
+        interaction: discord.Interaction,
+        _button: discord.ui.Button[_SetupStatusView],
+    ) -> None:
+        ctrl = self._client.setup_controller
+        if ctrl is None:
+            await interaction.response.send_message(
+                "Running in YAML config mode. Remove `config.yaml` / `CONFIG_PATH` / "
+                "`CONFIG_YAML` to manage settings with `/setup`.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        guild = interaction.guild
+        if guild is None:
+            await interaction.response.send_message(
+                "Run `/setup` inside a Discord server.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        preset_bots, _ = await _detect_guild_bots(guild, self._client.watcher_user_id)
+        preset_keys = tuple(b.preset_key for b in preset_bots if b.preset_key is not None)
+        new_cfg, summary = ctrl.apply_detected_bots(str(guild.id), preset_keys=preset_keys)
+        await self._client.apply_setup_change(
+            guild=guild,
+            actor_id=str(interaction.user.id),
+            new_config=new_cfg,
+            summary=summary,
+        )
+        await interaction.followup.send(
+            summary,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @discord.ui.button(label="Send test alerts", style=discord.ButtonStyle.secondary)
+    async def test_alerts_btn(
+        self,
+        interaction: discord.Interaction,
+        _button: discord.ui.Button[_SetupStatusView],
+    ) -> None:
+        msg = self._client.trigger_setup_test_alerts()
+        await interaction.response.send_message(
+            msg,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
+class _SetupGroup(app_commands.Group):
+    """Server-owner-only `/setup` slash command group (no secrets ever enter Discord)."""
+
+    def __init__(self, client: DiscordPyClient) -> None:
+        super().__init__(
+            name="setup",
+            description="Configure community-watcher (server owner only)",
+            guild_only=True,
+            default_permissions=discord.Permissions(administrator=True),
+        )
+        self._client = client
+
+    async def _require_owner(self, interaction: discord.Interaction) -> discord.Guild | None:
+        guild = interaction.guild
+        if guild is None:
+            await interaction.response.send_message(
+                "Run `/setup` inside a Discord server.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return None
+        owner_id = str(guild.owner_id) if guild.owner_id is not None else None
+        if not is_server_owner(str(interaction.user.id), owner_id):
+            await interaction.response.send_message(
+                "Only the server owner can run `/setup`.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return None
+        return guild
+
+    async def _require_writable(
+        self, interaction: discord.Interaction
+    ) -> tuple[discord.Guild, SetupController] | None:
+        guild = await self._require_owner(interaction)
+        if guild is None:
+            return None
+        ctrl = self._client.setup_controller
+        if ctrl is None:
+            await interaction.response.send_message(
+                "Watcher is running in YAML config mode. Remove `config.yaml`, "
+                "`CONFIG_PATH`, and `CONFIG_YAML` to manage settings with `/setup`.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return None
+        return guild, ctrl
+
+    @app_commands.command(name="status", description="Show current watcher setup for this server")
+    async def status(self, interaction: discord.Interaction) -> None:
+        guild = await self._require_owner(interaction)
+        if guild is None:
+            return
+        sid = str(guild.id)
+        ch_count = (
+            self._client.runtime.watched_channel_count_for(sid)
+            if self._client.runtime is not None
+            else 0
+        )
+        ctrl = self._client.setup_controller
+        if ctrl is not None:
+            text = ctrl.format_status_summary(
+                sid,
+                guild_name=guild.name,
+                watched_channel_count=ch_count,
+            )
+            owner_id = str(guild.owner_id) if guild.owner_id is not None else ""
+            view = _SetupStatusView(self._client, guild_id=guild.id, owner_id=owner_id)
+            await interaction.response.send_message(
+                text,
+                view=view,
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        else:
+            text = format_config_status_summary(
+                self._client.current_config,
+                server_id=sid,
+                guild_name=guild.name,
+                watched_channel_count=ch_count,
+                yaml_mode=True,
+            )
+            await interaction.response.send_message(
+                text,
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
+    @app_commands.command(name="modules", description="Toggle monitoring modules and offline timer")
+    @app_commands.describe(
+        bot_watch="Watch security bots for removal (true/false)",
+        offline="Also alert when watched bots go offline (requires Guild Presences intent)",
+        offline_after_minutes="Minutes a bot must stay offline before alerting (4-60)",
+        bot_added="Alert when any new bot is added to the server",
+        channel_watch="Alert on unusual senders in read-only/announcement channels",
+        this_server="Monitor this server (set false in a backup DM-only server)",
+    )
+    async def modules(
+        self,
+        interaction: discord.Interaction,
+        bot_watch: bool | None = None,
+        offline: bool | None = None,
+        offline_after_minutes: app_commands.Range[int, 4, 60] | None = None,
+        bot_added: bool | None = None,
+        channel_watch: bool | None = None,
+        this_server: bool | None = None,
+    ) -> None:
+        ctx = await self._require_writable(interaction)
+        if ctx is None:
+            return
+        guild, ctrl = ctx
+        if all(
+            v is None
+            for v in (
+                bot_watch,
+                offline,
+                offline_after_minutes,
+                bot_added,
+                channel_watch,
+                this_server,
+            )
+        ):
+            await interaction.response.send_message(
+                "Specify at least one module option (`bot_watch`, `offline`, "
+                "`offline_after_minutes`, `bot_added`, `channel_watch`, or `this_server`).",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        summaries: list[str] = []
+        new_cfg = ctrl.current_config()
+        try:
+            if any(
+                v is not None
+                for v in (bot_watch, offline, offline_after_minutes, bot_added, channel_watch)
+            ):
+                new_cfg, msg = ctrl.update_modules(
+                    bot_watch=bot_watch,
+                    offline=offline,
+                    offline_after_minutes=offline_after_minutes,
+                    bot_added=bot_added,
+                    channel_watch=channel_watch,
+                )
+                summaries.append(msg)
+            if this_server is not None:
+                new_cfg, msg = ctrl.set_server_enabled(str(guild.id), enabled=this_server)
+                summaries.append(msg)
+        except ValueError as exc:
+            await interaction.response.send_message(
+                f"Invalid option: {exc}",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        summary = " ".join(summaries)
+        await self._client.apply_setup_change(
+            guild=guild,
+            actor_id=str(interaction.user.id),
+            new_config=new_cfg,
+            summary=summary,
+        )
+        needed_intents = build_intents(new_cfg.modules).value
+        if needed_intents & ~self._client.intents.value:
+            summary += (
+                "\nNote: enabling this module requires a watcher restart/redeploy so "
+                "Discord subscribes to the newly required gateway intent."
+            )
+        await interaction.response.send_message(
+            summary,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @app_commands.command(name="bot-add", description="Add a security bot to watch in this server")
+    @app_commands.describe(
+        preset="Built-in security bot preset (e.g. wick, beemo, carl-bot)",
+        bot="Pick a bot member in this server",
+        bot_id="Optional numeric bot user ID (if not choosing preset or member)",
+        name="Optional friendly name for a custom bot",
+    )
+    async def bot_add(
+        self,
+        interaction: discord.Interaction,
+        preset: str | None = None,
+        bot: discord.Member | None = None,
+        bot_id: str | None = None,
+        name: str | None = None,
+    ) -> None:
+        ctx = await self._require_writable(interaction)
+        if ctx is None:
+            return
+        guild, ctrl = ctx
+
+        ref: str | None = None
+        custom_name = name
+        if preset is not None and preset.strip():
+            ref = preset.strip()
+        elif bot is not None:
+            if not bot.bot:
+                await interaction.response.send_message(
+                    "Selected member is not a Discord bot account.",
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+            if str(bot.id) == self._client.watcher_user_id:
+                await interaction.response.send_message(
+                    "Cannot watch the watcher bot itself.",
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+            ref = str(bot.id)
+            if not custom_name:
+                custom_name = bot.display_name or bot.name
+        elif bot_id is not None and bot_id.strip():
+            if bot_id.strip() == self._client.watcher_user_id:
+                await interaction.response.send_message(
+                    "Cannot watch the watcher bot itself.",
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+            ref = bot_id.strip()
+        else:
+            await interaction.response.send_message(
+                "Provide `preset`, `bot`, or `bot_id` to add a watched bot.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        try:
+            new_cfg, summary = ctrl.add_bot(str(guild.id), ref=ref, custom_name=custom_name)
+        except ValueError as exc:
+            await interaction.response.send_message(
+                f"Could not add bot: {exc}",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await self._client.apply_setup_change(
+            guild=guild,
+            actor_id=str(interaction.user.id),
+            new_config=new_cfg,
+            summary=summary,
+        )
+        await interaction.response.send_message(
+            summary,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @bot_add.autocomplete("preset")
+    async def _preset_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        guild = interaction.guild
+        owner_id = str(guild.owner_id) if guild is not None and guild.owner_id is not None else None
+        if not is_server_owner(str(interaction.user.id), owner_id):
+            return []
+        needle = current.strip().lower()
+        choices: list[app_commands.Choice[str]] = []
+        for key, preset in sorted(load_presets().items()):
+            if not needle or needle in key.lower() or needle in preset.name.lower():
+                choices.append(app_commands.Choice(name=f"{preset.name} ({key})", value=key))
+        return choices[:25]
+
+    @app_commands.command(name="bot-remove", description="Stop watching a bot in this server")
+    @app_commands.describe(bot="Watched bot preset key or user ID to remove")
+    async def bot_remove(
+        self,
+        interaction: discord.Interaction,
+        bot: str,
+    ) -> None:
+        ctx = await self._require_writable(interaction)
+        if ctx is None:
+            return
+        guild, ctrl = ctx
+        new_cfg, summary = ctrl.remove_bot(str(guild.id), ref=bot)
+        await self._client.apply_setup_change(
+            guild=guild,
+            actor_id=str(interaction.user.id),
+            new_config=new_cfg,
+            summary=summary,
+        )
+        await interaction.response.send_message(
+            summary,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @bot_remove.autocomplete("bot")
+    async def _watched_bot_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        guild = interaction.guild
+        owner_id = str(guild.owner_id) if guild is not None and guild.owner_id is not None else None
+        if guild is None or not is_server_owner(str(interaction.user.id), owner_id):
+            return []
+        srv = next((s for s in self._client.current_config.servers if s.id == str(guild.id)), None)
+        if srv is None:
+            return []
+        needle = current.strip().lower()
+        choices: list[app_commands.Choice[str]] = []
+        for b in srv.bots:
+            val = b.preset_key or b.user_id
+            label = f"{b.name} ({val})"
+            if not needle or needle in label.lower() or needle in b.user_id:
+                choices.append(app_commands.Choice(name=label[:100], value=val))
+        return choices[:25]
+
+    @app_commands.command(
+        name="bot-detect",
+        description="Scan this server for security bots and add them automatically",
+    )
+    @app_commands.describe(
+        include_other_bots="Also add non-preset bots found via managed bot roles (default: false)",
+    )
+    async def bot_detect(
+        self,
+        interaction: discord.Interaction,
+        include_other_bots: bool = False,
+    ) -> None:
+        ctx = await self._require_writable(interaction)
+        if ctx is None:
+            return
+        guild, ctrl = ctx
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        preset_bots, other_bots = await _detect_guild_bots(guild, self._client.watcher_user_id)
+        preset_keys = tuple(b.preset_key for b in preset_bots if b.preset_key is not None)
+        extra_pairs = tuple((b.user_id, b.name) for b in other_bots) if include_other_bots else ()
+        new_cfg, summary = ctrl.apply_detected_bots(
+            str(guild.id),
+            preset_keys=preset_keys,
+            other_bots=extra_pairs,
+        )
+        await self._client.apply_setup_change(
+            guild=guild,
+            actor_id=str(interaction.user.id),
+            new_config=new_cfg,
+            summary=summary,
+        )
+        await interaction.followup.send(
+            summary,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @app_commands.command(
+        name="channels",
+        description="Configure watched read-only and announcement channels in this server",
+    )
+    @app_commands.describe(
+        auto="Automatically watch read-only and announcement channels (true/false)",
+        member_role="Role that ordinary members receive (for read-only detection)",
+        clear_member_role="Clear the configured member_role",
+        include_channel="Force-watch a specific text/announcement channel",
+        exclude_channel="Exclude a specific channel from channel watch",
+        remove_override="Remove a channel from include/exclude overrides",
+    )
+    async def channels(
+        self,
+        interaction: discord.Interaction,
+        auto: bool | None = None,
+        member_role: discord.Role | None = None,
+        clear_member_role: bool = False,
+        include_channel: discord.TextChannel | None = None,
+        exclude_channel: discord.TextChannel | None = None,
+        remove_override: discord.TextChannel | None = None,
+    ) -> None:
+        ctx = await self._require_writable(interaction)
+        if ctx is None:
+            return
+        guild, ctrl = ctx
+        if (
+            auto is None
+            and member_role is None
+            and not clear_member_role
+            and include_channel is None
+            and exclude_channel is None
+            and remove_override is None
+        ):
+            await interaction.response.send_message(
+                "Specify at least one channel option (`auto`, `member_role`, "
+                "`clear_member_role`, `include_channel`, `exclude_channel`, or `remove_override`).",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        try:
+            new_cfg, summary = ctrl.update_channels(
+                str(guild.id),
+                auto=auto,
+                member_role=str(member_role.id) if member_role is not None else None,
+                clear_member_role=clear_member_role,
+                include_add=str(include_channel.id) if include_channel is not None else None,
+                exclude_add=str(exclude_channel.id) if exclude_channel is not None else None,
+                remove_override=str(remove_override.id) if remove_override is not None else None,
+            )
+        except ValueError as exc:
+            await interaction.response.send_message(
+                f"Invalid channel option: {exc}",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await self._client.apply_setup_change(
+            guild=guild,
+            actor_id=str(interaction.user.id),
+            new_config=new_cfg,
+            summary=summary,
+        )
+        await interaction.response.send_message(
+            summary,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @app_commands.command(
+        name="alerts",
+        description="Configure non-secret alert options (tokens/webhooks stay in env vars)",
+    )
+    @app_commands.describe(
+        dm_add="Add a Discord user to receive alert DMs",
+        dm_remove="Remove a Discord user from alert DMs",
+        telegram_chat_id="Numeric Telegram chat ID (requires TELEGRAM_BOT_TOKEN env var)",
+        webhook_mention_role="Role to ping on HIGH alerts via Discord alert webhook",
+        clear_webhook_mention_role="Clear the Discord webhook mention role",
+        slack_mention="Slack mention string for HIGH alerts (e.g. <!here>, or 'none' to clear)",
+        telegram_mention="Telegram mention string for HIGH alerts (or 'none' to clear)",
+        destination="Destination type to apply min_severity to (omit for all)",
+        min_severity="Minimum alert severity (low, medium, high)",
+    )
+    async def alerts(
+        self,
+        interaction: discord.Interaction,
+        dm_add: discord.User | None = None,
+        dm_remove: discord.User | None = None,
+        telegram_chat_id: str | None = None,
+        webhook_mention_role: discord.Role | None = None,
+        clear_webhook_mention_role: bool = False,
+        slack_mention: str | None = None,
+        telegram_mention: str | None = None,
+        destination: Literal["slack", "telegram", "discord_webhook", "discord_dm"] | None = None,
+        min_severity: Literal["low", "medium", "high"] | None = None,
+    ) -> None:
+        ctx = await self._require_writable(interaction)
+        if ctx is None:
+            return
+        guild, ctrl = ctx
+        if (
+            all(
+                v is None
+                for v in (
+                    dm_add,
+                    dm_remove,
+                    telegram_chat_id,
+                    webhook_mention_role,
+                    slack_mention,
+                    telegram_mention,
+                    min_severity,
+                )
+            )
+            and not clear_webhook_mention_role
+        ):
+            await interaction.response.send_message(
+                "Specify an alert option (`dm_add`, `dm_remove`, `telegram_chat_id`, "
+                "`webhook_mention_role`, `slack_mention`, `telegram_mention`, or `min_severity`).\n"
+                "Webhook URLs and bot tokens stay strictly in Railway / host env vars "
+                "(`SLACK_WEBHOOK_URL`, `TELEGRAM_BOT_TOKEN`, `DISCORD_ALERT_WEBHOOK`).",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        summaries: list[str] = []
+        new_cfg = ctrl.current_config()
+        try:
+            if dm_add is not None:
+                new_cfg, msg = ctrl.add_dm_user(str(dm_add.id))
+                summaries.append(msg)
+            if dm_remove is not None:
+                new_cfg, msg = ctrl.remove_dm_user(str(dm_remove.id))
+                summaries.append(msg)
+            if (
+                telegram_chat_id is not None
+                or webhook_mention_role is not None
+                or clear_webhook_mention_role
+                or slack_mention is not None
+                or telegram_mention is not None
+                or min_severity is not None
+            ):
+                new_cfg, msg = ctrl.update_alert_options(
+                    telegram_chat_id=telegram_chat_id,
+                    discord_mention_role=(
+                        str(webhook_mention_role.id) if webhook_mention_role is not None else None
+                    ),
+                    clear_discord_mention_role=clear_webhook_mention_role,
+                    slack_mention=slack_mention,
+                    telegram_mention=telegram_mention,
+                    dest_type=destination,
+                    min_severity=min_severity,
+                )
+                summaries.append(msg)
+        except ValueError as exc:
+            await interaction.response.send_message(
+                f"Invalid alert option: {exc}",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        combined = " ".join(summaries)
+        await self._client.apply_setup_change(
+            guild=guild,
+            actor_id=str(interaction.user.id),
+            new_config=new_cfg,
+            summary=combined,
+        )
+        await interaction.response.send_message(
+            combined,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @app_commands.command(
+        name="test-alerts",
+        description="Send marked [TEST] sample alerts (no pings) to every active destination",
+    )
+    async def test_alerts(self, interaction: discord.Interaction) -> None:
+        guild = await self._require_owner(interaction)
+        if guild is None:
+            return
+        msg = self._client.trigger_setup_test_alerts()
+        await interaction.response.send_message(
+            msg,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
 class DiscordPyClient(discord.Client):
     """Thin discord.py gateway adapter implementing DiscordBackend (no member-list chunking)."""
 
@@ -1542,6 +2266,10 @@ class DiscordPyClient(discord.Client):
         *,
         config: AppConfig,
         on_ready_callback: Callable[[DiscordPyClient], Awaitable[None]] | None = None,
+        setup_controller: SetupController | None = None,
+        on_config_updated: Callable[[AppConfig], Awaitable[None]] | None = None,
+        enqueue_test_alerts: Callable[[], tuple[int, int]] | None = None,
+        enqueue_audit_alert: Callable[[Alert], object] | None = None,
     ) -> None:
         super().__init__(
             intents=build_intents(config.modules),
@@ -1551,9 +2279,121 @@ class DiscordPyClient(discord.Client):
         )
         self._config = config
         self._on_ready_callback = on_ready_callback
+        self._setup_controller = setup_controller
+        self._on_config_updated = on_config_updated
+        self._enqueue_test_alerts = enqueue_test_alerts
+        self._enqueue_audit_alert = enqueue_audit_alert
         self.runtime: WatcherRuntime | None = None
         self._ready_once = False
         self._gateway_connected = False
+        self._synced_guild_ids: set[int] = set()
+
+        self.tree: app_commands.CommandTree[DiscordPyClient] = app_commands.CommandTree(self)
+        self._setup_group = _SetupGroup(self)
+        self.tree.add_command(self._setup_group)
+        self.tree.on_error = self._on_app_command_error  # type: ignore[method-assign]
+
+    @property
+    def current_config(self) -> AppConfig:
+        return self._config
+
+    @property
+    def setup_controller(self) -> SetupController | None:
+        return self._setup_controller
+
+    def update_config(self, new_config: AppConfig) -> None:
+        """Update cached config reference after a `/setup` change."""
+        self._config = new_config
+
+    async def _on_app_command_error(
+        self,
+        interaction: discord.Interaction,
+        error: app_commands.AppCommandError,
+    ) -> None:
+        logger.error("slash_command_error error=%s", type(error).__name__)
+        if not interaction.response.is_done():
+            try:
+                await interaction.response.send_message(
+                    "Setup command failed; check watcher logs.",
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except Exception:
+                return
+
+    async def apply_setup_change(
+        self,
+        *,
+        guild: discord.Guild,
+        actor_id: str,
+        new_config: AppConfig,
+        summary: str,
+    ) -> None:
+        """Apply hot-reloaded config, log change, and emit a quiet LOW audit trail alert."""
+        self._config = new_config
+        if self._on_config_updated is not None:
+            await self._on_config_updated(new_config)
+        logger.info("setup_updated server=%s actor=%s", guild.id, actor_id)
+        if self._enqueue_audit_alert is not None:
+            self._enqueue_audit_alert(
+                Alert(
+                    severity=Severity.LOW,
+                    title=f"Watcher setup updated in {guild.name}",
+                    lines=(
+                        f"Updated by server owner ({actor_id}).",
+                        summary,
+                    ),
+                    mention=False,
+                )
+            )
+
+    def trigger_setup_test_alerts(self) -> str:
+        """Queue `[TEST]` sample alerts and return a short ephemeral status message."""
+        if self._enqueue_test_alerts is None:
+            return "Test alert delivery is not available in this mode."
+        sample_count, dest_count = self._enqueue_test_alerts()
+        if dest_count == 0:
+            return (
+                "No alert destinations are active yet. Add a DM user via "
+                "`/setup alerts dm_add:@you` or set `SLACK_WEBHOOK_URL` / "
+                "`TELEGRAM_BOT_TOKEN` / `DISCORD_ALERT_WEBHOOK` in your host environment."
+            )
+        return (
+            f"Queued {sample_count} `[TEST]` sample alert(s) (no pings) to "
+            f"{dest_count} destination(s)."
+        )
+
+    async def discover_joined_guilds_for_setup(
+        self,
+        *,
+        skip_server_ids: Collection[str] = (),
+    ) -> list[tuple[str, str | None, tuple[str, ...]]]:
+        """Detect preset security bots in newly seen joined guilds for Zero-YAML auto-enroll."""
+        skip = set(skip_server_ids)
+        results: list[tuple[str, str | None, tuple[str, ...]]] = []
+        for guild in self.guilds:
+            sid = str(guild.id)
+            if guild.unavailable or sid in skip:
+                continue
+            owner_id = str(guild.owner_id) if guild.owner_id is not None else None
+            preset_bots, _ = await _detect_guild_bots(guild, self.watcher_user_id)
+            preset_keys = tuple(b.preset_key for b in preset_bots if b.preset_key is not None)
+            results.append((sid, owner_id, preset_keys))
+        return results
+
+    async def _sync_setup_commands_for_guild(self, guild: discord.Guild) -> None:
+        if guild.id in self._synced_guild_ids:
+            return
+        try:
+            self.tree.copy_global_to(guild=guild)
+            await self.tree.sync(guild=guild)
+            self._synced_guild_ids.add(guild.id)
+        except Exception as exc:
+            logger.warning(
+                "slash_command_sync_failed server=%s error=%s",
+                guild.id,
+                type(exc).__name__,
+            )
 
     @property
     def watcher_user_id(self) -> str:
@@ -1801,10 +2641,39 @@ class DiscordPyClient(discord.Client):
                 self._ready_once = True
             except Exception as exc:
                 logger.error("on_ready_callback_failed error=%s", type(exc).__name__)
+        for guild in self.guilds:
+            if not guild.unavailable:
+                await self._sync_setup_commands_for_guild(guild)
         if self.runtime is not None:
             for srv in self._config.servers:
                 await self.runtime.run_audit_catchup(srv.id)
             self.runtime.trigger_poll()
+
+    async def on_guild_join(self, guild: discord.Guild) -> None:
+        await self._sync_setup_commands_for_guild(guild)
+        ctrl = self._setup_controller
+        if ctrl is not None and not ctrl.has_guild_setup(str(guild.id)):
+            try:
+                preset_bots, _ = await _detect_guild_bots(guild, self.watcher_user_id)
+                preset_keys = tuple(b.preset_key for b in preset_bots if b.preset_key is not None)
+                owner_id = str(guild.owner_id) if guild.owner_id is not None else None
+                new_cfg, enrolled = ctrl.auto_enroll_guild(
+                    str(guild.id),
+                    owner_id=owner_id,
+                    detected_presets=preset_keys,
+                )
+                if enrolled:
+                    self._config = new_cfg
+                    if self._on_config_updated is not None:
+                        await self._on_config_updated(new_cfg)
+                    if self.runtime is not None:
+                        await self.runtime.run_audit_catchup(str(guild.id))
+            except Exception as exc:
+                logger.warning(
+                    "guild_auto_enroll_failed server=%s error=%s",
+                    guild.id,
+                    type(exc).__name__,
+                )
 
     async def on_resumed(self) -> None:
         self._gateway_connected = True
@@ -1831,6 +2700,7 @@ class DiscordPyClient(discord.Client):
             await self.runtime.handle_guild_available(str(guild.id))
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:
+        self._synced_guild_ids.discard(guild.id)
         if self.runtime is not None:
             await self.runtime.handle_guild_remove(str(guild.id), server_name=guild.name)
 
@@ -2165,8 +3035,6 @@ async def inspect_for_discover(token: str) -> DiscoveryReport:
         else:
             app_owner_id = None
         watcher_uid = str(client.user.id) if client.user is not None else ""
-        presets = load_presets()
-        preset_ids = [p.user_id for p in presets.values()]
 
         discovered_guilds: list[DiscoveredGuild] = []
         async for partial_guild in client.fetch_guilds(limit=None):
@@ -2180,33 +3048,7 @@ async def inspect_for_discover(token: str) -> DiscoveryReport:
                 continue
 
             guild_id = str(full_guild.id)
-            candidate_ids: set[str] = set(preset_ids)
-            for role in full_guild.roles:
-                tags = role.tags
-                if tags is not None and tags.bot_id is not None:
-                    candidate_ids.add(str(tags.bot_id))
-            candidate_ids.discard(watcher_uid)
-
-            found_presets: list[DiscoveredBot] = []
-            found_others: list[DiscoveredBot] = []
-            for cid in sorted(candidate_ids):
-                try:
-                    member = await full_guild.fetch_member(int(cid))
-                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                    continue
-                if not member.bot:
-                    continue
-                preset = preset_by_user_id(cid)
-                if preset is not None:
-                    found_presets.append(
-                        DiscoveredBot(user_id=cid, name=preset.name, preset_key=preset.key)
-                    )
-                else:
-                    display = member.display_name or member.name or f"Bot {cid}"
-                    found_others.append(DiscoveredBot(user_id=cid, name=display, preset_key=None))
-
-            found_presets.sort(key=lambda b: b.preset_key or b.user_id)
-            found_others.sort(key=lambda b: b.user_id)
+            found_presets, found_others = await _detect_guild_bots(full_guild, watcher_uid)
 
             ch_snaps = _convert_channel_snapshots(guild_id, raw_channels)
             role_perms = {str(r.id): r.permissions.value for r in full_guild.roles}
@@ -2229,8 +3071,8 @@ async def inspect_for_discover(token: str) -> DiscoveryReport:
                     guild_id=guild_id,
                     name=full_guild.name,
                     owner_id=owner_id,
-                    preset_bots=tuple(found_presets),
-                    other_bots=tuple(found_others),
+                    preset_bots=found_presets,
+                    other_bots=found_others,
                     auto_channels=auto_pairs,
                 )
             )

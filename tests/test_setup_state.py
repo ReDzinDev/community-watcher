@@ -1,0 +1,242 @@
+"""Tests for Zero-YAML environment config and SQLite-backed /setup state."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from community_watcher.config import (
+    ConfigError,
+    DiscordDmAlertConfig,
+    DiscordWebhookAlertConfig,
+    Severity,
+    SlackAlertConfig,
+    TelegramAlertConfig,
+)
+from community_watcher.setup_state import (
+    SetupController,
+    is_server_owner,
+    load_zero_yaml_config,
+)
+from community_watcher.store import Store
+
+SERVER_1 = "111111111111111111"
+OWNER_1 = "222222222222222222"
+OTHER_USER = "333333333333333333"
+CUSTOM_BOT_ID = "444444444444444444"
+MEMBER_ROLE_ID = "555555555555555555"
+CH_1 = "666666666666666661"
+CH_2 = "666666666666666662"
+VALID_TG_TOKEN = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
+
+
+def test_is_server_owner_strictly_requires_matching_guild_owner_id() -> None:
+    assert is_server_owner(OWNER_1, OWNER_1) is True
+    assert is_server_owner(OTHER_USER, OWNER_1) is False
+    assert is_server_owner(OWNER_1, None) is False
+    assert is_server_owner("", "") is False
+
+
+def test_zero_yaml_boots_with_only_discord_token_and_detects_env_destinations(
+    tmp_path: Path,
+) -> None:
+    with Store(tmp_path / "watcher.db") as store:
+        # 1. Missing DISCORD_TOKEN fails with ConfigError.
+        with pytest.raises(ConfigError, match="DISCORD_TOKEN"):
+            load_zero_yaml_config(env={}, store=store)
+
+        # 2. Only DISCORD_TOKEN succeeds with all modules enabled and empty initial servers/alerts.
+        cfg = load_zero_yaml_config(
+            env={"DISCORD_TOKEN": "\ufeffFAKE_DISCORD_TOKEN_ONLY\r\n"},
+            store=store,
+        )
+        assert cfg.discord_token.get_secret_value() == "FAKE_DISCORD_TOKEN_ONLY"
+        assert cfg.modules.bot_watch.enabled is True
+        assert cfg.modules.bot_watch.offline_enabled is True
+        assert cfg.modules.bot_added is True
+        assert cfg.modules.channel_watch is True
+        assert cfg.servers == ()
+        assert cfg.alerts == ()
+
+        # 3. Detects all configured env destinations + flat module overrides without YAML.
+        env_full = {
+            "DISCORD_TOKEN": "FAKE_DISCORD_TOKEN_FULL",
+            "WATCH_OFFLINE": "false",
+            "WATCH_OFFLINE_AFTER": "15m",
+            "WATCH_SERVERS": SERVER_1,
+            "WATCH_BOTS": "wick,beemo",
+            "SLACK_WEBHOOK_URL": "https://hooks.slack.com/services/T1/B1/SecretSlackEnv",
+            "SLACK_MENTION": "<!here>",
+            "SLACK_MIN_SEVERITY": "medium",
+            "TELEGRAM_BOT_TOKEN": VALID_TG_TOKEN,
+            "TELEGRAM_CHAT_ID": "-1001234567890",
+            "DISCORD_ALERT_WEBHOOK": "https://discord.com/api/webhooks/111111111111111111/SecretWh",
+            "DISCORD_WEBHOOK_MENTION_ROLE": MEMBER_ROLE_ID,
+            "DISCORD_DM_USERS": f"{OWNER_1},{OTHER_USER}",
+            "HEARTBEAT_URL": "https://hc-ping.com/SecretHeartbeatEnv",
+        }
+        cfg_full = load_zero_yaml_config(env=env_full, store=store)
+        assert cfg_full.modules.bot_watch.offline is False
+        assert cfg_full.modules.bot_watch.offline_after_seconds == 900
+        assert len(cfg_full.servers) == 1
+        assert cfg_full.servers[0].id == SERVER_1
+        assert [b.preset_key for b in cfg_full.servers[0].bots] == ["wick", "beemo"]
+        assert len(cfg_full.alerts) == 4
+        assert isinstance(cfg_full.alerts[0], SlackAlertConfig)
+        assert cfg_full.alerts[0].min_severity is Severity.MEDIUM
+        assert isinstance(cfg_full.alerts[1], TelegramAlertConfig)
+        assert isinstance(cfg_full.alerts[2], DiscordWebhookAlertConfig)
+        assert cfg_full.alerts[2].mention_role == MEMBER_ROLE_ID
+        assert isinstance(cfg_full.alerts[3], DiscordDmAlertConfig)
+        assert cfg_full.alerts[3].users == (OWNER_1, OTHER_USER)
+        assert cfg_full.heartbeat_url is not None
+
+
+def test_setup_controller_persists_mutations_across_reopen_and_never_stores_secrets(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "setup.db"
+    env = {
+        "DISCORD_TOKEN": "SUPER_SECRET_DISCORD_TOK",
+        "SLACK_WEBHOOK_URL": "https://hooks.slack.com/services/T1/B1/SUPER_SECRET_SLACK",
+        "TELEGRAM_BOT_TOKEN": VALID_TG_TOKEN,
+        "DISCORD_ALERT_WEBHOOK": "https://discord.com/api/webhooks/111111111111111111/SUPER_SECRET_WH",
+        "HEARTBEAT_URL": "https://hc-ping.com/SUPER_SECRET_HB",
+    }
+
+    with Store(db_path) as store:
+        ctrl = SetupController(store=store, env=env)
+
+        # Auto-enroll seeds preset bots; since Slack/Webhook env vars exist, does not force DM.
+        cfg, enrolled = ctrl.auto_enroll_guild(
+            SERVER_1,
+            owner_id=OWNER_1,
+            detected_presets=("wick", "beemo"),
+        )
+        assert enrolled is True
+        assert [b.preset_key for b in cfg.servers[0].bots] == ["wick", "beemo"]
+
+        # Second auto_enroll_guild is a no-op (never overwrites user config on restart).
+        cfg_again, enrolled_again = ctrl.auto_enroll_guild(
+            SERVER_1,
+            owner_id=OWNER_1,
+            detected_presets=("carl-bot",),
+        )
+        assert enrolled_again is False
+        assert [b.preset_key for b in cfg_again.servers[0].bots] == ["wick", "beemo"]
+
+        # Mutate modules, bots, channels, and alerts via /setup operations.
+        cfg, _ = ctrl.update_modules(
+            offline=False,
+            offline_after_minutes=15,
+            bot_added=True,
+            channel_watch=True,
+        )
+        assert cfg.modules.bot_watch.offline is False
+        assert cfg.modules.bot_watch.offline_after_seconds == 900
+
+        cfg, _ = ctrl.add_bot(SERVER_1, ref="carl-bot")
+        cfg, _ = ctrl.add_bot(SERVER_1, ref=CUSTOM_BOT_ID, custom_name="HouseMod")
+        cfg, _ = ctrl.remove_bot(SERVER_1, ref="beemo")
+        assert [b.preset_key or b.user_id for b in cfg.servers[0].bots] == [
+            "wick",
+            "carl-bot",
+            CUSTOM_BOT_ID,
+        ]
+        assert cfg.custom_bots[CUSTOM_BOT_ID].name == "HouseMod"
+
+        cfg, _ = ctrl.update_channels(
+            SERVER_1,
+            auto=True,
+            member_role=MEMBER_ROLE_ID,
+            include_add=CH_1,
+            exclude_add=CH_2,
+        )
+        assert cfg.servers[0].channels.member_role == MEMBER_ROLE_ID
+        assert cfg.servers[0].channels.include == (CH_1,)
+        assert cfg.servers[0].channels.exclude == (CH_2,)
+
+        cfg, _ = ctrl.add_dm_user(OWNER_1)
+        cfg, _ = ctrl.update_alert_options(
+            telegram_chat_id="-100999888777",
+            discord_mention_role=MEMBER_ROLE_ID,
+            slack_mention="<!channel>",
+            dest_type="slack",
+            min_severity="high",
+        )
+        assert any(
+            isinstance(d, TelegramAlertConfig) and d.chat_id == "-100999888777" for d in cfg.alerts
+        )
+        assert any(isinstance(d, DiscordDmAlertConfig) and OWNER_1 in d.users for d in cfg.alerts)
+        slack_d = next(d for d in cfg.alerts if isinstance(d, SlackAlertConfig))
+        assert slack_d.mention == "<!channel>"
+        assert slack_d.min_severity is Severity.HIGH
+
+        summary = ctrl.format_status_summary(
+            SERVER_1,
+            guild_name="Test Guild",
+            watched_channel_count=3,
+        )
+        assert "Test Guild" in summary
+        assert "HouseMod" in summary
+        # Secrets MUST NEVER appear in status summary or raw SQLite meta values!
+        raw_meta_dump = (store.get_setup_global() or "") + "".join(
+            store.list_guild_setups().values()
+        )
+        for secret in (
+            "SUPER_SECRET_DISCORD_TOK",
+            "SUPER_SECRET_SLACK",
+            VALID_TG_TOKEN,
+            "SUPER_SECRET_WH",
+            "SUPER_SECRET_HB",
+        ):
+            assert secret not in summary
+            assert secret not in raw_meta_dump
+
+    # Reopen SQLite Store (simulates container restart) -> all /setup changes persist!
+    with Store(db_path) as reopened:
+        cfg_reloaded = load_zero_yaml_config(env=env, store=reopened)
+        assert cfg_reloaded.modules.bot_watch.offline is False
+        assert cfg_reloaded.modules.bot_watch.offline_after_seconds == 900
+        assert [b.preset_key or b.user_id for b in cfg_reloaded.servers[0].bots] == [
+            "wick",
+            "carl-bot",
+            CUSTOM_BOT_ID,
+        ]
+        assert cfg_reloaded.servers[0].channels.member_role == MEMBER_ROLE_ID
+        assert any(
+            isinstance(d, TelegramAlertConfig) and d.chat_id == "-100999888777"
+            for d in cfg_reloaded.alerts
+        )
+
+
+def test_auto_enroll_seeds_owner_dm_when_no_env_alert_destinations_exist(tmp_path: Path) -> None:
+    env = {"DISCORD_TOKEN": "FAKE_DISCORD_ONLY_TOKEN"}
+    with Store(tmp_path / "dm_seed.db") as store:
+        ctrl = SetupController(store=store, env=env)
+        cfg, enrolled = ctrl.auto_enroll_guild(
+            SERVER_1,
+            owner_id=OWNER_1,
+            detected_presets=("wick",),
+        )
+        assert enrolled is True
+        assert len(cfg.alerts) == 1
+        assert isinstance(cfg.alerts[0], DiscordDmAlertConfig)
+        assert cfg.alerts[0].users == (OWNER_1,)
+
+        # Owner can later remove themselves or add another user cleanly.
+        cfg, _ = ctrl.add_dm_user(OTHER_USER)
+        cfg, _ = ctrl.remove_dm_user(OWNER_1)
+        assert isinstance(cfg.alerts[0], DiscordDmAlertConfig)
+        assert cfg.alerts[0].users == (OTHER_USER,)
+
+        # Disabling a server keeps it unwatched even across future auto_enroll_guild calls.
+        cfg, msg = ctrl.set_server_enabled(SERVER_1, enabled=False)
+        assert "disabled" in msg
+        assert cfg.servers == ()
+        cfg_re, enrolled_re = ctrl.auto_enroll_guild(
+            SERVER_1, owner_id=OWNER_1, detected_presets=("wick",)
+        )
+        assert enrolled_re is False
+        assert cfg_re.servers == ()
