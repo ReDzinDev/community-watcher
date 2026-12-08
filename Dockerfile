@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # Python 3.12-slim multi-arch manifest index (linux/amd64, linux/arm64).
-FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS builder
+FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS builder
 
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONDONTWRITEBYTECODE=1
@@ -18,7 +18,7 @@ COPY src/ ./src/
 RUN /opt/venv/bin/pip install --no-cache-dir --no-deps .
 
 
-FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
 
 LABEL org.opencontainers.image.title="community-watcher" \
       org.opencontainers.image.description="Self-hosted Discord security watcher with minimum permissions" \
