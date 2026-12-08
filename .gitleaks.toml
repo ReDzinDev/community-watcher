@@ -24,3 +24,17 @@ regexes = [
   '''hooks\.slack\.com/services/(T[01]+/B[01]+|1/2/3|T/B/X)''',
   '''discord\.com/api/webhooks/(123456789012345678|111111111111111111)/(tok|token)\b''',
 ]
+
+[[allowlists]]
+description = "Historical CI smoke placeholder replaced by dummy in 31d15f2"
+condition = "AND"
+commits = [
+  "4330ee4318e6d4b241033ef9e7bb4ecc4b943b6c",
+]
+paths = [
+  '''^\.github/workflows/ci\.yml$''',
+]
+regexTarget = "match"
+regexes = [
+  '''111111111111111111/ci_smoke_placeholder''',
+]
