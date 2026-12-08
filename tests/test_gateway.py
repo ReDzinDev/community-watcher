@@ -1081,11 +1081,22 @@ def test_discord_py_client_on_ready_isolates_callback_errors_and_guards_dm_befor
         assert str(unwatched_ok.id) in shared
         assert watched_guild.id not in calls
 
+        events_order: list[str] = []
         catchup_called: list[str] = []
         poll_triggered = {"called": False}
 
+        async def _boom_ordered(_c: DiscordPyClient) -> None:
+            events_order.append("callback")
+            raise RuntimeError("transient warning failure")
+
+        cast(Any, client)._on_ready_callback = _boom_ordered
+
         class _StubRuntime:
+            def mark_catchup_pending(self, _sids: object = None) -> None:
+                events_order.append("mark_catchup_pending")
+
             async def run_audit_catchup(self, sid: str) -> None:
+                events_order.append("catchup")
                 catchup_called.append(sid)
 
             def trigger_poll(self) -> None:
@@ -1093,8 +1104,192 @@ def test_discord_py_client_on_ready_isolates_callback_errors_and_guards_dm_befor
 
         client.runtime = cast(Any, _StubRuntime())
         await client.on_ready()
+        assert events_order[:3] == ["mark_catchup_pending", "callback", "catchup"]
         assert catchup_called == [SERVER_ID]
         assert poll_triggered["called"] is True
+
+        # Closed client with user still set must also raise DmSendError(0), not RuntimeError.
+        cast(Any, client)._connection.user = SimpleNamespace(id=int(WATCHER_ID))
+        await client.close()
+        try:
+            await client.send_dm("333333333333333333", "hello", {"parse": []})
+            raise AssertionError("expected DmSendError")
+        except DmSendError as exc:
+            assert exc.status == 0
+
+    asyncio.run(_run())
+
+
+def test_set_backend_updates_watcher_user_id_for_own_message_suppression(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        stale_backend = FakeDiscordBackend(watcher_user_id="")
+        live_watcher_id = "999000000000000777"
+        new_backend = FakeDiscordBackend(watcher_user_id=live_watcher_id)
+        guild = _make_guild()
+        ch_id = "600000000000000009"
+        guild.channels = [
+            ChannelSnapshot(
+                channel_id=ch_id,
+                server_id=SERVER_ID,
+                name="announcements",
+                kind=ChannelKind.ANNOUNCEMENT,
+                overwrites=(
+                    PermissionOverwrite(
+                        target_id=SERVER_ID,
+                        target_type="role",
+                        allow=0,
+                        deny=SEND_MESSAGES_BIT,
+                    ),
+                ),
+                last_message_id="130000000000000100",
+            )
+        ]
+        guild.channel_history[ch_id] = [
+            ChannelMessage(
+                message_id="130000000000000100",
+                channel_id=ch_id,
+                server_id=SERVER_ID,
+                created_at=clock.utc - dt.timedelta(days=10),
+                kind=MessageKind.DEFAULT,
+                author_id="444000000000000001",
+                author_is_bot=False,
+                author_name="Admin",
+            )
+        ]
+        new_backend.guilds[SERVER_ID] = guild
+        emitted: list[Alert] = []
+
+        with Store(tmp_path / "retry_backend.db") as store:
+            rt = WatcherRuntime(
+                config=_make_config(offline=False, channel_watch=True),
+                store=store,
+                backend=stale_backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+            )
+            rt.set_backend(new_backend)
+            await rt.run_poll()
+            assert emitted == []
+
+            # Message authored by the swapped-in backend's watcher user MUST be ignored!
+            await rt.handle_live_message(
+                ChannelMessage(
+                    message_id="130000000000000200",
+                    channel_id=ch_id,
+                    server_id=SERVER_ID,
+                    created_at=clock.utc,
+                    kind=MessageKind.DEFAULT,
+                    author_id=live_watcher_id,
+                    author_is_bot=True,
+                    author_name="WatcherBot",
+                )
+            )
+            assert emitted == []
+
+    asyncio.run(_run())
+
+
+def test_catchup_pending_blocks_live_cursor_before_catchup_and_recovers_after_failure(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+
+        class _FlakyAuditBackend(FakeDiscordBackend):
+            def __init__(self) -> None:
+                super().__init__()
+                self.fail_audit = False
+
+            async def fetch_audit_logs(
+                self,
+                server_id: str,
+                *,
+                after_id: str | None = None,
+                after_time: dt.datetime | None = None,
+                actions: Any = None,
+                limit: int = 50,
+            ) -> list[AuditEntry]:
+                if self.fail_audit:
+                    raise RuntimeError("transient Discord 503")
+                return await super().fetch_audit_logs(
+                    server_id,
+                    after_id=after_id,
+                    after_time=after_time,
+                    actions=actions,
+                    limit=limit,
+                )
+
+        backend = _FlakyAuditBackend()
+        guild = _make_guild()
+        downtime_bot = "888000000000000066"
+        guild.members[downtime_bot] = MemberDetails(
+            user_id=downtime_bot,
+            username="DowntimeBot",
+            display_name="DowntimeBot",
+            is_bot=True,
+            role_ids=(SERVER_ID,),
+            role_names=(),
+            joined_at=clock.utc,
+        )
+        guild.audit_log = [
+            AuditEntry(
+                entry_id="150",
+                action="bot_add",
+                target_id=downtime_bot,
+                target_name="DowntimeBot",
+                actor_id="777",
+                actor_name="Admin",
+                created_at=clock.utc - dt.timedelta(minutes=2),
+            ),
+            AuditEntry(
+                entry_id="200",
+                action="other",
+                target_id="999",
+                created_at=clock.utc,
+            ),
+            AuditEntry(
+                entry_id="201",
+                action="other",
+                target_id="999",
+                created_at=clock.utc,
+            ),
+        ]
+        backend.guilds[SERVER_ID] = guild
+        emitted: list[Alert] = []
+
+        with Store(tmp_path / "catchup_pending.db") as store:
+            store.set_audit_cursor(SERVER_ID, "100", clock.utc - dt.timedelta(minutes=5))
+            rt = WatcherRuntime(
+                config=_make_config(offline=False, channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            rt.mark_catchup_pending()
+
+            # (a) Live "other" entry arriving BEFORE run_audit_catchup must NOT advance cursor!
+            await rt.handle_audit_log_entry(SERVER_ID, guild.audit_log[1])
+            assert store.get_audit_cursor(SERVER_ID) == "100"
+
+            # (b) Transient failure in run_audit_catchup keeps barrier active!
+            backend.fail_audit = True
+            await rt.run_audit_catchup(SERVER_ID)
+            await rt.handle_audit_log_entry(SERVER_ID, guild.audit_log[2])
+            assert store.get_audit_cursor(SERVER_ID) == "100"
+
+            # (c) Next poll retries catch-up, alerts downtime bot_add 150, and flushes 201!
+            backend.fail_audit = False
+            await rt.run_poll()
+            assert len(emitted) == 1
+            assert "Bot added" in emitted[0].title
+            assert store.get_audit_cursor(SERVER_ID) == "201"
 
     asyncio.run(_run())
 

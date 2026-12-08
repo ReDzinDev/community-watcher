@@ -1221,6 +1221,7 @@ async def _cmd_run(
         )
         client.runtime = runtime
         carried_over = runtime.load_persisted_state()
+        runtime.mark_catchup_pending()
 
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:

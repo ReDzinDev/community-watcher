@@ -411,10 +411,10 @@ class WatcherRuntime:
             offline_after_seconds=config.modules.bot_watch.offline_after_seconds,
             store=store,
         )
-        # Resolve watcher_user_id dynamically so login after __init__ still ignores own messages.
+        # Resolve watcher_user_id dynamically off self._backend so login & retries ignore own posts.
         self._channel_watcher = ChannelWatcher(
             store=store,
-            watcher_user_id=lambda: backend.watcher_user_id,
+            watcher_user_id=lambda: self._backend.watcher_user_id,
         )
         # Only currently readable watched channels accept live MESSAGE_CREATE events.
         self._readable_channel_ids: dict[str, set[str]] = {}
@@ -424,6 +424,7 @@ class WatcherRuntime:
         self._inflight_audit_ids: dict[str, set[int]] = {}
         self._deferred_audit_cursor: dict[str, tuple[int, dt.datetime]] = {}
         self._catchup_active: set[str] = set()
+        self._catchup_pending: set[str] = set()
         self._live_watcher_removed_gen: dict[str, int] = {}
         self._live_bot_removed_gen: dict[tuple[str, str], int] = {}
         self._poll_task: asyncio.Task[None] | None = None
@@ -437,6 +438,15 @@ class WatcherRuntime:
     def set_backend(self, backend: DiscordBackend) -> None:
         """Swap the underlying Discord backend (e.g. after a fresh client retry)."""
         self._backend = backend
+
+    def mark_catchup_pending(self, server_ids: Iterable[str] | None = None) -> None:
+        """Prevent live audit entries from advancing SQLite cursor until catch-up finishes."""
+        if not (self._config.modules.bot_watch.enabled or self._config.modules.bot_added):
+            return
+        targets = self._servers_by_id if server_ids is None else server_ids
+        for sid in targets:
+            if sid in self._servers_by_id:
+                self._catchup_pending.add(sid)
 
     def _audit_lock_for(self, server_id: str) -> asyncio.Lock:
         lock = self._audit_locks.get(server_id)
@@ -927,7 +937,7 @@ class WatcherRuntime:
             self._store.set_audit_cursor(server_id, str(entry_id), utc_now)
 
     def _flush_deferred_audit_cursor(self, server_id: str) -> None:
-        if server_id in self._catchup_active:
+        if server_id in self._catchup_active or server_id in self._catchup_pending:
             return
         deferred = self._deferred_audit_cursor.get(server_id)
         if deferred is None:
@@ -960,7 +970,7 @@ class WatcherRuntime:
         if prev is None or eid > prev[0]:
             self._deferred_audit_cursor[server_id] = (eid, utc_now)
 
-        if server_id in self._catchup_active:
+        if server_id in self._catchup_active or server_id in self._catchup_pending:
             return
         if min_inflight is not None and eid < min_inflight:
             self._persist_audit_cursor_if_newer(server_id, eid, utc_now)
@@ -1088,6 +1098,7 @@ class WatcherRuntime:
             finally:
                 self._catchup_active.discard(server_id)
                 if catchup_ok:
+                    self._catchup_pending.discard(server_id)
                     self._flush_deferred_audit_cursor(server_id)
 
     async def handle_guild_remove(self, server_id: str, *, server_name: str | None = None) -> None:
@@ -1164,6 +1175,8 @@ class WatcherRuntime:
             is_owner=self_member.is_owner,
         )
         lost_audit_log = need_audit and not has_audit
+        if need_audit and has_audit and srv.id in self._catchup_pending:
+            await self.run_audit_catchup(srv.id)
 
         bots_online: list[str] = []
         bots_offline: list[str] = []
@@ -1745,7 +1758,7 @@ class DiscordPyClient(discord.Client):
     ) -> None:
         """Send a Discord DM with mentions strictly disabled, raising DmSendError on failure."""
         _ = allowed_mentions
-        if self.user is None:
+        if self.user is None or self.is_closed():
             raise DmSendError(status=0)
         try:
             user = await self.fetch_user(int(user_id))
@@ -1780,6 +1793,8 @@ class DiscordPyClient(discord.Client):
     async def on_ready(self) -> None:
         self._gateway_connected = True
         logger.info("gateway_ready user_id=%s guilds=%d", self.watcher_user_id, len(self.guilds))
+        if self.runtime is not None:
+            self.runtime.mark_catchup_pending()
         if not self._ready_once and self._on_ready_callback is not None:
             try:
                 await self._on_ready_callback(self)
@@ -1795,16 +1810,24 @@ class DiscordPyClient(discord.Client):
         self._gateway_connected = True
         logger.info("gateway_resumed user_id=%s", self.watcher_user_id)
         if self.runtime is not None:
+            self.runtime.mark_catchup_pending()
             for srv in self._config.servers:
                 await self.runtime.run_audit_catchup(srv.id)
             self.runtime.trigger_poll()
 
     async def on_disconnect(self) -> None:
         self._gateway_connected = False
+        if self.runtime is not None:
+            self.runtime.mark_catchup_pending()
         logger.warning("gateway_disconnected")
+
+    async def on_guild_unavailable(self, guild: discord.Guild) -> None:
+        if self.runtime is not None:
+            self.runtime.mark_catchup_pending((str(guild.id),))
 
     async def on_guild_available(self, guild: discord.Guild) -> None:
         if self.runtime is not None:
+            self.runtime.mark_catchup_pending((str(guild.id),))
             await self.runtime.handle_guild_available(str(guild.id))
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:

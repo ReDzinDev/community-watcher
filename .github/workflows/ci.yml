@@ -38,7 +38,7 @@ jobs:
         run: ruff format --check .
 
       - name: Pyright strict typecheck
-        run: pyright
+        run: pyright --pythonpath "$(which python)"
 
   test:
     name: Tests (Python ${{ matrix.python-version }})
@@ -133,9 +133,15 @@ jobs:
             --cap-drop=ALL \
             --security-opt=no-new-privileges:true \
             -v cw-ci-data:/data \
-            -e DISCORD_TOKEN=ci-smoke-dummy-token \
+            --entrypoint python \
+            community-watcher:ci -c "from pathlib import Path; from community_watcher.store import Store; Store(Path('/data/smoke.db')).close()"
+          docker run --rm --read-only \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            -v cw-ci-data:/data \
+            -e DISCORD_TOKEN=dummy \
             -e SLACK_WEBHOOK_URL=https://example.invalid/slack \
-            -e TELEGRAM_BOT_TOKEN=ci-smoke-dummy-telegram \
-            -e DISCORD_ALERT_WEBHOOK=https://discord.com/api/webhooks/111111111111111111/ci_smoke_placeholder \
+            -e TELEGRAM_BOT_TOKEN=dummy \
+            -e DISCORD_ALERT_WEBHOOK=https://discord.com/api/webhooks/111111111111111111/dummy \
             -e HEARTBEAT_URL=https://example.invalid/heartbeat \
             community-watcher:ci check --offline --config /app/config.example.yaml

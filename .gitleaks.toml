@@ -3,10 +3,24 @@ title = "community-watcher gitleaks config"
 [extend]
 useDefault = true
 
-# Unit tests intentionally include synthetic dummy tokens/URLs (with BOM/newlines)
-# to verify secret-redaction guarantees. Never allowlist src/ or production configs.
+[[rules]]
+id = "discord-webhook-url"
+description = "Discord incoming webhook URL"
+regex = '''https://discord\.com/api/webhooks/[0-9]{15,21}/[A-Za-z0-9._-]{20,}'''
+keywords = ["discord.com/api/webhooks"]
+
+# Narrow allowlist for synthetic test fixtures in tests/ only.
+# Uses AND so real tokens accidentally pasted into tests/ still fail CI.
 [[allowlists]]
 description = "Synthetic test fixtures in tests/ only"
+condition = "AND"
 paths = [
   '''^tests/''',
+]
+regexTarget = "match"
+regexes = [
+  '''123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ''',
+  '''(?i)(fake|secret|dummy|placeholder|sample)''',
+  '''hooks\.slack\.com/services/(T[01]+/B[01]+|1/2/3|T/B/X)''',
+  '''discord\.com/api/webhooks/(123456789012345678|111111111111111111)/(tok|token)\b''',
 ]

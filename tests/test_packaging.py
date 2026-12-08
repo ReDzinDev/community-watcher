@@ -79,8 +79,16 @@ def test_dockerignore_excludes_secrets_state_and_dev_artifacts() -> None:
         for line in DOCKERIGNORE.read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.strip().startswith("#")
     }
-    for required in (".env", ".git", ".venv", "data/", "HANDOFF.md", "*.db", "config.yaml"):
+    for required in (".env", ".git", ".venv", "data/", "HANDOFF.md", "**/*.db", "config.yaml"):
         assert required in entries, f".dockerignore missing {required!r}"
+
+
+def test_gitleaks_config_uses_narrow_and_allowlist_and_discord_webhook_rule() -> None:
+    gl_path = REPO_ROOT / ".gitleaks.toml"
+    assert gl_path.exists()
+    text = gl_path.read_text(encoding="utf-8")
+    assert 'condition = "AND"' in text
+    assert "discord-webhook-url" in text
 
 
 def test_ci_workflow_pins_actions_to_shas_and_uses_minimal_permissions() -> None:
@@ -118,3 +126,7 @@ def test_dependabot_covers_pip_docker_and_github_actions() -> None:
     updates = cast(list[dict[str, object]], doc["updates"])
     ecosystems = {str(u["package-ecosystem"]) for u in updates}
     assert {"pip", "docker", "github-actions"}.issubset(ecosystems)
+    for upd in updates:
+        cooldown = cast(dict[str, object], upd.get("cooldown") or {})
+        days = cooldown.get("default-days")
+        assert isinstance(days, int) and days >= 7
