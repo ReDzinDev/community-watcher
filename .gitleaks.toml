@@ -1,0 +1,12 @@
+title = "community-watcher gitleaks config"
+
+[extend]
+useDefault = true
+
+# Unit tests intentionally include synthetic dummy tokens/URLs (with BOM/newlines)
+# to verify secret-redaction guarantees. Never allowlist src/ or production configs.
+[[allowlists]]
+description = "Synthetic test fixtures in tests/ only"
+paths = [
+  '''^tests/''',
+]

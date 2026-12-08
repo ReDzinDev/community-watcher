@@ -12,8 +12,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DOCKERFILE = REPO_ROOT / "Dockerfile"
 COMPOSE_FILE = REPO_ROOT / "docker-compose.yml"
 DOCKERIGNORE = REPO_ROOT / ".dockerignore"
+CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+DEPENDABOT = REPO_ROOT / ".github" / "dependabot.yml"
 
 _PINNED_FROM_RE = re.compile(r"^FROM\s+\S+@sha256:[0-9a-f]{64}(\s+AS\s+\S+)?$", re.IGNORECASE)
+_PINNED_USES_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}\Z")
 
 
 def test_dockerfile_meets_security_and_packaging_policy() -> None:
@@ -78,3 +81,40 @@ def test_dockerignore_excludes_secrets_state_and_dev_artifacts() -> None:
     }
     for required in (".env", ".git", ".venv", "data/", "HANDOFF.md", "*.db", "config.yaml"):
         assert required in entries, f".dockerignore missing {required!r}"
+
+
+def test_ci_workflow_pins_actions_to_shas_and_uses_minimal_permissions() -> None:
+    assert CI_WORKFLOW.exists(), ".github/workflows/ci.yml is missing"
+    raw: object = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))
+    assert isinstance(raw, dict)
+    doc = cast(dict[str, object], raw)
+
+    assert doc.get("permissions") in ({}, {"contents": "read"})
+    jobs = cast(dict[str, object], doc["jobs"])
+    assert {"lint", "test", "security", "container"}.issubset(set(jobs))
+
+    for job_name, job_obj in jobs.items():
+        job = cast(dict[str, object], job_obj)
+        perms = job.get("permissions")
+        assert perms == {"contents": "read"}, f"job {job_name} must use contents: read"
+        steps = cast(list[dict[str, object]], job["steps"])
+        for step in steps:
+            uses = step.get("uses")
+            if isinstance(uses, str):
+                assert _PINNED_USES_RE.fullmatch(uses), (
+                    f"Action in job {job_name} must be pinned to 40-char commit SHA: {uses}"
+                )
+                if uses.startswith("actions/checkout@"):
+                    step_with = cast(dict[str, object], step.get("with") or {})
+                    assert step_with.get("persist-credentials") is False
+
+
+def test_dependabot_covers_pip_docker_and_github_actions() -> None:
+    assert DEPENDABOT.exists(), ".github/dependabot.yml is missing"
+    raw: object = yaml.safe_load(DEPENDABOT.read_text(encoding="utf-8"))
+    assert isinstance(raw, dict)
+    doc = cast(dict[str, object], raw)
+    assert doc["version"] == 2
+    updates = cast(list[dict[str, object]], doc["updates"])
+    ecosystems = {str(u["package-ecosystem"]) for u in updates}
+    assert {"pip", "docker", "github-actions"}.issubset(ecosystems)
