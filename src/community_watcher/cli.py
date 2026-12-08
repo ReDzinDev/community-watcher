@@ -36,8 +36,11 @@ from community_watcher.config import (
     Severity,
     TelegramAlertConfig,
     extract_telegram_token_env,
+    extract_telegram_token_env_from_text,
     load_config,
+    load_config_from_text,
     load_modules,
+    load_modules_from_text,
 )
 from community_watcher.core.channels import (
     READ_MESSAGE_HISTORY_BIT,
@@ -560,17 +563,30 @@ async def fetch_telegram_chats(
     return _extract_chats_from_updates(payload.get("result"))
 
 
-def _resolve_config_path(
+def _resolve_config_source(
     args: argparse.Namespace,
     env: Mapping[str, str],
-) -> tuple[Path, bool]:
-    explicit = getattr(args, "config", None)
-    if explicit is not None:
-        return Path(str(explicit)), True
-    env_path = env.get("CONFIG_PATH")
+) -> tuple[Path | None, str | None, bool]:
+    """Resolve config source with precedence `--config` > `CONFIG_PATH` > `CONFIG_YAML`."""
+    explicit_arg = getattr(args, "config", None)
+    if explicit_arg is not None:
+        return Path(str(explicit_arg)), None, True
+    env_path = env.get("CONFIG_PATH", "").strip()
     if env_path:
-        return Path(env_path), True
-    return Path("config.yaml"), False
+        return Path(env_path), None, True
+    env_yaml = env.get("CONFIG_YAML")
+    if env_yaml is not None and env_yaml.strip(_STRIP_OUTER):
+        return None, env_yaml.lstrip("\ufeff"), True
+    return Path("config.yaml"), None, False
+
+
+def _load_app_config(args: argparse.Namespace, env: Mapping[str, str]) -> AppConfig:
+    cfg_path, inline_yaml, _ = _resolve_config_source(args, env)
+    if inline_yaml is not None:
+        return load_config_from_text(inline_yaml, env=env)
+    if cfg_path is None:
+        raise ConfigError("config: no configuration file path provided")
+    return load_config(cfg_path, env=env)
 
 
 def _resolve_data_dir(args: argparse.Namespace, env: Mapping[str, str]) -> Path:
@@ -599,9 +615,15 @@ def _cmd_permissions(
     else:
         app_id = "<APPLICATION_ID>"
 
-    cfg_path, explicit = _resolve_config_path(args, env)
+    cfg_path, inline_yaml, explicit = _resolve_config_source(args, env)
     used_default = False
-    if explicit or cfg_path.exists():
+    if inline_yaml is not None:
+        try:
+            modules = load_modules_from_text(inline_yaml)
+        except ConfigError as exc:
+            print(f"Configuration error: {exc}", file=stderr)
+            return EX_CONFIG
+    elif cfg_path is not None and (explicit or cfg_path.exists()):
         try:
             modules = load_modules(cfg_path)
         except ConfigError as exc:
@@ -644,9 +666,8 @@ async def _cmd_check(
     stderr: TextIO,
     deps: CliDeps,
 ) -> int:
-    cfg_path, _ = _resolve_config_path(args, env)
     try:
-        config = load_config(cfg_path, env=env)
+        config = _load_app_config(args, env)
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=stderr)
         return EX_CONFIG
@@ -888,9 +909,8 @@ async def _cmd_test_alerts(
     stderr: TextIO,
     deps: CliDeps,
 ) -> int:
-    cfg_path, _ = _resolve_config_path(args, env)
     try:
-        config = load_config(cfg_path, env=env)
+        config = _load_app_config(args, env)
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=stderr)
         return EX_CONFIG
@@ -1003,8 +1023,13 @@ async def _cmd_telegram_chats(
             )
             return EX_CONFIG
     else:
-        cfg_path, _ = _resolve_config_path(args, env)
-        detected = extract_telegram_token_env(cfg_path) if cfg_path.exists() else None
+        cfg_path, inline_yaml, _ = _resolve_config_source(args, env)
+        if inline_yaml is not None:
+            detected = extract_telegram_token_env_from_text(inline_yaml)
+        elif cfg_path is not None and cfg_path.exists():
+            detected = extract_telegram_token_env(cfg_path)
+        else:
+            detected = None
         token_env = detected or "TELEGRAM_BOT_TOKEN"
 
     raw_token = env.get(token_env)
@@ -1053,9 +1078,8 @@ async def _cmd_run(
     deps: CliDeps,
 ) -> int:
     _ = stdout
-    cfg_path, _ = _resolve_config_path(args, env)
     try:
-        config = load_config(cfg_path, env=env)
+        config = _load_app_config(args, env)
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=stderr)
         return EX_CONFIG

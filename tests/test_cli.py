@@ -1387,6 +1387,57 @@ alerts:
     assert "0 watched bot(s)" in out
 
 
+def test_config_yaml_env_var_works_for_check_permissions_and_precedence(tmp_path: Path) -> None:
+    yaml_text = """
+modules:
+  bot_watch: false
+  bot_added: false
+  channel_watch: true
+servers:
+  - id: "111111111111111111"
+    bots: [wick]
+alerts:
+  - {type: slack, name: staff, webhook_env: SLACK_WEBHOOK_URL}
+"""
+    env = _dummy_env()
+    env["CONFIG_YAML"] = "\ufeff" + yaml_text
+
+    # 1. check --offline loads from CONFIG_YAML when --config and CONFIG_PATH are unset.
+    code, out, err = _run_cli(["check", "--offline"], env=env)
+    assert code == 0, err
+    assert "OK (offline)" in out
+
+    # 2. permissions loads modules from CONFIG_YAML (channel_watch only -> 66560).
+    code, out, err = _run_cli(["permissions"], env={"CONFIG_YAML": yaml_text})
+    assert code == 0, err
+    assert "Guild Messages" in out
+    assert "Guild Moderation" not in out
+    assert "permissions=66560" in out
+
+    # 3. Invalid CONFIG_YAML fails with EX_CONFIG naming the field and zero secret leaks.
+    bad_env = _dummy_env()
+    bad_env["CONFIG_YAML"] = yaml_text.replace("wick", "not-a-preset")
+    code, out, err = _run_cli(["check", "--offline"], env=bad_env)
+    assert code == EX_CONFIG
+    assert "servers[0].bots[0]" in err
+    assert "DISCORD_SECRET_TOKEN_ABC123" not in out + err
+
+    # 4. Explicit CONFIG_PATH takes precedence over CONFIG_YAML (fails closed if missing).
+    env_with_path = dict(env)
+    env_with_path["CONFIG_PATH"] = str(tmp_path / "missing.yaml")
+    code, _, err = _run_cli(["check", "--offline"], env=env_with_path)
+    assert code == EX_CONFIG
+    assert "missing.yaml" in err
+
+    # 5. Explicit --config takes precedence over both CONFIG_PATH and CONFIG_YAML.
+    code, out, err = _run_cli(
+        ["check", "--offline", "--config", str(EXAMPLE_CONFIG)],
+        env=env_with_path,
+    )
+    assert code == 0, err
+    assert "OK (offline)" in out
+
+
 def test_configure_logging_redacts_secrets_on_child_loggers() -> None:
     stream = io.StringIO()
     secret = "\ufeffCHILD_LOG_SECRET_TOKEN\r\n"

@@ -805,12 +805,11 @@ def load_modules(path: Path) -> ModulesConfig:
     return load_modules_from_text(text)
 
 
-def extract_telegram_token_env(path: Path) -> str | None:
-    """Read the first configured Telegram `token_env` from YAML without resolving secrets."""
+def extract_telegram_token_env_from_text(text: str) -> str | None:
+    """Read the first configured Telegram `token_env` from YAML text without resolving secrets."""
     try:
-        text = path.read_text(encoding="utf-8-sig")
-        raw: object = yaml.safe_load(text)
-    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        raw: object = yaml.safe_load(text.lstrip("\ufeff"))
+    except yaml.YAMLError:
         return None
     if not isinstance(raw, Mapping):
         return None
@@ -826,3 +825,12 @@ def extract_telegram_token_env(path: Path) -> str | None:
             if isinstance(token_env, str) and ENV_NAME_RE.fullmatch(token_env):
                 return token_env
     return None
+
+
+def extract_telegram_token_env(path: Path) -> str | None:
+    """Read the first configured Telegram `token_env` from YAML without resolving secrets."""
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return extract_telegram_token_env_from_text(text)
