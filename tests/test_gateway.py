@@ -1741,6 +1741,7 @@ def test_setup_slash_commands_enforce_server_owner_and_hot_reload_without_leakin
                 enqueue_audit_alert=audit_alerts.append,
             )
             cast(Any, client)._connection.user = SimpleNamespace(id=int(WATCHER_ID))
+            client.operator_ids = frozenset({str(owner_id)})
 
             # 1. Verify /setup group & all 8 subcommands registered with guild_only + admin perm.
             top_cmds = client.tree.get_commands()
@@ -1798,6 +1799,30 @@ def test_setup_slash_commands_enforce_server_owner_and_hot_reload_without_leakin
             assert bad_inter.response.messages[0]["ephemeral"] is True
             assert reloaded == []
             assert await grp._preset_autocomplete(bad_inter, "wick") == []
+
+            # 2b. The owner of a server the host never vouched for is refused everywhere,
+            # even though they own the server the command runs in.
+            stranger_id = 555555555555555555
+            stranger_guild = SimpleNamespace(
+                id=666666666666666666, name="Stranger Server", owner_id=stranger_id
+            )
+            stranger_calls: list[tuple[Any, dict[str, Any]]] = [
+                (grp.modules, {"bot_watch": False}),
+                (grp.alerts, {"dm_add": SimpleNamespace(id=stranger_id), "min_severity": "high"}),
+                (grp.channels, {"auto": True}),
+                (grp.test_alerts, {}),
+                (grp.status, {}),
+            ]
+            for command, kwargs in stranger_calls:
+                stranger_inter = _FakeInteraction(user_id=stranger_id, guild=stranger_guild)
+                await command.callback(grp, stranger_inter, **kwargs)
+                assert len(stranger_inter.response.messages) == 1
+                assert "trust this server" in stranger_inter.response.messages[0]["content"]
+                assert stranger_inter.response.messages[0]["ephemeral"] is True
+            assert reloaded == []
+            assert audit_alerts == []
+            assert test_alert_calls["count"] == 0
+            assert store.list_guild_setups() == {}
 
             # 3. Owner runs /setup bot-detect -> defers, detects Wick, hot-reloads, emits LOW audit!
             detect_inter = _FakeInteraction(user_id=owner_id, guild=fake_guild)
@@ -1868,6 +1893,10 @@ def test_setup_slash_commands_enforce_server_owner_and_hot_reload_without_leakin
             yaml_edit_inter = _FakeInteraction(user_id=owner_id, guild=fake_guild)
             await yaml_grp.modules.callback(yaml_grp, yaml_edit_inter, bot_watch=False)
             assert "YAML config mode" in yaml_edit_inter.response.messages[0]["content"]
+            # A server missing from the YAML `servers:` list gets no status and no test alerts.
+            yaml_stranger_inter = _FakeInteraction(user_id=stranger_id, guild=stranger_guild)
+            await yaml_grp.status.callback(yaml_grp, yaml_stranger_inter)
+            assert "trust this server" in yaml_stranger_inter.response.messages[0]["content"]
 
             await client.close()
             await yaml_client.close()

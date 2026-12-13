@@ -1248,10 +1248,15 @@ async def _cmd_run(
                         joined_info = []
                     any_enrolled = False
                     latest_cfg = config
+                    operator_ids = cast(
+                        frozenset[str],
+                        getattr(ready_client, "operator_ids", frozenset[str]()),
+                    )
                     for gid, owner_id, preset_keys in joined_info:
                         latest_cfg, enrolled = setup_controller.auto_enroll_guild(
                             gid,
                             owner_id=owner_id,
+                            operator_ids=operator_ids,
                             detected_presets=preset_keys,
                         )
                         if enrolled:

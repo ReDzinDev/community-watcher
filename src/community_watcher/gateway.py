@@ -1739,6 +1739,14 @@ class _SetupGroup(app_commands.Group):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return None
+        if not self._client.is_trusted_guild(str(guild.id), owner_id):
+            await interaction.response.send_message(
+                "This watcher isn't set up to trust this server. Whoever hosts it must add "
+                "this server's ID to `WATCH_SERVERS` (or to `servers:` in the YAML config).",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return None
         return guild
 
     async def _require_writable(
@@ -2287,6 +2295,7 @@ class DiscordPyClient(discord.Client):
         self._ready_once = False
         self._gateway_connected = False
         self._synced_guild_ids: set[int] = set()
+        self.operator_ids: frozenset[str] = frozenset()
 
         self.tree: app_commands.CommandTree[DiscordPyClient] = app_commands.CommandTree(self)
         self._setup_group = _SetupGroup(self)
@@ -2300,6 +2309,29 @@ class DiscordPyClient(discord.Client):
     @property
     def setup_controller(self) -> SetupController | None:
         return self._setup_controller
+
+    def is_trusted_guild(self, server_id: str, owner_id: str | None) -> bool:
+        """Whether `/setup` may be used in this server (see SetupController.is_trusted_guild)."""
+        ctrl = self._setup_controller
+        if ctrl is None:
+            return any(srv.id == server_id for srv in self._config.servers)
+        return ctrl.is_trusted_guild(server_id, owner_id=owner_id, operator_ids=self.operator_ids)
+
+    async def _load_operator_ids(self) -> None:
+        """Record who owns the Discord application (its owner, or its team's members)."""
+        try:
+            app_info = await self.application_info()
+        except Exception as exc:
+            logger.warning("operator_lookup_failed error=%s", type(exc).__name__)
+            return
+        team = app_info.team
+        if team is not None:
+            ids = {str(member.id) for member in team.members}
+            if team.owner_id is not None:
+                ids.add(str(team.owner_id))
+        else:
+            ids = {str(app_info.owner.id)}
+        self.operator_ids = frozenset(ids)
 
     def update_config(self, new_config: AppConfig) -> None:
         """Update cached config reference after a `/setup` change."""
@@ -2633,6 +2665,8 @@ class DiscordPyClient(discord.Client):
     async def on_ready(self) -> None:
         self._gateway_connected = True
         logger.info("gateway_ready user_id=%s guilds=%d", self.watcher_user_id, len(self.guilds))
+        if self._setup_controller is not None and not self.operator_ids:
+            await self._load_operator_ids()
         if self.runtime is not None:
             self.runtime.mark_catchup_pending()
         if not self._ready_once and self._on_ready_callback is not None:
@@ -2660,6 +2694,7 @@ class DiscordPyClient(discord.Client):
                 new_cfg, enrolled = ctrl.auto_enroll_guild(
                     str(guild.id),
                     owner_id=owner_id,
+                    operator_ids=self.operator_ids,
                     detected_presets=preset_keys,
                 )
                 if enrolled:

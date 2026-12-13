@@ -1498,6 +1498,7 @@ def test_zero_yaml_check_test_alerts_and_run_auto_enrolls_server_and_owner_dm(
                 self._cfg = cfg
                 self._on_ready_cb = on_ready_cb
                 self._connected = False
+                self.operator_ids = frozenset({owner_id})
                 self.updated_configs: list[AppConfig] = []
 
             def is_connected(self) -> bool:

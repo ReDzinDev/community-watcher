@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import cast
 from urllib.parse import urlparse
@@ -489,6 +489,9 @@ def load_zero_yaml_config(
     guild_states: dict[str, SetupGuildState] = {}
     if store is not None:
         for sid, raw_json in store.list_guild_setups().items():
+            # WATCH_SERVERS, when set, is the allowlist: a saved row never widens it.
+            if env_server_ids and sid not in env_server_ids:
+                continue
             parsed_gs = SetupGuildState.from_json(sid, raw_json)
             if parsed_gs is not None:
                 guild_states[sid] = parsed_gs
@@ -666,20 +669,38 @@ class SetupController:
         env_bots = _parse_env_watch_bots(self._env)
         return SetupGuildState(server_id=server_id, bot_refs=env_bots or ())
 
+    def is_trusted_guild(
+        self,
+        server_id: str,
+        *,
+        owner_id: str | None,
+        operator_ids: Collection[str],
+    ) -> bool:
+        """Whether whoever hosts this watcher vouched for the server.
+
+        With WATCH_SERVERS set, only the servers it lists. Without it, only servers owned by
+        the Discord application's owner or a member of its team (`operator_ids`). Anyone can
+        add a public bot to a server they own, so owning a server proves nothing by itself.
+        """
+        env_servers = _parse_csv_snowflakes(self._env.get("WATCH_SERVERS"), "WATCH_SERVERS")
+        if env_servers:
+            return server_id in env_servers
+        return owner_id is not None and owner_id in operator_ids
+
     def auto_enroll_guild(
         self,
         server_id: str,
         *,
         owner_id: str | None,
+        operator_ids: Collection[str],
         detected_presets: Sequence[str],
     ) -> tuple[AppConfig, bool]:
-        """Auto-enroll a server on first connect if not yet saved in SQLite."""
+        """Auto-enroll a trusted server on first connect if not yet saved in SQLite."""
         if not SNOWFLAKE_RE.fullmatch(server_id):
             return self.current_config(), False
         if self._store.get_guild_setup(server_id) is not None:
             return self.current_config(), False
-        env_servers = _parse_csv_snowflakes(self._env.get("WATCH_SERVERS"), "WATCH_SERVERS")
-        if env_servers and server_id not in env_servers:
+        if not self.is_trusted_guild(server_id, owner_id=owner_id, operator_ids=operator_ids):
             return self.current_config(), False
 
         env_bots = _parse_env_watch_bots(self._env)
