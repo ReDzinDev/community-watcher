@@ -88,3 +88,26 @@ def test_entries_written_while_view_audit_log_was_missing_are_caught_up(tmp_path
         world.check_clean_restart()
     finally:
         world.close()
+
+
+def test_first_start_lookback_is_kept_until_the_first_catchup_can_run(tmp_path: Path) -> None:
+    """The 10 minutes are measured from first start, not from the first catch-up that ran.
+
+    They were measured from the first attempt and kept in memory, so a watcher that reached
+    Discord late, or was restarted before its first cursor was saved, looked back from that
+    later moment and never reported a bot added shortly before it first started.
+    """
+    world = AuditWorld(tmp_path / "sim.db")
+    try:
+        (server,) = world.server_ids
+        added = world.add_entry(server, "bot_add", live=False)
+        world.advance(60)
+        world.start()
+        world.advance(700)
+        world.restart()
+        world.advance(700)
+        world.reconnect(resume=False)
+        assert world.handled[added] == 1
+        world.check_clean_restart()
+    finally:
+        world.close()

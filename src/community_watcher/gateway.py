@@ -62,7 +62,7 @@ from community_watcher.setup_state import (
     format_config_status_summary,
     is_server_owner,
 )
-from community_watcher.store import Store
+from community_watcher.store import Store, format_utc, parse_utc
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +91,7 @@ UNUSUAL_SENDER_NOTE = (
 )
 
 _REMOVAL_ACTIONS = ("kick", "ban", "integration_delete")
+_FIRST_START_META_PREFIX = "audit_first_start:"
 
 
 class PresenceState(Enum):
@@ -443,7 +444,6 @@ class WatcherRuntime:
         self._catchup_failing_since: dict[str, dt.datetime] = {}
         self._catchup_failing_alerted: set[str] = set()
         self._catchup_entry_failures: dict[str, tuple[str, int]] = {}
-        self._first_lookback_from: dict[str, dt.datetime] = {}
         self._live_watcher_removed_gen: dict[str, int] = {}
         self._live_bot_removed_gen: dict[tuple[str, str], int] = {}
         self._poll_task: asyncio.Task[None] | None = None
@@ -528,6 +528,23 @@ class WatcherRuntime:
         for sid in targets:
             if sid in self._servers_by_id:
                 self._catchup_pending.add(sid)
+                if self._store.get_audit_cursor(sid) is None:
+                    self._first_start_lookback(sid)
+
+    def _first_start_lookback(self, server_id: str) -> dt.datetime:
+        """Start of a server's first catch-up: 10 minutes before it was first marked pending.
+
+        Kept in the store until its first cursor is saved, so it stays put however long the
+        first catch-up can't run (not connected, Discord errors, no permission) and across
+        restarts. Measured from each attempt or each start it slides past unread entries.
+        """
+        key = _FIRST_START_META_PREFIX + server_id
+        saved = self._store.get_meta(key)
+        if saved:
+            return parse_utc(saved)
+        lookback_from = self._utc_clock() - AUDIT_FIRST_START_LOOKBACK
+        self._store.set_meta(key, format_utc(lookback_from))
+        return lookback_from
 
     def catchup_failing(self) -> tuple[tuple[str, dt.datetime], ...]:
         """Servers whose audit-log catch-up is failing, with the time of the first failure."""
@@ -1069,6 +1086,9 @@ class WatcherRuntime:
         current = self._store.get_audit_cursor(server_id)
         if current is None or entry_id > int(current):
             self._store.set_audit_cursor(server_id, str(entry_id), utc_now)
+        if current is None:
+            # A server removed and added again later starts a new first-start window.
+            self._store.set_meta(_FIRST_START_META_PREFIX + server_id, "")
 
     def _min_unfinished_audit_id(self, server_id: str) -> int | None:
         """Lowest entry still being handled or failed and not yet retried by catch-up."""
@@ -1258,13 +1278,7 @@ class WatcherRuntime:
                 utc_now = self._utc_clock()
                 cursor = self._store.get_audit_cursor(server_id)
                 retrying = set(self._failed_audit_ids.get(server_id, ()))
-                # The first-start window starts at the first attempt: measured back from each
-                # retry it would slide past entries a failing catch-up had not handled yet.
-                lookback_from = utc_now - AUDIT_FIRST_START_LOOKBACK
-                if cursor is None:
-                    lookback_from = self._first_lookback_from.setdefault(server_id, lookback_from)
-                else:
-                    self._first_lookback_from.pop(server_id, None)
+                lookback_from = self._first_start_lookback(server_id) if cursor is None else None
                 # Read page after page (oldest first) until a short page: a live entry
                 # handled after catch-up would save its cursor past any unread rest.
                 # At most AUDIT_CATCHUP_MAX_PAGES a run; the rest waits for the next poll.
