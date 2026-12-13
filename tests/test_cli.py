@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import contextlib
 import datetime as dt
 import io
 import logging
@@ -1488,6 +1489,7 @@ def test_zero_yaml_check_test_alerts_and_run_auto_enrolls_server_and_owner_dm(
     async def _exercise_zero_yaml_run() -> None:
         dm_sent: list[tuple[str, str]] = []
         dm_evt = asyncio.Event()
+        lookup_retry_evt = asyncio.Event()
         owner_id = "222222222222222222"
 
         class _ZeroYamlClient:
@@ -1562,10 +1564,16 @@ def test_zero_yaml_check_test_alerts_and_run_auto_enrolls_server_and_owner_dm(
                 dm_sent.append((user_id, content))
                 dm_evt.set()
 
+            async def retry_operator_lookup(self) -> None:
+                lookup_retry_evt.set()
+
             async def start(self, _token: str) -> None:
                 self._connected = True
                 await self._on_ready_cb(self)
                 await asyncio.wait_for(dm_evt.wait(), timeout=5.0)
+                # Each completed poll gives a failed owner lookup another chance.
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(lookup_retry_evt.wait(), timeout=5.0)
                 raise asyncio.CancelledError()
 
             async def close(self) -> None:
@@ -1589,6 +1597,7 @@ def test_zero_yaml_check_test_alerts_and_run_auto_enrolls_server_and_owner_dm(
         assert dm_sent[0][0] == owner_id
         assert "Watching 1 bots and 0 channels in 1 servers" in dm_sent[0][1]
         assert created and len(created[0].updated_configs) == 1
+        assert lookup_retry_evt.is_set()
 
         # Persisted setup survives restart and is visible to `check --offline`.
         code_c, out_c, err_c = await _run_cli_async(

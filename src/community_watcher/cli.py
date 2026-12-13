@@ -1358,6 +1358,9 @@ async def _cmd_run(
 
         async def _on_poll_complete() -> None:
             await heartbeat.ping(active_session)
+            retry_lookup = getattr(client, "retry_operator_lookup", None)
+            if retry_lookup is not None:
+                await retry_lookup()
 
         runtime = WatcherRuntime(
             config=config,

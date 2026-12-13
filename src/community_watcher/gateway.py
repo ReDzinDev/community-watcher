@@ -75,6 +75,8 @@ AUDIT_FIRST_START_LOOKBACK = dt.timedelta(minutes=10)
 AUDIT_REMOVAL_SEARCH_LIMIT = 50
 BOT_ADD_SETTLE_SECONDS = 5.0
 TEST_ALERTS_COOLDOWN_SECONDS = 60.0
+OPERATOR_RETRY_INITIAL_SECONDS = 60.0
+OPERATOR_RETRY_MAX_SECONDS = 900.0
 QUERY_MEMBERS_BATCH_SIZE = 100
 SEEN_AUDIT_IDS_MAX = 2_000
 
@@ -1744,6 +1746,15 @@ class _SetupGroup(app_commands.Group):
             )
             return None
         if not self._client.is_trusted_guild(str(guild.id), owner_id):
+            if self._client.operator_lookup_pending:
+                await interaction.response.send_message(
+                    "This watcher couldn't verify who owns its Discord application yet "
+                    "(Discord didn't answer). It retries on its own; try `/setup` again "
+                    "in a few minutes.",
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return None
             await interaction.response.send_message(
                 "This watcher isn't set up to trust this server. Whoever hosts it must add "
                 "this server's ID to `WATCH_SERVERS` (or to `servers:` in the YAML config).",
@@ -2300,6 +2311,10 @@ class DiscordPyClient(discord.Client):
         self._gateway_connected = False
         self._synced_guild_ids: set[int] = set()
         self.operator_ids: frozenset[str] = frozenset()
+        self._operator_lookup_failures = 0
+        self._operator_retry_at = 0.0
+        self._operator_lookup_in_flight = False
+        self._mono_clock: Callable[[], float] = time.monotonic
         self._last_test_alerts_at: float | None = None
 
         self.tree: app_commands.CommandTree[DiscordPyClient] = app_commands.CommandTree(self)
@@ -2322,13 +2337,57 @@ class DiscordPyClient(discord.Client):
             return any(srv.id == server_id for srv in self._config.servers)
         return ctrl.is_trusted_guild(server_id, owner_id=owner_id, operator_ids=self.operator_ids)
 
-    async def _load_operator_ids(self) -> None:
+    @property
+    def operator_lookup_pending(self) -> bool:
+        """Whether the trust gate is closed only because the owner lookup hasn't succeeded."""
+        ctrl = self._setup_controller
+        return ctrl is not None and not self.operator_ids and ctrl.trusts_by_operator()
+
+    async def retry_operator_lookup(self) -> None:
+        """Retry a failed owner lookup once its backoff has passed (called after each poll)."""
+        if (
+            self.operator_ids
+            or self._operator_lookup_failures == 0
+            or self._mono_clock() < self._operator_retry_at
+        ):
+            return
+        await self._lookup_operators()
+
+    async def _lookup_operators(self) -> None:
+        """Look up the application's owner; after an earlier failure, enrol what it skipped."""
+        if self._operator_lookup_in_flight:
+            return
+        self._operator_lookup_in_flight = True
+        try:
+            recovering = self._operator_lookup_failures > 0
+            if await self._load_operator_ids() and recovering:
+                for guild in list(self.guilds):
+                    if not guild.unavailable:
+                        await self._auto_enroll_guild(guild)
+        finally:
+            self._operator_lookup_in_flight = False
+
+    async def _load_operator_ids(self) -> bool:
         """Record who owns the Discord application (its owner, or its team's members)."""
         try:
             app_info = await self.application_info()
         except Exception as exc:
-            logger.warning("operator_lookup_failed error=%s", type(exc).__name__)
-            return
+            self._operator_lookup_failures += 1
+            failures = self._operator_lookup_failures
+            delay = min(
+                OPERATOR_RETRY_INITIAL_SECONDS * (2 ** min(failures - 1, 4)),
+                OPERATOR_RETRY_MAX_SECONDS,
+            )
+            self._operator_retry_at = self._mono_clock() + delay
+            # Warn once per outage; the retries that follow log at debug.
+            log = logger.warning if failures == 1 else logger.debug
+            log(
+                "operator_lookup_failed error=%s attempt=%d retry_in=%.0fs",
+                type(exc).__name__,
+                failures,
+                delay,
+            )
+            return False
         team = app_info.team
         if team is not None:
             ids = {str(member.id) for member in team.members}
@@ -2337,6 +2396,10 @@ class DiscordPyClient(discord.Client):
         else:
             ids = {str(app_info.owner.id)}
         self.operator_ids = frozenset(ids)
+        if self._operator_lookup_failures:
+            logger.info("operator_lookup_recovered failures=%d", self._operator_lookup_failures)
+            self._operator_lookup_failures = 0
+        return True
 
     def update_config(self, new_config: AppConfig) -> None:
         """Update cached config reference after a `/setup` change."""
@@ -2680,7 +2743,7 @@ class DiscordPyClient(discord.Client):
         self._gateway_connected = True
         logger.info("gateway_ready user_id=%s guilds=%d", self.watcher_user_id, len(self.guilds))
         if self._setup_controller is not None and not self.operator_ids:
-            await self._load_operator_ids()
+            await self._lookup_operators()
         if self.runtime is not None:
             self.runtime.mark_catchup_pending()
         if not self._ready_once and self._on_ready_callback is not None:
@@ -2699,6 +2762,9 @@ class DiscordPyClient(discord.Client):
 
     async def on_guild_join(self, guild: discord.Guild) -> None:
         await self._sync_setup_commands_for_guild(guild)
+        await self._auto_enroll_guild(guild)
+
+    async def _auto_enroll_guild(self, guild: discord.Guild) -> None:
         ctrl = self._setup_controller
         if ctrl is not None and not ctrl.has_guild_setup(str(guild.id)):
             try:
@@ -2712,6 +2778,9 @@ class DiscordPyClient(discord.Client):
                     detected_presets=preset_keys,
                 )
                 if enrolled:
+                    logger.info(
+                        "guild_auto_enrolled server=%s presets=%d", guild.id, len(preset_keys)
+                    )
                     self._config = new_cfg
                     if self._on_config_updated is not None:
                         await self._on_config_updated(new_cfg)

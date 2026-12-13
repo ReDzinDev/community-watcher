@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import itertools
 import socket
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import discord
+import pytest
 from aiohttp import web
 
 from community_watcher.alerts.model import Alert
@@ -1906,6 +1908,211 @@ def test_setup_slash_commands_enforce_server_owner_and_hot_reload_without_leakin
 
             await client.close()
             await yaml_client.close()
+
+    asyncio.run(_run())
+
+
+class _OwnerLookupGuild:
+    """A joined server owned by OPERATOR_ID with no bots to detect."""
+
+    def __init__(self) -> None:
+        self.id = int(SERVER_ID)
+        self.name = "Operator Server"
+        self.owner_id = int(OPERATOR_ID)
+        self.unavailable = False
+        self.roles: list[Any] = []
+
+    async def fetch_member(self, uid: int) -> Any:
+        raise discord.NotFound(
+            SimpleNamespace(status=404, reason="Not Found"),  # type: ignore[arg-type]
+            "not found",
+        )
+
+
+class _OwnerLookupResponse:
+    def __init__(self) -> None:
+        self.messages: list[str] = []
+
+    def is_done(self) -> bool:
+        return bool(self.messages)
+
+    async def send_message(self, content: str = "", **_kwargs: Any) -> None:
+        self.messages.append(content)
+
+
+OPERATOR_ID = "222222222222222222"
+
+
+def _owner_lookup_client(
+    store: Store,
+    clock: _FakeClock,
+    app_info: Any,
+    *,
+    env: dict[str, str] | None = None,
+) -> tuple[DiscordPyClient, list[AppConfig]]:
+    from community_watcher.setup_state import SetupController
+
+    ctrl = SetupController(store=store, env=env or {"DISCORD_TOKEN": "FAKE_LOOKUP_TOKEN"})
+    reloaded: list[AppConfig] = []
+
+    async def _on_updated(new_cfg: AppConfig) -> None:
+        reloaded.append(new_cfg)
+
+    client = DiscordPyClient(
+        config=ctrl.current_config(),
+        setup_controller=ctrl,
+        on_config_updated=_on_updated,
+    )
+    raw = cast(Any, client)
+    raw._connection.user = SimpleNamespace(id=int(WATCHER_ID))
+    raw._connection._guilds = {int(SERVER_ID): _OwnerLookupGuild()}
+    raw._mono_clock = lambda: clock.mono
+    raw.application_info = app_info
+    return client, reloaded
+
+
+async def _setup_status_reply(client: DiscordPyClient) -> str:
+    grp = cast(Any, client.tree.get_command("setup"))
+    inter = SimpleNamespace(
+        user=SimpleNamespace(id=int(OPERATOR_ID)),
+        guild=_OwnerLookupGuild(),
+        response=_OwnerLookupResponse(),
+    )
+    await grp.status.callback(grp, inter)
+    return inter.response.messages[0]
+
+
+def test_failed_owner_lookup_is_retried_and_enrolls_skipped_servers(tmp_path: Path) -> None:
+    """A transient application_info failure must not leave the owner's servers unwatched."""
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        calls = {"n": 0}
+        fail = {"on": True}
+        release = asyncio.Event()
+
+        async def _app_info() -> Any:
+            calls["n"] += 1
+            if fail["on"]:
+                raise OSError("network down")
+            await release.wait()
+            return SimpleNamespace(team=None, owner=SimpleNamespace(id=int(OPERATOR_ID)))
+
+        with Store(tmp_path / "lookup.db") as store:
+            client, reloaded = _owner_lookup_client(store, clock, _app_info)
+            ctrl = client.setup_controller
+            assert ctrl is not None
+
+            await client.on_ready()
+            assert calls["n"] == 1
+            assert client.operator_ids == frozenset()
+            assert not ctrl.has_guild_setup(SERVER_ID)
+            assert not client.is_trusted_guild(SERVER_ID, OPERATOR_ID)
+
+            # Backoff: an early poll tick does not ask Discord again.
+            await client.retry_operator_lookup()
+            assert calls["n"] == 1
+
+            # Retry in flight: /setup gets the "try again" answer, a second retry is a no-op.
+            fail["on"] = False
+            clock.advance(60)
+            retry = asyncio.create_task(client.retry_operator_lookup())
+            await asyncio.sleep(0)
+            assert calls["n"] == 2
+            assert "couldn't verify" in await _setup_status_reply(client)
+            await client.retry_operator_lookup()
+            assert calls["n"] == 2
+
+            release.set()
+            await retry
+            assert client.operator_ids == frozenset({OPERATOR_ID})
+            assert ctrl.has_guild_setup(SERVER_ID)
+            assert len(reloaded) == 1
+
+            # Recovered: no more lookups and no second enrolment.
+            clock.advance(3600)
+            await client.retry_operator_lookup()
+            await client.on_ready()
+            assert calls["n"] == 2
+            assert len(reloaded) == 1
+
+            await client.close()
+
+    asyncio.run(_run())
+
+
+def test_owner_lookup_that_keeps_failing_stays_closed_and_backs_off(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        calls: list[float] = []
+
+        async def _app_info() -> Any:
+            calls.append(clock.mono)
+            raise OSError("network down")
+
+        with Store(tmp_path / "lookup.db") as store:
+            client, reloaded = _owner_lookup_client(store, clock, _app_info)
+            ctrl = client.setup_controller
+            assert ctrl is not None
+            start = clock.mono
+
+            await client.on_ready()
+            # Poll ticks every 30 s for 4 hours (more often than the real 2-minute poll).
+            for _ in range(4 * 120):
+                clock.advance(30)
+                await client.retry_operator_lookup()
+
+            last_hour = [t for t in calls if t > clock.mono - 3600]
+            assert len(last_hour) <= 4
+            assert len(calls) <= 21  # ramp 60/120/240/480 s, then every 900 s
+            assert min(b - a for a, b in itertools.pairwise(calls)) >= 60
+            assert calls[-1] - start > 3 * 3600  # still retrying, not given up
+            assert client.operator_ids == frozenset()
+            assert not client.is_trusted_guild(SERVER_ID, OPERATOR_ID)
+            assert not ctrl.has_guild_setup(SERVER_ID)
+            assert reloaded == []
+            failures = [
+                r
+                for r in caplog.records
+                if "operator_lookup_failed" in r.getMessage() and r.levelname == "WARNING"
+            ]
+            assert len(failures) == 1
+
+            await client.close()
+
+    caplog.set_level("DEBUG", logger="community_watcher")
+    asyncio.run(_run())
+
+
+def test_setup_while_owner_unknown_says_try_again(tmp_path: Path) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+
+        async def _app_info() -> Any:
+            raise OSError("network down")
+
+        with Store(tmp_path / "lookup.db") as store:
+            client, _ = _owner_lookup_client(store, clock, _app_info)
+            await client.on_ready()
+            reply = await _setup_status_reply(client)
+            assert "couldn't verify" in reply
+            assert "try" in reply and "again" in reply
+            assert "WATCH_SERVERS" not in reply
+            await client.close()
+
+        # With WATCH_SERVERS set the owner lookup is irrelevant: an unlisted server is untrusted.
+        with Store(tmp_path / "listed.db") as store:
+            client, _ = _owner_lookup_client(
+                store,
+                clock,
+                _app_info,
+                env={"DISCORD_TOKEN": "FAKE_LOOKUP_TOKEN", "WATCH_SERVERS": "333333333333333333"},
+            )
+            await client.on_ready()
+            assert "trust this server" in await _setup_status_reply(client)
+            await client.close()
 
     asyncio.run(_run())
 

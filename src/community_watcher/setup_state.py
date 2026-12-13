@@ -687,6 +687,10 @@ class SetupController:
             return server_id in env_servers
         return owner_id is not None and owner_id in operator_ids
 
+    def trusts_by_operator(self) -> bool:
+        """Whether the trust gate needs the application's owner (WATCH_SERVERS unset)."""
+        return not _parse_csv_snowflakes(self._env.get("WATCH_SERVERS"), "WATCH_SERVERS")
+
     def auto_enroll_guild(
         self,
         server_id: str,
