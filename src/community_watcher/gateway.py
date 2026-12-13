@@ -3028,22 +3028,17 @@ class DiscordPyClient(discord.Client):
                 or live.account_id is not None
             ):
                 return live
-            try:
-                recent = await self.fetch_audit_logs(
-                    server_id,
-                    actions=("integration_delete",),
-                    limit=5,
-                )
-                for candidate in recent:
-                    if candidate.entry_id == live.entry_id:
-                        return candidate
-            except Exception as exc:
-                logger.warning(
-                    "integration_delete_enrich server=%s error=%s",
-                    server_id,
-                    type(exc).__name__,
-                )
-            return live
+            recent = await self.fetch_audit_logs(
+                server_id,
+                actions=("integration_delete",),
+                limit=5,
+            )
+            for candidate in recent:
+                if candidate.entry_id == live.entry_id:
+                    return candidate
+            # Without its details the entry matches no watched bot and would count as
+            # handled. Fail it instead (as a failed read does): catch-up reads it in full.
+            raise LookupError("integration_delete details not read")
 
         await self.runtime.handle_audit_log_entry(server_id, converted, enrich=_enrich)
 

@@ -34,3 +34,35 @@ def test_world_handles_every_entry_through_bursts_failures_and_a_restart(tmp_pat
         assert world.handled[recent] == 1
     finally:
         world.close()
+
+
+def test_live_integration_delete_without_its_details_is_not_taken_for_handled(
+    tmp_path: Path,
+) -> None:
+    """A live bot removal whose REST lookup fails, or misses it, must be retried.
+
+    It was handled as it came from the gateway, with no application or account ID, so it
+    matched no watched bot, counted as handled, and the cursor was saved past it.
+    """
+    world = AuditWorld(tmp_path / "sim.db")
+    try:
+        (server,) = world.server_ids
+        world.start()
+        world.reconnect(resume=False)
+        world.fail_audit_reads(server, 1)
+        unread = world.add_entry(server, "integration_delete")
+        world.deliver(server)
+        world.check_step()
+        world.quiesce()
+        assert world.handled[unread] == 1
+
+        # Six removals at once: the lookup reads the newest five and misses the oldest.
+        pushed_out = world.add_entry(server, "integration_delete")
+        for _ in range(5):
+            world.add_entry(server, "integration_delete")
+        world.deliver(server)
+        world.check_step()
+        world.quiesce()
+        assert world.handled[pushed_out] == 1
+    finally:
+        world.close()

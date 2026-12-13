@@ -441,7 +441,8 @@ class AuditWorld:
             if task.cancelled():
                 continue
             exc = task.exception()
-            if exc is not None and not isinstance(exc, SimFailure):
+            # LookupError: a live integration_delete whose details could not be read back.
+            if exc is not None and not isinstance(exc, SimFailure | LookupError):
                 raise AssertionError(f"unexpected {type(exc).__name__} in the watcher") from exc
 
     def _runtime(self) -> WatcherRuntime:
