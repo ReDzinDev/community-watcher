@@ -14,6 +14,7 @@ import discord
 import pytest
 from aiohttp import web
 
+from community_watcher import gateway
 from community_watcher.alerts.model import Alert
 from community_watcher.config import (
     AppConfig,
@@ -2242,6 +2243,124 @@ def test_catchup_reads_every_entry_when_backlog_exceeds_one_page(tmp_path: Path)
             assert len(emitted) == 1
             assert any(late_bot.target_id in line for line in emitted[0].lines)
             assert store.get_audit_cursor(SERVER_ID) == backlog[-1].entry_id
+
+    asyncio.run(_run())
+
+
+def test_discord_py_audit_read_after_cursor_is_full_despite_dropped_entries() -> None:
+    """discord.py drops raw entries with no action type but counts them against `limit`.
+
+    A page that comes back short only because of them must not look like the end of the log.
+    """
+
+    async def _run() -> None:
+        client = DiscordPyClient(config=_make_config())
+        created = dt.datetime(2026, 12, 7, tzinfo=UTC)
+        base = 600000000000001000
+        raw_entries = [
+            SimpleNamespace(
+                id=base + i,
+                # The first 10 have no action type, as Discord sometimes sends.
+                action=None if i < 10 else discord.AuditLogAction.channel_create,
+                target=None,
+                user=None,
+                user_id=None,
+                created_at=created,
+            )
+            for i in range(AUDIT_CATCHUP_LIMIT + 100)
+        ]
+
+        async def _audit_logs(*, limit: int | None, after: Any, **_kwargs: Any) -> Any:
+            # Like discord.py 2.7.1 Guild.audit_logs with `after`: oldest first, `limit`
+            # counts raw entries, and an entry with no action type is skipped.
+            remaining = limit
+            for raw in raw_entries:
+                if raw.id <= after.id:
+                    continue
+                if remaining is not None:
+                    if remaining < 1:
+                        return
+                    remaining -= 1
+                if raw.action is None:
+                    continue
+                yield raw
+
+        fake_guild = SimpleNamespace(unavailable=False, audit_logs=_audit_logs)
+
+        def _get_guild(_gid: int) -> Any:
+            return fake_guild
+
+        cast(Any, client)._connection = SimpleNamespace(_get_guild=_get_guild)
+
+        first = await client.fetch_audit_logs(
+            SERVER_ID, after_id=str(base - 1), limit=AUDIT_CATCHUP_LIMIT
+        )
+        assert len(first) == AUDIT_CATCHUP_LIMIT
+        assert first[0].entry_id == str(base + 10)
+        rest = await client.fetch_audit_logs(
+            SERVER_ID, after_id=first[-1].entry_id, limit=AUDIT_CATCHUP_LIMIT
+        )
+        assert [e.entry_id for e in rest] == [str(r.id) for r in raw_entries[510:]]
+
+    asyncio.run(_run())
+
+
+def test_catchup_bounds_pages_per_run_and_carries_on_next_poll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A huge backlog is read a bounded number of pages per run; the rest on the next poll.
+
+    Until then live entries must not save the cursor past the unread rest.
+    """
+    monkeypatch.setattr(gateway, "AUDIT_CATCHUP_MAX_PAGES", 2)
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        guild = _make_guild()
+        base = 600000000000001000
+        backlog = [
+            AuditEntry(entry_id=str(base + i), action="other", target_id="", created_at=clock.utc)
+            for i in range(2 * AUDIT_CATCHUP_LIMIT + 100)
+        ]
+        late_bot = AuditEntry(
+            entry_id=str(base + 2 * AUDIT_CATCHUP_LIMIT + 50),
+            action="bot_add",
+            target_id="888000000000000003",
+            created_at=clock.utc,
+        )
+        backlog[2 * AUDIT_CATCHUP_LIMIT + 50] = late_bot
+        guild.audit_log = backlog
+        backend.guilds[SERVER_ID] = guild
+
+        with Store(tmp_path / "w.db") as store:
+            store.set_audit_cursor(SERVER_ID, str(base - 1), clock.utc)
+            emitted: list[Alert] = []
+            rt = WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            rt.mark_catchup_pending()
+            await rt.run_audit_catchup(SERVER_ID)
+            assert emitted == []
+            page_end = backlog[2 * AUDIT_CATCHUP_LIMIT - 1].entry_id
+            assert store.get_audit_cursor(SERVER_ID) == page_end
+
+            live = AuditEntry(
+                entry_id=str(base + 5000), action="other", target_id="", created_at=clock.utc
+            )
+            await rt.handle_audit_log_entry(SERVER_ID, live)
+            assert store.get_audit_cursor(SERVER_ID) == page_end
+
+            await rt.run_poll()
+            assert len(emitted) == 1
+            assert any(late_bot.target_id in line for line in emitted[0].lines)
+            assert store.get_audit_cursor(SERVER_ID) == live.entry_id
 
     asyncio.run(_run())
 

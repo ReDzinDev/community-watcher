@@ -136,7 +136,8 @@ class FakeDiscordBackend:
             entries = [e for e in entries if int(e.entry_id) > after_int]
         if after_time is not None:
             entries = [e for e in entries if e.created_at >= after_time]
-        # Like DiscordPyClient: oldest first after a bound, else newest first; capped to limit.
+        # Like DiscordPyClient: oldest first after a bound, else newest first; capped to limit,
+        # so after a bound a list shorter than limit means nothing more is unread.
         bounded = after_id is not None or after_time is not None
         entries.sort(key=lambda e: int(e.entry_id), reverse=not bounded)
         return entries[:limit]

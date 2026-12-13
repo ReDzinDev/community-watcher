@@ -71,6 +71,7 @@ DISCORD_STATUS_URL = "https://discordstatus.com"
 POLL_INTERVAL_SECONDS = 120.0
 STARTUP_POLL_GRACE_SECONDS = 15.0
 AUDIT_CATCHUP_LIMIT = 500
+AUDIT_CATCHUP_MAX_PAGES = 10
 AUDIT_FIRST_START_LOOKBACK = dt.timedelta(minutes=10)
 AUDIT_REMOVAL_SEARCH_LIMIT = 50
 BOT_ADD_SETTLE_SECONDS = 5.0
@@ -1138,7 +1139,8 @@ class WatcherRuntime:
                 cursor = self._store.get_audit_cursor(server_id)
                 # Read page after page (oldest first) until a short page: a live entry
                 # handled after catch-up would save its cursor past any unread rest.
-                while True:
+                # At most AUDIT_CATCHUP_MAX_PAGES a run; the rest waits for the next poll.
+                for _page in range(AUDIT_CATCHUP_MAX_PAGES):
                     try:
                         if cursor is not None:
                             entries = await self._backend.fetch_audit_logs(
@@ -1168,6 +1170,10 @@ class WatcherRuntime:
                     ):
                         break
                     cursor = ordered[-1].entry_id
+                else:
+                    # Unread entries remain: stay pending so the next poll carries on.
+                    self._catchup_pending.add(server_id)
+                    return
 
                 # Seed cursor on first start even if no entries were present in the 10-min lookback.
                 if self._store.get_audit_cursor(server_id) is None:
@@ -2659,13 +2665,16 @@ class DiscordPyClient(discord.Client):
         results: list[AuditEntry] = []
         action_filter = None if actions is None else set(actions)
         include_other = actions is None
+        bounded = after_arg is not discord.utils.MISSING
         async for raw_entry in guild.audit_logs(
-            limit=limit,
+            # discord.py counts entries with no action type against `limit` but skips them,
+            # so after a bound read until `limit` are kept: a short list means the end.
+            limit=None if bounded else limit,
             after=after_arg,
             action=action_arg,
             # Catch-up (an `after` bound) reads the oldest entries first, so a capped read
             # never skips entries between the cursor and the ones returned.
-            oldest_first=after_arg is not discord.utils.MISSING,
+            oldest_first=bounded,
         ):
             converted = convert_audit_entry(raw_entry, include_other=include_other)
             if converted is None:
@@ -2673,6 +2682,8 @@ class DiscordPyClient(discord.Client):
             if action_filter is not None and converted.action not in action_filter:
                 continue
             results.append(converted)
+            if len(results) >= limit:
+                break
         return results
 
     async def fetch_channel_history_first_read(
