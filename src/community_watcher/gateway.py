@@ -73,6 +73,7 @@ STARTUP_POLL_GRACE_SECONDS = 15.0
 AUDIT_CATCHUP_LIMIT = 500
 AUDIT_CATCHUP_MAX_PAGES = 10
 AUDIT_ENTRY_MAX_ATTEMPTS = 3
+AUDIT_CATCHUP_FAILING_ALERT_AFTER = dt.timedelta(minutes=10)
 AUDIT_FIRST_START_LOOKBACK = dt.timedelta(minutes=10)
 AUDIT_REMOVAL_SEARCH_LIMIT = 50
 BOT_ADD_SETTLE_SECONDS = 5.0
@@ -438,6 +439,8 @@ class WatcherRuntime:
         self._catchup_active: set[str] = set()
         self._catchup_pending: set[str] = set()
         self._catchup_failures: dict[str, int] = {}
+        self._catchup_failing_since: dict[str, dt.datetime] = {}
+        self._catchup_failing_alerted: set[str] = set()
         self._catchup_entry_failures: dict[str, tuple[str, int]] = {}
         self._live_watcher_removed_gen: dict[str, int] = {}
         self._live_bot_removed_gen: dict[tuple[str, str], int] = {}
@@ -523,6 +526,59 @@ class WatcherRuntime:
         for sid in targets:
             if sid in self._servers_by_id:
                 self._catchup_pending.add(sid)
+
+    def catchup_failing(self) -> tuple[tuple[str, dt.datetime], ...]:
+        """Servers whose audit-log catch-up is failing, with the time of the first failure."""
+        return tuple(
+            sorted(
+                (sid, since)
+                for sid, since in self._catchup_failing_since.items()
+                if sid in self._servers_by_id
+            )
+        )
+
+    def _note_catchup_result(self, server_id: str, *, ok: bool) -> None:
+        """Track a catch-up outage: one alert once it has lasted, one when it is over."""
+        utc_now = self._utc_clock()
+        if ok:
+            since = self._catchup_failing_since.pop(server_id, None)
+            if since is None or server_id not in self._catchup_failing_alerted:
+                return
+            self._catchup_failing_alerted.discard(server_id)
+            alert = Alert(
+                severity=Severity.MEDIUM,
+                title="Audit-log catch-up recovered",
+                lines=(f"Server ID: {server_id}", f"Was failing since {since:%Y-%m-%d %H:%M} UTC."),
+                is_resolved=True,
+                bypass_min_severity=True,
+            )
+        else:
+            since = self._catchup_failing_since.setdefault(server_id, utc_now)
+            if (
+                server_id in self._catchup_failing_alerted
+                or utc_now - since < AUDIT_CATCHUP_FAILING_ALERT_AFTER
+            ):
+                return
+            alert = Alert(
+                severity=Severity.MEDIUM,
+                title="Audit-log catch-up failing",
+                lines=(
+                    f"Server ID: {server_id}",
+                    f"Failing since {since:%Y-%m-%d %H:%M} UTC; retried every poll.",
+                    "Bots added or removed while the watcher was disconnected may go unreported.",
+                ),
+                bypass_min_severity=True,
+            )
+        try:
+            self._enqueue_alert(alert)
+        except Exception as exc:
+            # Never let the health alert break the poll; a failing one is tried again.
+            logger.error(
+                "audit_catchup_health_alert server=%s error=%s", server_id, type(exc).__name__
+            )
+            return
+        if not ok:
+            self._catchup_failing_alerted.add(server_id)
 
     def _audit_lock_for(self, server_id: str) -> asyncio.Lock:
         lock = self._audit_locks.get(server_id)
@@ -1255,6 +1311,7 @@ class WatcherRuntime:
                     failures,
                 )
                 self._catchup_pending.add(server_id)
+                self._note_catchup_result(server_id, ok=False)
             finally:
                 self._catchup_active.discard(server_id)
                 if catchup_ok:
@@ -1265,6 +1322,7 @@ class WatcherRuntime:
                         logger.info(
                             "audit_catchup_recovered server=%s failures=%d", server_id, failures
                         )
+                    self._note_catchup_result(server_id, ok=True)
 
     async def handle_guild_remove(self, server_id: str, *, server_name: str | None = None) -> None:
         """Handle live removal of the watcher from a configured server."""
@@ -1883,12 +1941,16 @@ class _SetupGroup(app_commands.Group):
             if self._client.runtime is not None
             else 0
         )
+        catchup_failing = (
+            self._client.runtime.catchup_failing() if self._client.runtime is not None else ()
+        )
         ctrl = self._client.setup_controller
         if ctrl is not None:
             text = ctrl.format_status_summary(
                 sid,
                 guild_name=guild.name,
                 watched_channel_count=ch_count,
+                catchup_failing=catchup_failing,
             )
             owner_id = str(guild.owner_id) if guild.owner_id is not None else ""
             view = _SetupStatusView(self._client, guild_id=guild.id, owner_id=owner_id)
@@ -1905,6 +1967,7 @@ class _SetupGroup(app_commands.Group):
                 guild_name=guild.name,
                 watched_channel_count=ch_count,
                 yaml_mode=True,
+                catchup_failing=catchup_failing,
             )
             await interaction.response.send_message(
                 text,

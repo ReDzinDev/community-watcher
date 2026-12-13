@@ -49,6 +49,7 @@ from community_watcher.delivery.outbox import DeliveryManager
 from community_watcher.delivery.slack import SlackSender
 from community_watcher.delivery.telegram import TelegramSender
 from community_watcher.gateway import (
+    AUDIT_CATCHUP_FAILING_ALERT_AFTER,
     AUDIT_CATCHUP_LIMIT,
     AUDIT_ENTRY_MAX_ATTEMPTS,
     DISCORD_STATUS_URL,
@@ -2692,5 +2693,104 @@ def test_live_entry_failing_during_catchup_is_still_retried(tmp_path: Path) -> N
 
             await rt.run_poll()
             assert len(emitted) == 2
+
+    asyncio.run(_run())
+
+
+def test_failing_catchup_is_listed_and_alerted_once_then_recovery_once(tmp_path: Path) -> None:
+    """A server whose catch-up keeps failing shows in health with its ID and start time.
+
+    One alert once it has failed for AUDIT_CATCHUP_FAILING_ALERT_AFTER, one on recovery.
+    """
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        backend.guilds[SERVER_ID] = _make_guild()
+
+        with Store(tmp_path / "w.db") as store:
+            store.set_audit_cursor(SERVER_ID, "600000000000000001", clock.utc)
+            emitted: list[Alert] = []
+            rt = WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            fetch = backend.fetch_audit_logs
+            broken = True
+
+            async def _fetch(server_id: str, **kwargs: Any) -> list[AuditEntry]:
+                if broken:
+                    raise RuntimeError("simulated failure")
+                return await fetch(server_id, **kwargs)
+
+            cast(Any, backend).fetch_audit_logs = _fetch
+            rt.mark_catchup_pending()
+            assert rt.catchup_failing() == ()
+
+            since = clock.utc
+            await rt.run_poll()
+            assert rt.catchup_failing() == ((SERVER_ID, since),)
+            threshold = AUDIT_CATCHUP_FAILING_ALERT_AFTER.total_seconds()
+            clock.advance(threshold - 1)
+            await rt.run_poll()
+            assert emitted == []
+
+            clock.advance(1)
+            await rt.run_poll()
+            clock.advance(600)
+            await rt.run_poll()
+            assert rt.catchup_failing() == ((SERVER_ID, since),)
+            assert len(emitted) == 1
+            failing = emitted[0]
+            assert not failing.is_resolved
+            assert failing.bypass_min_severity
+            assert "catch-up failing" in failing.title
+            assert any(SERVER_ID in line for line in failing.lines)
+            assert "Test Server" not in failing.title + "".join(failing.lines)
+
+            broken = False
+            await rt.run_poll()
+            await rt.run_poll()
+            assert rt.catchup_failing() == ()
+            assert len(emitted) == 2
+            assert emitted[1].is_resolved
+            assert any(SERVER_ID in line for line in emitted[1].lines)
+
+    asyncio.run(_run())
+
+
+def test_short_catchup_failure_is_listed_but_not_alerted(tmp_path: Path) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        guild = _make_guild()
+        backend.guilds[SERVER_ID] = guild
+
+        with Store(tmp_path / "w.db") as store:
+            store.set_audit_cursor(SERVER_ID, "600000000000000001", clock.utc)
+            emitted: list[Alert] = []
+            rt = WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            rt.mark_catchup_pending()
+            guild.available = False
+            await rt.run_audit_catchup(SERVER_ID)
+            assert len(rt.catchup_failing()) == 1
+            guild.available = True
+            clock.advance(120)
+            await rt.run_poll()
+            assert rt.catchup_failing() == ()
+            assert emitted == []
 
     asyncio.run(_run())

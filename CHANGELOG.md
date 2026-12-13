@@ -20,4 +20,5 @@ All notable changes to this project will be documented in this file.
 - When the lookup of the Discord application's owner fails at startup and `WATCH_SERVERS` is unset, the watcher now retries it after each poll (first after 1 minute, then backing off to every 15 minutes) and auto-enrols the owner's servers once it succeeds. Before, one transient Discord or network error left those servers unwatched and `/setup` refused them until a restart. Until the lookup succeeds, `/setup` says the owner couldn't be verified yet and to try again, and no server is trusted because of the failure. The failure is logged once as a warning, the recovery as info.
 
 ### Added
+- A server whose audit-log catch-up keeps failing is now visible. `/setup status` shows `Audit-log catch-up: ok`, or the number of servers where it is failing with each server's ID and the time of the first failure. Once a server's catch-up has failed for 10 minutes the watcher sends one MEDIUM alert with the server ID (it ignores `min_severity`), and one resolved alert when catch-up works again; nothing in between.
 - Initial project scaffold, Apache-2.0 license, and hashed dependency lockfile.
