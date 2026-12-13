@@ -9,7 +9,7 @@ All notable changes to this project will be documented in this file.
 - `/setup test-alerts` (command and status button) sends at most one batch of samples every 60 seconds.
 
 ### Fixed
-- Audit-log catch-up with more than 500 entries after the stored cursor now reads the oldest 500, so the next catch-up continues from there. It read the newest 500 and moved the cursor past the rest, so a bot added or removed in that gap was never reported.
+- Audit-log catch-up with more than 500 entries after the stored cursor now reads all of them, oldest first, 500 at a time. It read the newest 500 and moved the cursor past the rest, so a bot added or removed in that gap was never reported.
 - An entry found by catch-up while an older live audit-log entry was still being handled no longer leaves the stored cursor behind, so it isn't alerted again as "found on catch-up" after a restart.
 - A Zero-YAML duration such as `WATCH_OFFLINE_AFTER` made of non-ASCII digits (for example `²²²`) is now a configuration error (exit code 78) instead of a crash with a traceback.
 - When the lookup of the Discord application's owner fails at startup and `WATCH_SERVERS` is unset, the watcher now retries it after each poll (first after 1 minute, then backing off to every 15 minutes) and auto-enrols the owner's servers once it succeeds. Before, one transient Discord or network error left those servers unwatched and `/setup` refused them until a restart. Until the lookup succeeds, `/setup` says the owner couldn't be verified yet and to try again, and no server is trusted because of the failure. The failure is logged once as a warning, the recovery as info.

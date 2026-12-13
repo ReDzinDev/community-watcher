@@ -136,8 +136,9 @@ class FakeDiscordBackend:
             entries = [e for e in entries if int(e.entry_id) > after_int]
         if after_time is not None:
             entries = [e for e in entries if e.created_at >= after_time]
-        # Newest first, capped to limit
-        entries.sort(key=lambda e: int(e.entry_id), reverse=True)
+        # Like DiscordPyClient: oldest first after a bound, else newest first; capped to limit.
+        bounded = after_id is not None or after_time is not None
+        entries.sort(key=lambda e: int(e.entry_id), reverse=not bounded)
         return entries[:limit]
 
     async def fetch_channel_history_first_read(

@@ -47,6 +47,7 @@ from community_watcher.delivery.outbox import DeliveryManager
 from community_watcher.delivery.slack import SlackSender
 from community_watcher.delivery.telegram import TelegramSender
 from community_watcher.gateway import (
+    AUDIT_CATCHUP_LIMIT,
     DISCORD_STATUS_URL,
     AuditEntry,
     DiscordPyClient,
@@ -2196,5 +2197,50 @@ def test_catchup_entry_newer_than_inflight_live_entry_saves_cursor(tmp_path: Pat
             emitted_after_restart: list[Alert] = []
             await _runtime(store, emitted_after_restart, 0.0).run_audit_catchup(SERVER_ID)
             assert emitted_after_restart == []
+
+    asyncio.run(_run())
+
+
+def test_catchup_reads_every_entry_when_backlog_exceeds_one_page(tmp_path: Path) -> None:
+    """More entries than one read returns must all be handled before live entries move on.
+
+    Otherwise the next live entry saves its cursor past the unread rest of the backlog.
+    """
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        guild = _make_guild()
+        base = 600000000000001000
+        backlog = [
+            AuditEntry(entry_id=str(base + i), action="other", target_id="", created_at=clock.utc)
+            for i in range(AUDIT_CATCHUP_LIMIT + 100)
+        ]
+        late_bot = AuditEntry(
+            entry_id=str(base + AUDIT_CATCHUP_LIMIT + 50),
+            action="bot_add",
+            target_id="888000000000000003",
+            created_at=clock.utc,
+        )
+        backlog[AUDIT_CATCHUP_LIMIT + 50] = late_bot
+        guild.audit_log = backlog
+        backend.guilds[SERVER_ID] = guild
+
+        with Store(tmp_path / "w.db") as store:
+            store.set_audit_cursor(SERVER_ID, str(base - 1), clock.utc)
+            emitted: list[Alert] = []
+            rt = WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            await rt.run_audit_catchup(SERVER_ID)
+            assert len(emitted) == 1
+            assert any(late_bot.target_id in line for line in emitted[0].lines)
+            assert store.get_audit_cursor(SERVER_ID) == backlog[-1].entry_id
 
     asyncio.run(_run())

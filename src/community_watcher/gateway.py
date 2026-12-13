@@ -1124,7 +1124,7 @@ class WatcherRuntime:
                     del self._deferred_audit_cursor[server_id]
 
     async def run_audit_catchup(self, server_id: str) -> None:
-        """Catch up up to 500 audit-log entries after cursor (or 10m back on first run)."""
+        """Catch up all audit-log entries after cursor (or 10m back on first run), 500 a read."""
         if server_id not in self._servers_by_id:
             return
         if not (self._config.modules.bot_watch.enabled or self._config.modules.bot_added):
@@ -1136,29 +1136,38 @@ class WatcherRuntime:
             try:
                 utc_now = self._utc_clock()
                 cursor = self._store.get_audit_cursor(server_id)
-                try:
-                    if cursor is not None:
-                        entries = await self._backend.fetch_audit_logs(
-                            server_id, after_id=cursor, limit=AUDIT_CATCHUP_LIMIT
+                # Read page after page (oldest first) until a short page: a live entry
+                # handled after catch-up would save its cursor past any unread rest.
+                while True:
+                    try:
+                        if cursor is not None:
+                            entries = await self._backend.fetch_audit_logs(
+                                server_id, after_id=cursor, limit=AUDIT_CATCHUP_LIMIT
+                            )
+                        else:
+                            entries = await self._backend.fetch_audit_logs(
+                                server_id,
+                                after_time=utc_now - AUDIT_FIRST_START_LOOKBACK,
+                                limit=AUDIT_CATCHUP_LIMIT,
+                            )
+                    except Exception as exc:
+                        logger.warning(
+                            "audit_catchup server=%s error=%s", server_id, type(exc).__name__
                         )
-                    else:
-                        entries = await self._backend.fetch_audit_logs(
-                            server_id,
-                            after_time=utc_now - AUDIT_FIRST_START_LOOKBACK,
-                            limit=AUDIT_CATCHUP_LIMIT,
-                        )
-                except Exception as exc:
-                    logger.warning(
-                        "audit_catchup server=%s error=%s", server_id, type(exc).__name__
-                    )
-                    return
+                        return
 
-                ordered = sorted(entries, key=lambda e: int(e.entry_id))
-                cursor_int = int(cursor) if cursor is not None else -1
-                for entry in ordered:
-                    if int(entry.entry_id) <= cursor_int:
-                        continue
-                    await self.handle_audit_log_entry(server_id, entry, catchup=True)
+                    ordered = sorted(entries, key=lambda e: int(e.entry_id))
+                    cursor_int = int(cursor) if cursor is not None else -1
+                    for entry in ordered:
+                        if int(entry.entry_id) <= cursor_int:
+                            continue
+                        await self.handle_audit_log_entry(server_id, entry, catchup=True)
+                    if (
+                        len(entries) < AUDIT_CATCHUP_LIMIT
+                        or int(ordered[-1].entry_id) <= cursor_int
+                    ):
+                        break
+                    cursor = ordered[-1].entry_id
 
                 # Seed cursor on first start even if no entries were present in the 10-min lookback.
                 if self._store.get_audit_cursor(server_id) is None:
