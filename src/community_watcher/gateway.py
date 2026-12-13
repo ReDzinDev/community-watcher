@@ -1274,6 +1274,7 @@ class WatcherRuntime:
                     for entry in ordered:
                         if int(entry.entry_id) <= cursor_int:
                             continue
+                        retrying.discard(int(entry.entry_id))
                         try:
                             await self.handle_audit_log_entry(server_id, entry, catchup=True)
                         except Exception:
@@ -1290,7 +1291,9 @@ class WatcherRuntime:
                     self._catchup_pending.add(server_id)
                     return
 
-                # Read to the end: a failed entry not seen again is gone from Discord's log.
+                # Read to the end: a failed entry not read again is gone from Discord's log.
+                # One that was read stays failed until its handling succeeds: this run may
+                # have passed it as in flight just before its live handling failed again.
                 for eid in retrying:
                     self._forget_failed_audit_id(server_id, eid)
 

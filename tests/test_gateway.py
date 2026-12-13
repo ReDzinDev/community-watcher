@@ -2978,3 +2978,83 @@ def test_live_entry_failing_while_first_cursor_is_read_is_still_retried(tmp_path
             assert store.get_audit_cursor(SERVER_ID) == added.entry_id
 
     asyncio.run(_run())
+
+
+def test_entry_failing_again_live_during_its_retry_run_is_not_dropped(tmp_path: Path) -> None:
+    """A failed entry that catch-up could not retry because its live event was being handled.
+
+    The run passed it as in flight, the live handling failed too, and the run then dropped
+    it as "not seen again" and saved the cursor past it.
+    """
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        guild = _make_guild()
+        base = 600000000000000000
+        failing = AuditEntry(
+            entry_id=str(base + 10),
+            action="bot_add",
+            target_id="888000000000000001",
+            created_at=clock.utc,
+        )
+        after = AuditEntry(
+            entry_id=str(base + 12),
+            action="bot_add",
+            target_id="888000000000000002",
+            created_at=clock.utc,
+        )
+        guild.audit_log = [failing, after]
+        backend.guilds[SERVER_ID] = guild
+
+        with Store(tmp_path / "w.db") as store:
+            store.set_audit_cursor(SERVER_ID, str(base + 1), clock.utc)
+            emitted: list[Alert] = []
+            rt = WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            grade = cast(Any, rt)._grade_and_alert_bot_added
+            fail_now = asyncio.Event()
+            failures_left = 2
+
+            async def _grade(
+                server_id: str, entry: AuditEntry, *, settle: bool, catchup: bool
+            ) -> None:
+                nonlocal failures_left
+                if entry.entry_id == failing.entry_id and failures_left:
+                    if not catchup:
+                        await fail_now.wait()
+                    failures_left -= 1
+                    raise RuntimeError("simulated failure")
+                if entry.entry_id == after.entry_id:
+                    # The live handling fails while catch-up is in the middle of a later entry.
+                    fail_now.set()
+                    for _ in range(3):
+                        await asyncio.sleep(0)
+                await grade(server_id, entry, settle=settle, catchup=catchup)
+
+            cast(Any, rt)._grade_and_alert_bot_added = _grade
+            rt.mark_catchup_pending()
+            await rt.run_poll()  # catch-up reads the entry before its live event; it fails
+            assert emitted == []
+
+            live = asyncio.create_task(rt.handle_audit_log_entry(SERVER_ID, failing))
+            await asyncio.sleep(0)
+            await rt.run_poll()
+            with pytest.raises(RuntimeError):
+                await live
+            assert len(emitted) == 1
+            assert int(store.get_audit_cursor(SERVER_ID) or 0) < int(failing.entry_id)
+
+            await rt.run_poll()
+            assert len(emitted) == 2
+            assert any(failing.target_id in line for line in emitted[1].lines)
+            assert store.get_audit_cursor(SERVER_ID) == after.entry_id
+
+    asyncio.run(_run())
