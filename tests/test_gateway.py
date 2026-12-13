@@ -1908,3 +1908,34 @@ def test_setup_slash_commands_enforce_server_owner_and_hot_reload_without_leakin
             await yaml_client.close()
 
     asyncio.run(_run())
+
+
+def test_discord_py_audit_catchup_reads_oldest_entries_after_cursor() -> None:
+    """With more than `limit` entries after the cursor, catch-up must read the oldest ones.
+
+    Reading the newest ones moves the cursor past entries that were never handled.
+    """
+
+    async def _run() -> None:
+        client = DiscordPyClient(config=_make_config())
+        calls: list[dict[str, Any]] = []
+
+        async def _audit_logs(**kwargs: Any) -> Any:
+            calls.append(kwargs)
+            for _ in ():
+                yield None
+
+        fake_guild = SimpleNamespace(unavailable=False, audit_logs=_audit_logs)
+
+        def _get_guild(_gid: int) -> Any:
+            return fake_guild
+
+        cast(Any, client)._connection = SimpleNamespace(_get_guild=_get_guild)
+        await client.fetch_audit_logs(SERVER_ID, after_id="600000000000000000", limit=500)
+        await client.fetch_audit_logs(
+            SERVER_ID, after_time=dt.datetime(2026, 12, 7, tzinfo=UTC), limit=500
+        )
+        await client.fetch_audit_logs(SERVER_ID, actions=("kick",), limit=50)
+        assert [c["oldest_first"] for c in calls] == [True, True, False]
+
+    asyncio.run(_run())

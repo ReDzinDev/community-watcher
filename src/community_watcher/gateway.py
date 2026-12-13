@@ -2584,7 +2584,9 @@ class DiscordPyClient(discord.Client):
             limit=limit,
             after=after_arg,
             action=action_arg,
-            oldest_first=False,
+            # Catch-up (an `after` bound) reads the oldest entries first, so a capped read
+            # never skips entries between the cursor and the ones returned.
+            oldest_first=after_arg is not discord.utils.MISSING,
         ):
             converted = convert_audit_entry(raw_entry, include_other=include_other)
             if converted is None:
