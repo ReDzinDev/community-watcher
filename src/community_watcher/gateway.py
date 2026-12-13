@@ -440,6 +440,7 @@ class WatcherRuntime:
         self._deferred_audit_cursor: dict[str, tuple[int, dt.datetime]] = {}
         self._catchup_active: set[str] = set()
         self._catchup_pending: set[str] = set()
+        self._catchup_marks: dict[str, int] = {}
         self._catchup_failures: dict[str, int] = {}
         self._catchup_failing_since: dict[str, dt.datetime] = {}
         self._catchup_failing_alerted: set[str] = set()
@@ -528,6 +529,7 @@ class WatcherRuntime:
         for sid in targets:
             if sid in self._servers_by_id:
                 self._catchup_pending.add(sid)
+                self._catchup_marks[sid] = self._catchup_marks.get(sid, 0) + 1
                 if self._store.get_audit_cursor(sid) is None:
                     self._first_start_lookback(sid)
 
@@ -1276,6 +1278,7 @@ class WatcherRuntime:
             catchup_ok = False
             try:
                 utc_now = self._utc_clock()
+                marks = self._catchup_marks.get(server_id, 0)
                 cursor = self._store.get_audit_cursor(server_id)
                 retrying = set(self._failed_audit_ids.get(server_id, ()))
                 lookback_from = self._first_start_lookback(server_id) if cursor is None else None
@@ -1334,8 +1337,13 @@ class WatcherRuntime:
                     self._advance_audit_cursor(server_id, str(seed), utc_now, from_catchup=True)
                 # Checked last, with no await before the run ends: finishing as healthy would
                 # clear the pending flag a failure during the read above has just set.
-                if server_id in self._failed_audit_ids:
-                    # A live entry failed during this run, maybe behind it: read again.
+                if (
+                    server_id in self._failed_audit_ids
+                    or self._catchup_marks.get(server_id, 0) != marks
+                ):
+                    # A live entry failed during this run, maybe behind it, or a catch-up
+                    # was asked for after its reads began (a reconnect): entries it has not
+                    # read may have had no live event. Stay pending and read again.
                     self._catchup_pending.add(server_id)
                     return
                 catchup_ok = True

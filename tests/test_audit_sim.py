@@ -111,3 +111,29 @@ def test_first_start_lookback_is_kept_until_the_first_catchup_can_run(tmp_path: 
         world.check_clean_restart()
     finally:
         world.close()
+
+
+def test_catchup_asked_for_during_a_run_is_not_cleared_by_that_run(tmp_path: Path) -> None:
+    """A reconnect during a catch-up run means entries after its reads may have no event.
+
+    The run already going finished as complete, cleared the pending flag the reconnect had
+    set and saved the cursor after the newest live entry, past an entry it never read.
+    """
+    world = AuditWorld(tmp_path / "sim.db")
+    try:
+        (server,) = world.server_ids
+        world.start()
+        world.reconnect(resume=False)
+        world.hold("member", 1)
+        world.add_entry(server, "bot_add")
+        world.reconnect(resume=False)  # this catch-up waits on the bot_add's member lookup
+        lost_event = world.add_entry(server, "integration_delete")
+        world.reconnect(resume=False)  # the removal's live event is lost with the session
+        world.add_entry(server, "kick")
+        world.deliver(server)
+        world.release()
+        world.check_step()
+        assert world.handled[lost_event] == 1
+        world.check_clean_restart()
+    finally:
+        world.close()
