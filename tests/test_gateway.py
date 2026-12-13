@@ -520,7 +520,7 @@ def test_first_start_catchup_10m_watched_bot_skipped_unknown_role_high_and_fatal
         guild.audit_log = [
             # Too old (15 min ago) -> outside first-start 10-min lookback!
             AuditEntry(
-                entry_id="500000000000000001",
+                entry_id=utc_to_snowflake(clock.utc - dt.timedelta(minutes=15)),
                 action="bot_add",
                 target_id="888000000000000002",
                 target_name="OldBot",
@@ -530,7 +530,7 @@ def test_first_start_catchup_10m_watched_bot_skipped_unknown_role_high_and_fatal
             ),
             # Watched bot re-added (Wick) -> skipped by bot_added!
             AuditEntry(
-                entry_id="500000000000000002",
+                entry_id=utc_to_snowflake(clock.utc - dt.timedelta(minutes=3)),
                 action="bot_add",
                 target_id=WICK_ID,
                 target_name="Wick",
@@ -540,7 +540,7 @@ def test_first_start_catchup_10m_watched_bot_skipped_unknown_role_high_and_fatal
             ),
             # Mystery bot added 2 min ago -> unknown role -> HIGH!
             AuditEntry(
-                entry_id="500000000000000003",
+                entry_id=utc_to_snowflake(clock.utc - dt.timedelta(minutes=2)),
                 action="bot_add",
                 target_id=mystery_bot,
                 target_name="MysteryBot",
