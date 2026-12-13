@@ -3058,3 +3058,77 @@ def test_entry_failing_again_live_during_its_retry_run_is_not_dropped(tmp_path: 
             assert store.get_audit_cursor(SERVER_ID) == after.entry_id
 
     asyncio.run(_run())
+
+
+def test_live_entry_still_being_completed_holds_the_cursor(tmp_path: Path) -> None:
+    """A live integration_delete is first completed over REST, which takes a moment.
+
+    A newer live entry handled in that moment must not save the cursor past it: after a
+    restart or a failure, catch-up would start after the removal and never report it.
+    """
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        backend.guilds[SERVER_ID] = _make_guild()
+        base = 600000000000000000
+        raw_removal = SimpleNamespace(
+            id=base + 10,
+            action=discord.AuditLogAction.integration_delete,
+            target=None,
+            user=None,
+            user_id=None,
+            before=SimpleNamespace(),
+            guild=SimpleNamespace(id=int(SERVER_ID)),
+            created_at=clock.utc,
+        )
+        newer = AuditEntry(
+            entry_id=str(base + 11), action="other", target_id="", created_at=clock.utc
+        )
+
+        with Store(tmp_path / "w.db") as store:
+            start = str(base + 1)
+            store.set_audit_cursor(SERVER_ID, start, clock.utc)
+            emitted: list[Alert] = []
+            rt = WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            client = DiscordPyClient(config=_make_config(channel_watch=False))
+            client.runtime = rt
+            rest_done = asyncio.Event()
+
+            async def _fetch(server_id: str, **kwargs: Any) -> list[AuditEntry]:
+                assert kwargs["actions"] == ("integration_delete",)
+                await rest_done.wait()
+                return [
+                    AuditEntry(
+                        entry_id=str(base + 10),
+                        action="integration_delete",
+                        target_id="",
+                        account_id=WICK_ID,
+                        created_at=clock.utc,
+                    )
+                ]
+
+            cast(Any, client).fetch_audit_logs = _fetch
+            try:
+                live = asyncio.create_task(client.on_audit_log_entry_create(cast(Any, raw_removal)))
+                await asyncio.sleep(0)
+                await rt.handle_audit_log_entry(SERVER_ID, newer)
+                assert store.get_audit_cursor(SERVER_ID) == start
+
+                rest_done.set()
+                await live
+                assert len(emitted) == 1
+                assert "Wick" in emitted[0].title + "".join(emitted[0].lines)
+                assert store.get_audit_cursor(SERVER_ID) == newer.entry_id
+            finally:
+                await client.close()
+
+    asyncio.run(_run())

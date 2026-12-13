@@ -1120,9 +1120,18 @@ class WatcherRuntime:
         self._flush_deferred_audit_cursor(server_id)
 
     async def handle_audit_log_entry(
-        self, server_id: str, entry: AuditEntry, *, catchup: bool = False
+        self,
+        server_id: str,
+        entry: AuditEntry,
+        *,
+        catchup: bool = False,
+        enrich: Callable[[AuditEntry], Awaitable[AuditEntry]] | None = None,
     ) -> None:
-        """Process a live or catch-up audit-log entry for a watched server."""
+        """Process a live or catch-up audit-log entry for a watched server.
+
+        `enrich` completes a live entry over REST. It runs here, with the entry already in
+        flight, so a newer entry handled meanwhile cannot save the cursor past this one.
+        """
         srv = self._servers_by_id.get(server_id)
         if srv is None:
             return
@@ -1134,6 +1143,8 @@ class WatcherRuntime:
         inflight.add(eid)
         completed = False
         try:
+            if enrich is not None:
+                entry = await enrich(entry)
             now = self._mono_clock()
             utc_now = self._utc_clock()
 
@@ -3007,29 +3018,34 @@ class DiscordPyClient(discord.Client):
         converted = convert_audit_entry(entry, include_other=True)
         if converted is None:
             return
-        # Live integration_delete omits Discord's REST integrations sideload; fetch via REST.
-        if (
-            converted.action == "integration_delete"
-            and converted.application_id is None
-            and converted.account_id is None
-        ):
+        server_id = str(entry.guild.id)
+
+        async def _enrich(live: AuditEntry) -> AuditEntry:
+            # Live integration_delete omits Discord's REST integrations sideload; fetch via REST.
+            if (
+                live.action != "integration_delete"
+                or live.application_id is not None
+                or live.account_id is not None
+            ):
+                return live
             try:
                 recent = await self.fetch_audit_logs(
-                    str(entry.guild.id),
+                    server_id,
                     actions=("integration_delete",),
                     limit=5,
                 )
                 for candidate in recent:
-                    if candidate.entry_id == converted.entry_id:
-                        converted = candidate
-                        break
+                    if candidate.entry_id == live.entry_id:
+                        return candidate
             except Exception as exc:
                 logger.warning(
                     "integration_delete_enrich server=%s error=%s",
-                    entry.guild.id,
+                    server_id,
                     type(exc).__name__,
                 )
-        await self.runtime.handle_audit_log_entry(str(entry.guild.id), converted)
+            return live
+
+        await self.runtime.handle_audit_log_entry(server_id, converted, enrich=_enrich)
 
     async def on_message(self, message: discord.Message) -> None:
         if self.runtime is None or message.guild is None:
