@@ -74,6 +74,7 @@ AUDIT_CATCHUP_LIMIT = 500
 AUDIT_FIRST_START_LOOKBACK = dt.timedelta(minutes=10)
 AUDIT_REMOVAL_SEARCH_LIMIT = 50
 BOT_ADD_SETTLE_SECONDS = 5.0
+TEST_ALERTS_COOLDOWN_SECONDS = 60.0
 QUERY_MEMBERS_BATCH_SIZE = 100
 SEEN_AUDIT_IDS_MAX = 2_000
 
@@ -2296,6 +2297,7 @@ class DiscordPyClient(discord.Client):
         self._gateway_connected = False
         self._synced_guild_ids: set[int] = set()
         self.operator_ids: frozenset[str] = frozenset()
+        self._last_test_alerts_at: float | None = None
 
         self.tree: app_commands.CommandTree[DiscordPyClient] = app_commands.CommandTree(self)
         self._setup_group = _SetupGroup(self)
@@ -2383,7 +2385,14 @@ class DiscordPyClient(discord.Client):
         """Queue `[TEST]` sample alerts and return a short ephemeral status message."""
         if self._enqueue_test_alerts is None:
             return "Test alert delivery is not available in this mode."
+        now = time.monotonic()
+        last = self._last_test_alerts_at
+        if last is not None and now - last < TEST_ALERTS_COOLDOWN_SECONDS:
+            wait = int(TEST_ALERTS_COOLDOWN_SECONDS - (now - last)) + 1
+            return f"Test alerts were sent a moment ago. Try again in {wait} s."
         sample_count, dest_count = self._enqueue_test_alerts()
+        if dest_count:
+            self._last_test_alerts_at = now
         if dest_count == 0:
             return (
                 "No alert destinations are active yet. Add a DM user via "

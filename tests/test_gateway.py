@@ -1865,6 +1865,12 @@ def test_setup_slash_commands_enforce_server_owner_and_hot_reload_without_leakin
             assert test_alert_calls["count"] == 1
             assert "[TEST]" in test_inter.response.messages[0]["content"]
 
+            # 5b. A second /setup test-alerts inside the cooldown sends nothing.
+            again_inter = _FakeInteraction(user_id=owner_id, guild=fake_guild)
+            await grp.test_alerts.callback(grp, again_inter)
+            assert test_alert_calls["count"] == 1
+            assert "Try again in" in again_inter.response.messages[0]["content"]
+
             # 6. Owner runs /setup status -> interactive view (owner-gated) & ZERO secrets!
             status_inter = _FakeInteraction(user_id=owner_id, guild=fake_guild)
             await grp.status.callback(grp, status_inter)
