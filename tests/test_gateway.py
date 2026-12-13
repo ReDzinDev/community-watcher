@@ -2462,6 +2462,61 @@ def test_catchup_error_in_one_server_spares_others_and_heartbeat(
     asyncio.run(_run())
 
 
+def test_failed_live_audit_entry_is_retried_by_catchup(tmp_path: Path) -> None:
+    """A later live entry must not save the cursor past an earlier one that failed.
+
+    The next poll's catch-up reads the failed entry again and alerts.
+    """
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        guild = _make_guild()
+        failed = AuditEntry(
+            entry_id="600000000000000010",
+            action="bot_add",
+            target_id="888000000000000001",
+            created_at=clock.utc,
+        )
+        later = AuditEntry(
+            entry_id="600000000000000020", action="other", target_id="", created_at=clock.utc
+        )
+        guild.audit_log = [failed, later]
+        backend.guilds[SERVER_ID] = guild
+        emitted: list[Alert] = []
+        broken = True
+
+        def _enqueue(alert: Alert) -> None:
+            if broken:
+                raise RuntimeError("simulated failure")
+            emitted.append(alert)
+
+        with Store(tmp_path / "w.db") as store:
+            start = "600000000000000001"
+            store.set_audit_cursor(SERVER_ID, start, clock.utc)
+            rt = WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=_enqueue,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            with pytest.raises(RuntimeError):
+                await rt.handle_audit_log_entry(SERVER_ID, failed)
+            await rt.handle_audit_log_entry(SERVER_ID, later)
+            assert store.get_audit_cursor(SERVER_ID) == start
+
+            broken = False
+            await rt.run_poll()
+            assert len(emitted) == 1
+            assert any(failed.target_id in line for line in emitted[0].lines)
+            assert store.get_audit_cursor(SERVER_ID) == later.entry_id
+
+    asyncio.run(_run())
+
+
 def test_owner_lookup_trusts_only_accepted_team_members(tmp_path: Path) -> None:
     """A user invited to the application's team who hasn't accepted is not a member yet."""
 

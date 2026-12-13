@@ -1124,6 +1124,8 @@ class WatcherRuntime:
                 deferred = self._deferred_audit_cursor.get(server_id)
                 if deferred is not None and deferred[0] >= eid:
                     del self._deferred_audit_cursor[server_id]
+                # Nor later ones: hold the cursor until the next poll's catch-up retries it.
+                self.mark_catchup_pending((server_id,))
 
     async def run_audit_catchup(self, server_id: str) -> None:
         """Catch up all audit-log entries after cursor (or 10m back on first run), 500 a read."""
