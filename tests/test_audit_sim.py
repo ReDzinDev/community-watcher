@@ -137,3 +137,31 @@ def test_catchup_asked_for_during_a_run_is_not_cleared_by_that_run(tmp_path: Pat
         world.check_clean_restart()
     finally:
         world.close()
+
+
+def test_failed_late_copy_of_a_handled_entry_does_not_hold_the_cursor(tmp_path: Path) -> None:
+    """A live event that arrives after catch-up handled its entry, and fails, is dropped.
+
+    It was kept as a failed entry below the cursor, where catch-up never reads. With two
+    newer entries that failed every attempt, giving up on the first could not save the
+    cursor, the second stopped the run, and the next run began at the first again: catch-up
+    never finished and the "could not be processed" alert went out every third poll.
+    """
+    world = AuditWorld(tmp_path / "sim.db")
+    try:
+        (server,) = world.server_ids
+        world.start()
+        world.reconnect(resume=False)
+        late = world.add_entry(server, "kick")
+        world.burst(server, 2500, seed=3)  # pushes it out of the seen-entry memory
+        world.reconnect(resume=True)  # catch-up handles it; its live event is still queued
+        assert world.handled[late] == 1
+        world.fail_entry(late, 1)
+        world.deliver(server)
+        poisons = [world.add_entry(server, "bot_add"), world.add_entry(server, "bot_add")]
+        for poison in poisons:
+            world.fail_entry(poison, None)
+        world.quiesce()
+        assert world.reported == set(poisons)
+    finally:
+        world.close()

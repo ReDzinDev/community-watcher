@@ -1223,8 +1223,13 @@ class WatcherRuntime:
                 # Hold the cursor before a cancelled/failed entry, even against a catch-up
                 # already running, until the next poll's catch-up retries it.
                 self._seen_audit_ids.pop(entry.entry_id, None)
-                self._failed_audit_ids.setdefault(server_id, set()).add(eid)
-                self.mark_catchup_pending((server_id,))
+                saved = self._store.get_audit_cursor(server_id)
+                if saved is None or eid > int(saved):
+                    # At or before the cursor it is a late copy of an entry already dealt
+                    # with: catch-up never reads it again, so it would hold the cursor
+                    # for good if the run cannot reach the end of the log.
+                    self._failed_audit_ids.setdefault(server_id, set()).add(eid)
+                    self.mark_catchup_pending((server_id,))
 
     def _forget_failed_audit_id(self, server_id: str, entry_id: int) -> None:
         failed = self._failed_audit_ids.get(server_id)
