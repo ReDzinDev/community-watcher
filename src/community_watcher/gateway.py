@@ -443,6 +443,7 @@ class WatcherRuntime:
         self._catchup_failing_since: dict[str, dt.datetime] = {}
         self._catchup_failing_alerted: set[str] = set()
         self._catchup_entry_failures: dict[str, tuple[str, int]] = {}
+        self._first_lookback_from: dict[str, dt.datetime] = {}
         self._live_watcher_removed_gen: dict[str, int] = {}
         self._live_bot_removed_gen: dict[tuple[str, str], int] = {}
         self._poll_task: asyncio.Task[None] | None = None
@@ -1246,6 +1247,13 @@ class WatcherRuntime:
                 utc_now = self._utc_clock()
                 cursor = self._store.get_audit_cursor(server_id)
                 retrying = set(self._failed_audit_ids.get(server_id, ()))
+                # The first-start window starts at the first attempt: measured back from each
+                # retry it would slide past entries a failing catch-up had not handled yet.
+                lookback_from = utc_now - AUDIT_FIRST_START_LOOKBACK
+                if cursor is None:
+                    lookback_from = self._first_lookback_from.setdefault(server_id, lookback_from)
+                else:
+                    self._first_lookback_from.pop(server_id, None)
                 # Read page after page (oldest first) until a short page: a live entry
                 # handled after catch-up would save its cursor past any unread rest.
                 # At most AUDIT_CATCHUP_MAX_PAGES a run; the rest waits for the next poll.
@@ -1257,7 +1265,7 @@ class WatcherRuntime:
                     else:
                         entries = await self._backend.fetch_audit_logs(
                             server_id,
-                            after_time=utc_now - AUDIT_FIRST_START_LOOKBACK,
+                            after_time=lookback_from,
                             limit=AUDIT_CATCHUP_LIMIT,
                         )
 

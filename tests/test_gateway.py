@@ -2861,3 +2861,58 @@ def test_first_cursor_comes_from_discord_ids_not_the_local_clock(tmp_path: Path)
             assert all("888000000000000003" in "".join(a.lines) for a in emitted)
 
     asyncio.run(_run())
+
+
+def test_first_start_lookback_does_not_slide_while_catchup_keeps_failing(tmp_path: Path) -> None:
+    """A first catch-up that fails for a while must still read the same 10 minutes.
+
+    The window was measured back from each retry, so a bot added 5 minutes before the first
+    attempt fell out of it once catch-up had failed for 6 minutes, and was never reported.
+    """
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        guild = _make_guild()
+        added = AuditEntry(
+            entry_id=utc_to_snowflake(clock.utc - dt.timedelta(minutes=5)),
+            action="bot_add",
+            target_id="888000000000000004",
+            created_at=clock.utc - dt.timedelta(minutes=5),
+        )
+        guild.audit_log = [added]
+        backend.guilds[SERVER_ID] = guild
+
+        with Store(tmp_path / "w.db") as store:
+            emitted: list[Alert] = []
+            rt = WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            fetch = backend.fetch_audit_logs
+            broken = True
+
+            async def _fetch(server_id: str, **kwargs: Any) -> list[AuditEntry]:
+                if broken:
+                    raise RuntimeError("simulated failure")
+                return await fetch(server_id, **kwargs)
+
+            cast(Any, backend).fetch_audit_logs = _fetch
+            rt.mark_catchup_pending()
+            for _ in range(3):
+                await rt.run_poll()
+                clock.advance(120)
+            assert store.get_audit_cursor(SERVER_ID) is None
+
+            broken = False
+            await rt.run_poll()
+            assert len(emitted) == 1
+            assert any(added.target_id in line for line in emitted[0].lines)
+            assert store.get_audit_cursor(SERVER_ID) == added.entry_id
+
+    asyncio.run(_run())
