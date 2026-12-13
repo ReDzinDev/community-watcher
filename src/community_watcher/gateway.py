@@ -72,6 +72,7 @@ POLL_INTERVAL_SECONDS = 120.0
 STARTUP_POLL_GRACE_SECONDS = 15.0
 AUDIT_CATCHUP_LIMIT = 500
 AUDIT_CATCHUP_MAX_PAGES = 10
+AUDIT_ENTRY_MAX_ATTEMPTS = 3
 AUDIT_FIRST_START_LOOKBACK = dt.timedelta(minutes=10)
 AUDIT_REMOVAL_SEARCH_LIMIT = 50
 BOT_ADD_SETTLE_SECONDS = 5.0
@@ -436,6 +437,7 @@ class WatcherRuntime:
         self._catchup_active: set[str] = set()
         self._catchup_pending: set[str] = set()
         self._catchup_failures: dict[str, int] = {}
+        self._catchup_entry_failures: dict[str, tuple[str, int]] = {}
         self._live_watcher_removed_gen: dict[str, int] = {}
         self._live_bot_removed_gen: dict[tuple[str, str], int] = {}
         self._poll_task: asyncio.Task[None] | None = None
@@ -1127,6 +1129,38 @@ class WatcherRuntime:
                 # Nor later ones: hold the cursor until the next poll's catch-up retries it.
                 self.mark_catchup_pending((server_id,))
 
+    def _give_up_on_audit_entry(self, server_id: str, entry: AuditEntry) -> bool:
+        """Count a catch-up failure of `entry`; on the last attempt alert and move past it."""
+        last_id, attempts = self._catchup_entry_failures.get(server_id, ("", 0))
+        attempts = attempts + 1 if last_id == entry.entry_id else 1
+        if attempts < AUDIT_ENTRY_MAX_ATTEMPTS:
+            self._catchup_entry_failures[server_id] = (entry.entry_id, attempts)
+            return False
+        # One bad entry must not hold back every newer one. If the alert can't be queued
+        # this raises and the entry is tried again at the next poll.
+        self._enqueue_alert(
+            Alert(
+                severity=Severity.HIGH,
+                title=f"Audit-log entry could not be processed in {self._server_label(server_id)}",
+                lines=(
+                    f"Entry ID: {entry.entry_id}",
+                    f"Action: {entry.action}",
+                    f"Skipped after {attempts} failed attempts. Check the server's audit log.",
+                ),
+                bypass_min_severity=True,
+            )
+        )
+        logger.error(
+            "audit_entry_skipped server=%s entry=%s action=%s attempts=%d",
+            server_id,
+            entry.entry_id,
+            entry.action,
+            attempts,
+        )
+        self._catchup_entry_failures.pop(server_id, None)
+        self._advance_audit_cursor(server_id, entry.entry_id, self._utc_clock(), from_catchup=True)
+        return True
+
     async def run_audit_catchup(self, server_id: str) -> None:
         """Catch up all audit-log entries after cursor (or 10m back on first run), 500 a read."""
         if server_id not in self._servers_by_id:
@@ -1160,7 +1194,11 @@ class WatcherRuntime:
                     for entry in ordered:
                         if int(entry.entry_id) <= cursor_int:
                             continue
-                        await self.handle_audit_log_entry(server_id, entry, catchup=True)
+                        try:
+                            await self.handle_audit_log_entry(server_id, entry, catchup=True)
+                        except Exception:
+                            if not self._give_up_on_audit_entry(server_id, entry):
+                                raise
                     if (
                         len(entries) < AUDIT_CATCHUP_LIMIT
                         or int(ordered[-1].entry_id) <= cursor_int

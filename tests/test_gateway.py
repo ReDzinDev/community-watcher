@@ -50,6 +50,7 @@ from community_watcher.delivery.slack import SlackSender
 from community_watcher.delivery.telegram import TelegramSender
 from community_watcher.gateway import (
     AUDIT_CATCHUP_LIMIT,
+    AUDIT_ENTRY_MAX_ATTEMPTS,
     DISCORD_STATUS_URL,
     AuditEntry,
     DiscordPyClient,
@@ -2539,5 +2540,76 @@ def test_owner_lookup_trusts_only_accepted_team_members(tmp_path: Path) -> None:
             assert client.operator_ids == frozenset({OPERATOR_ID, str(team_owner_id)})
             assert not client.is_trusted_guild("666666666666666666", str(invitee_id))
             await client.close()
+
+    asyncio.run(_run())
+
+
+def test_catchup_moves_past_an_entry_that_always_fails_after_alerting(tmp_path: Path) -> None:
+    """One entry that fails every time must not hold back the newer entries forever.
+
+    After AUDIT_ENTRY_MAX_ATTEMPTS it is reported once (ID and action only) and skipped.
+    """
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        guild = _make_guild()
+        poison = AuditEntry(
+            entry_id="600000000000000010",
+            action="bot_add",
+            target_id="888000000000000001",
+            created_at=clock.utc,
+        )
+        newer = AuditEntry(
+            entry_id="600000000000000020",
+            action="bot_add",
+            target_id="888000000000000002",
+            created_at=clock.utc,
+        )
+        guild.audit_log = [poison, newer]
+        backend.guilds[SERVER_ID] = guild
+
+        with Store(tmp_path / "w.db") as store:
+            start = "600000000000000001"
+            store.set_audit_cursor(SERVER_ID, start, clock.utc)
+            emitted: list[Alert] = []
+            rt = WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            grade = cast(Any, rt)._grade_and_alert_bot_added
+
+            async def _grade(server_id: str, entry: AuditEntry, **kwargs: Any) -> None:
+                if entry.entry_id == poison.entry_id:
+                    raise RuntimeError("simulated failure")
+                await grade(server_id, entry, **kwargs)
+
+            cast(Any, rt)._grade_and_alert_bot_added = _grade
+            rt.mark_catchup_pending()
+
+            for _ in range(AUDIT_ENTRY_MAX_ATTEMPTS - 1):
+                await rt.run_poll()
+            assert emitted == []
+            assert store.get_audit_cursor(SERVER_ID) == start
+
+            await rt.run_poll()
+            assert len(emitted) == 2
+            gave_up, found = emitted
+            assert gave_up.severity is Severity.HIGH
+            assert "could not be processed" in gave_up.title
+            text = "\n".join(gave_up.lines)
+            assert poison.entry_id in text
+            assert "bot_add" in text
+            assert poison.target_id not in text
+            assert any(newer.target_id in line for line in found.lines)
+            assert store.get_audit_cursor(SERVER_ID) == newer.entry_id
+
+            await rt.run_poll()
+            assert len(emitted) == 2
 
     asyncio.run(_run())
