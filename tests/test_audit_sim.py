@@ -165,3 +165,28 @@ def test_failed_late_copy_of_a_handled_entry_does_not_hold_the_cursor(tmp_path: 
         assert world.reported == set(poisons)
     finally:
         world.close()
+
+
+def test_entry_written_during_the_first_catchup_does_not_become_the_cursor(
+    tmp_path: Path,
+) -> None:
+    """The first cursor must not be the ID of an entry that catch-up has not handled.
+
+    It was read after the lookback, so an entry written between the two reads was saved
+    as the cursor unhandled: a restart before its live event arrived lost it.
+    """
+    world = AuditWorld(tmp_path / "sim.db")
+    try:
+        (server,) = world.server_ids
+        world.start()
+        world.hold("audit", 2)
+        world.reconnect(resume=False)
+        world.release()
+        written_meanwhile = world.add_entry(server, "kick")
+        world.release()
+        world.check_step()
+        world.restart()
+        world.check_clean_restart()
+        assert world.handled[written_meanwhile] == 1
+    finally:
+        world.close()

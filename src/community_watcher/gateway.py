@@ -1287,6 +1287,18 @@ class WatcherRuntime:
                 cursor = self._store.get_audit_cursor(server_id)
                 retrying = set(self._failed_audit_ids.get(server_id, ()))
                 lookback_from = self._first_start_lookback(server_id) if cursor is None else None
+                seed: int | None = None
+                if cursor is None:
+                    # The first cursor when the lookback saves none. From Discord's own IDs,
+                    # never the local clock: a clock running ahead would put the cursor past
+                    # entries not yet written, and catch-up would skip them. Read before
+                    # the lookback, which then reads every later entry: read after it, the
+                    # cursor would sit past an entry written between the two reads.
+                    newest = await self._backend.fetch_audit_logs(
+                        server_id, limit=AUDIT_FIRST_CURSOR_READ_LIMIT
+                    )
+                    # An empty log: the server's ID is older than any entry it will ever have.
+                    seed = max((int(e.entry_id) for e in newest), default=int(server_id))
                 # Read page after page (oldest first) until a short page: a live entry
                 # handled after catch-up would save its cursor past any unread rest.
                 # At most AUDIT_CATCHUP_MAX_PAGES a run; the rest waits for the next poll.
@@ -1331,17 +1343,10 @@ class WatcherRuntime:
                     self._forget_failed_audit_id(server_id, eid)
 
                 # Seed cursor on first start even if no entries were present in the 10-min lookback.
-                # From Discord's own IDs, never the local clock: a clock running ahead would put
-                # the cursor past entries not yet written, and catch-up would skip them.
-                if self._store.get_audit_cursor(server_id) is None:
-                    newest = await self._backend.fetch_audit_logs(
-                        server_id, limit=AUDIT_FIRST_CURSOR_READ_LIMIT
-                    )
-                    # An empty log: the server's ID is older than any entry it will ever have.
-                    seed = max((int(e.entry_id) for e in newest), default=int(server_id))
+                if seed is not None and self._store.get_audit_cursor(server_id) is None:
                     self._advance_audit_cursor(server_id, str(seed), utc_now, from_catchup=True)
                 # Checked last, with no await before the run ends: finishing as healthy would
-                # clear the pending flag a failure during the read above has just set.
+                # clear the pending flag a failure during a read above has just set.
                 if (
                     server_id in self._failed_audit_ids
                     or self._catchup_marks.get(server_id, 0) != marks

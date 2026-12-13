@@ -2918,7 +2918,7 @@ def test_first_start_lookback_does_not_slide_while_catchup_keeps_failing(tmp_pat
     asyncio.run(_run())
 
 
-def test_live_entry_failing_while_first_cursor_is_read_is_still_retried(tmp_path: Path) -> None:
+def test_live_entry_failing_during_last_read_of_first_catchup_is_retried(tmp_path: Path) -> None:
     """A live entry that fails during the last read of a first catch-up must stay pending.
 
     The run finished as healthy and cleared the pending flag the failure had just set, so
@@ -2960,12 +2960,13 @@ def test_live_entry_failing_while_first_cursor_is_read_is_still_retried(tmp_path
             fetch = backend.fetch_audit_logs
 
             async def _fetch(server_id: str, **kwargs: Any) -> list[AuditEntry]:
-                if kwargs.get("after_id") is None and kwargs.get("after_time") is None:
-                    # The read for the first cursor: a bot is added and its live entry fails.
+                entries = await fetch(server_id, **kwargs)
+                if kwargs.get("after_time") is not None:
+                    # The last read: right after it a bot is added and its live entry fails.
                     guild.audit_log.append(added)
                     with pytest.raises(RuntimeError):
                         await rt.handle_audit_log_entry(SERVER_ID, added)
-                return await fetch(server_id, **kwargs)
+                return entries
 
             cast(Any, backend).fetch_audit_logs = _fetch
             rt.mark_catchup_pending()
