@@ -97,7 +97,7 @@ def _parse_env_duration_seconds(env: Mapping[str, str], key: str, default: int) 
     if raw is None or not raw.strip(_STRIP_CHARS):
         return default
     cleaned = raw.strip(_STRIP_CHARS)
-    if cleaned.isdigit():
+    if cleaned.isascii() and cleaned.isdigit():
         seconds = int(cleaned)
     else:
         m = DURATION_RE.fullmatch(cleaned)

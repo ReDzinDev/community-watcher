@@ -289,3 +289,12 @@ def test_saved_setup_rows_never_widen_watch_servers(tmp_path: Path) -> None:
         assert [s.id for s in cfg.servers] == [SERVER_1]
         cfg, _ = ctrl.update_channels(server_2, auto=True)
         assert [s.id for s in cfg.servers] == [SERVER_1]
+
+
+def test_zero_yaml_non_ascii_digit_duration_is_a_config_error() -> None:
+    """A value like '²²²' passes str.isdigit() but isn't a number; it must not crash startup."""
+    with pytest.raises(ConfigError, match="WATCH_OFFLINE_AFTER"):
+        load_zero_yaml_config(
+            env={"DISCORD_TOKEN": "fake-token", "WATCH_OFFLINE_AFTER": "²²²"},
+            store=None,
+        )
