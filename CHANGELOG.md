@@ -10,6 +10,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 - Audit-log catch-up with more than 500 entries after the stored cursor now reads the oldest 500, so the next catch-up continues from there. It read the newest 500 and moved the cursor past the rest, so a bot added or removed in that gap was never reported.
+- An entry found by catch-up while an older live audit-log entry was still being handled no longer leaves the stored cursor behind, so it isn't alerted again as "found on catch-up" after a restart.
 
 ### Added
 - Initial project scaffold, Apache-2.0 license, and hashed dependency lockfile.

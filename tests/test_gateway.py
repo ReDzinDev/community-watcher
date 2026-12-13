@@ -1939,3 +1939,55 @@ def test_discord_py_audit_catchup_reads_oldest_entries_after_cursor() -> None:
         assert [c["oldest_first"] for c in calls] == [True, True, False]
 
     asyncio.run(_run())
+
+
+def test_catchup_entry_newer_than_inflight_live_entry_saves_cursor(tmp_path: Path) -> None:
+    """A catch-up entry handled while an older live entry settles is saved once that ends."""
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        guild = _make_guild()
+        live = AuditEntry(
+            entry_id="600000000000000010",
+            action="bot_add",
+            target_id="888000000000000001",
+            created_at=clock.utc,
+        )
+        later = AuditEntry(
+            entry_id="600000000000000020",
+            action="bot_add",
+            target_id="888000000000000002",
+            created_at=clock.utc,
+        )
+        guild.audit_log = [live, later]
+        backend.guilds[SERVER_ID] = guild
+
+        def _runtime(store: Store, emitted: list[Alert], settle: float) -> WatcherRuntime:
+            return WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=settle,
+            )
+
+        with Store(tmp_path / "w.db") as store:
+            store.set_audit_cursor(SERVER_ID, "600000000000000001", clock.utc)
+            emitted: list[Alert] = []
+            rt = _runtime(store, emitted, 0.2)
+            live_task = asyncio.create_task(rt.handle_audit_log_entry(SERVER_ID, live))
+            await asyncio.sleep(0)
+            await rt.run_audit_catchup(SERVER_ID)
+            await live_task
+            assert len(emitted) == 2
+            assert store.get_audit_cursor(SERVER_ID) == later.entry_id
+
+            # After a restart, catch-up must not post the same bot again.
+            emitted_after_restart: list[Alert] = []
+            await _runtime(store, emitted_after_restart, 0.0).run_audit_catchup(SERVER_ID)
+            assert emitted_after_restart == []
+
+    asyncio.run(_run())

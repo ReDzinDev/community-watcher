@@ -1030,12 +1030,15 @@ class WatcherRuntime:
         inflight = self._inflight_audit_ids.get(server_id)
         min_inflight = min(inflight) if inflight else None
 
+        prev = self._deferred_audit_cursor.get(server_id)
         if from_catchup:
             if min_inflight is None or eid < min_inflight:
                 self._persist_audit_cursor_if_newer(server_id, eid, utc_now)
+            elif prev is None or eid > prev[0]:
+                # Saved once the older in-flight entry finishes.
+                self._deferred_audit_cursor[server_id] = (eid, utc_now)
             return
 
-        prev = self._deferred_audit_cursor.get(server_id)
         if prev is None or eid > prev[0]:
             self._deferred_audit_cursor[server_id] = (eid, utc_now)
 
