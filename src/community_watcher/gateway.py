@@ -435,6 +435,7 @@ class WatcherRuntime:
         self._deferred_audit_cursor: dict[str, tuple[int, dt.datetime]] = {}
         self._catchup_active: set[str] = set()
         self._catchup_pending: set[str] = set()
+        self._catchup_failures: dict[str, int] = {}
         self._live_watcher_removed_gen: dict[str, int] = {}
         self._live_bot_removed_gen: dict[tuple[str, str], int] = {}
         self._poll_task: asyncio.Task[None] | None = None
@@ -1141,22 +1142,16 @@ class WatcherRuntime:
                 # handled after catch-up would save its cursor past any unread rest.
                 # At most AUDIT_CATCHUP_MAX_PAGES a run; the rest waits for the next poll.
                 for _page in range(AUDIT_CATCHUP_MAX_PAGES):
-                    try:
-                        if cursor is not None:
-                            entries = await self._backend.fetch_audit_logs(
-                                server_id, after_id=cursor, limit=AUDIT_CATCHUP_LIMIT
-                            )
-                        else:
-                            entries = await self._backend.fetch_audit_logs(
-                                server_id,
-                                after_time=utc_now - AUDIT_FIRST_START_LOOKBACK,
-                                limit=AUDIT_CATCHUP_LIMIT,
-                            )
-                    except Exception as exc:
-                        logger.warning(
-                            "audit_catchup server=%s error=%s", server_id, type(exc).__name__
+                    if cursor is not None:
+                        entries = await self._backend.fetch_audit_logs(
+                            server_id, after_id=cursor, limit=AUDIT_CATCHUP_LIMIT
                         )
-                        return
+                    else:
+                        entries = await self._backend.fetch_audit_logs(
+                            server_id,
+                            after_time=utc_now - AUDIT_FIRST_START_LOOKBACK,
+                            limit=AUDIT_CATCHUP_LIMIT,
+                        )
 
                     ordered = sorted(entries, key=lambda e: int(e.entry_id))
                     cursor_int = int(cursor) if cursor is not None else -1
@@ -1184,11 +1179,29 @@ class WatcherRuntime:
                         from_catchup=True,
                     )
                 catchup_ok = True
+            except Exception as exc:
+                # Keep the cursor before the failed entry and retry next poll; other servers
+                # and the heartbeat go on. Warn once per outage, retries at debug.
+                failures = self._catchup_failures.get(server_id, 0) + 1
+                self._catchup_failures[server_id] = failures
+                log = logger.warning if failures == 1 else logger.debug
+                log(
+                    "audit_catchup_failed server=%s error=%s attempt=%d",
+                    server_id,
+                    type(exc).__name__,
+                    failures,
+                )
+                self._catchup_pending.add(server_id)
             finally:
                 self._catchup_active.discard(server_id)
                 if catchup_ok:
                     self._catchup_pending.discard(server_id)
                     self._flush_deferred_audit_cursor(server_id)
+                    failures = self._catchup_failures.pop(server_id, 0)
+                    if failures:
+                        logger.info(
+                            "audit_catchup_recovered server=%s failures=%d", server_id, failures
+                        )
 
     async def handle_guild_remove(self, server_id: str, *, server_name: str | None = None) -> None:
         """Handle live removal of the watcher from a configured server."""

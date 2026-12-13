@@ -6,6 +6,7 @@ import asyncio
 import datetime as dt
 import itertools
 import socket
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -2361,6 +2362,102 @@ def test_catchup_bounds_pages_per_run_and_carries_on_next_poll(
             assert len(emitted) == 1
             assert any(late_bot.target_id in line for line in emitted[0].lines)
             assert store.get_audit_cursor(SERVER_ID) == live.entry_id
+
+    asyncio.run(_run())
+
+
+def test_catchup_error_in_one_server_spares_others_and_heartbeat(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A catch-up failure in one server must not stop the other servers or the heartbeat.
+
+    The failing server keeps its cursor and retries each poll, warning once per outage.
+    """
+    caplog.set_level("DEBUG", logger="community_watcher")
+    other_id = "222000000000000002"
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        failing = _make_guild()
+        healthy = _make_guild()
+        healthy.guild_id = other_id
+        bad_entry = AuditEntry(
+            entry_id="600000000000000010",
+            action="bot_add",
+            target_id="888000000000000001",
+            created_at=clock.utc,
+        )
+        good_entry = AuditEntry(
+            entry_id="600000000000000020",
+            action="bot_add",
+            target_id="888000000000000002",
+            created_at=clock.utc,
+        )
+        failing.audit_log = [bad_entry]
+        healthy.audit_log = [good_entry]
+        backend.guilds[SERVER_ID] = failing
+        backend.guilds[other_id] = healthy
+        base_cfg = _make_config(channel_watch=False)
+        cfg = replace(
+            base_cfg, servers=(*base_cfg.servers, replace(base_cfg.servers[0], id=other_id))
+        )
+        heartbeats: list[None] = []
+
+        async def _heartbeat() -> None:
+            heartbeats.append(None)
+
+        with Store(tmp_path / "w.db") as store:
+            start = "600000000000000001"
+            store.set_audit_cursor(SERVER_ID, start, clock.utc)
+            store.set_audit_cursor(other_id, start, clock.utc)
+            emitted: list[Alert] = []
+            rt = WatcherRuntime(
+                config=cfg,
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+                on_poll_complete=_heartbeat,
+            )
+            handle = rt.handle_audit_log_entry
+            broken = True
+
+            async def _handle(server_id: str, entry: AuditEntry, *, catchup: bool = False) -> None:
+                if broken and server_id == SERVER_ID:
+                    raise RuntimeError("simulated failure")
+                await handle(server_id, entry, catchup=catchup)
+
+            cast(Any, rt).handle_audit_log_entry = _handle
+            rt.mark_catchup_pending()
+
+            await rt.run_poll()
+            await rt.run_poll()
+            assert len(heartbeats) == 2
+            assert len(emitted) == 1
+            assert any(good_entry.target_id in line for line in emitted[0].lines)
+            assert store.get_audit_cursor(SERVER_ID) == start
+            assert store.get_audit_cursor(other_id) == good_entry.entry_id
+            failed = [r for r in caplog.records if r.getMessage().startswith("audit_catchup_")]
+            msg = f"audit_catchup_failed server={SERVER_ID} error=RuntimeError attempt="
+            assert [(r.levelname, r.getMessage()) for r in failed] == [
+                ("WARNING", msg + "1"),
+                ("DEBUG", msg + "2"),
+            ]
+
+            broken = False
+            await rt.run_poll()
+            assert len(heartbeats) == 3
+            assert len(emitted) == 2
+            assert any(bad_entry.target_id in line for line in emitted[1].lines)
+            assert store.get_audit_cursor(SERVER_ID) == bad_entry.entry_id
+            assert any(
+                r.levelname == "INFO"
+                and r.getMessage() == f"audit_catchup_recovered server={SERVER_ID} failures=2"
+                for r in caplog.records
+            )
 
     asyncio.run(_run())
 
