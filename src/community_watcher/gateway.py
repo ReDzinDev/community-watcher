@@ -1425,6 +1425,10 @@ class WatcherRuntime:
             is_owner=self_member.is_owner,
         )
         lost_audit_log = need_audit and not has_audit
+        if lost_audit_log:
+            # Discord sends no live audit events without the permission, and the next one
+            # after it returns would save the cursor past everything written meanwhile.
+            self.mark_catchup_pending((srv.id,))
         if need_audit and has_audit and srv.id in self._catchup_pending:
             await self.run_audit_catchup(srv.id)
 

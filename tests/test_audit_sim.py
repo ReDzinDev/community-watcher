@@ -66,3 +66,25 @@ def test_live_integration_delete_without_its_details_is_not_taken_for_handled(
         assert world.handled[pushed_out] == 1
     finally:
         world.close()
+
+
+def test_entries_written_while_view_audit_log_was_missing_are_caught_up(tmp_path: Path) -> None:
+    """Losing the permission stops the live events; getting it back must start a catch-up.
+
+    Nothing did, so entries written meanwhile waited for a reconnect, and the first live
+    entry after the permission returned saved the cursor past them.
+    """
+    world = AuditWorld(tmp_path / "sim.db")
+    try:
+        (server,) = world.server_ids
+        world.start()
+        world.reconnect(resume=False)
+        world.lose_permission(server)
+        missed = world.add_entry(server, "ban")
+        world.set_permission(server, True)
+        world.advance(120)
+        world.poll()
+        assert world.handled[missed] == 1
+        world.check_clean_restart()
+    finally:
+        world.close()
