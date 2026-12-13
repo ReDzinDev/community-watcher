@@ -65,6 +65,7 @@ from community_watcher.gateway import (
     convert_member_details,
     map_discord_fatal_error,
     required_permissions_int,
+    utc_to_snowflake,
 )
 from community_watcher.store import IncidentRow, Store
 from tests.fake_gateway import FakeDiscordBackend, FakeGuildState
@@ -2792,5 +2793,71 @@ def test_short_catchup_failure_is_listed_but_not_alerted(tmp_path: Path) -> None
             await rt.run_poll()
             assert rt.catchup_failing() == ()
             assert emitted == []
+
+    asyncio.run(_run())
+
+
+def test_first_cursor_comes_from_discord_ids_not_the_local_clock(tmp_path: Path) -> None:
+    """With the host clock ahead, a first cursor built from it sits past real entries.
+
+    A bot added before real time reaches that cursor would then never be read by catch-up.
+    """
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        real_now = clock.utc
+        clock.utc = real_now + dt.timedelta(hours=1)  # host clock runs an hour ahead
+        backend = FakeDiscordBackend()
+        guild = _make_guild()
+        old = AuditEntry(
+            entry_id=utc_to_snowflake(real_now - dt.timedelta(hours=2)),
+            action="other",
+            target_id="",
+            created_at=real_now - dt.timedelta(hours=2),
+        )
+        guild.audit_log = [old]
+        backend.guilds[SERVER_ID] = guild
+        empty = _make_guild()
+        empty.guild_id = "222000000000000002"
+        backend.guilds[empty.guild_id] = empty
+        base_cfg = _make_config(channel_watch=False)
+        cfg = replace(
+            base_cfg,
+            servers=(*base_cfg.servers, replace(base_cfg.servers[0], id=empty.guild_id)),
+        )
+
+        with Store(tmp_path / "w.db") as store:
+            emitted: list[Alert] = []
+            rt = WatcherRuntime(
+                config=cfg,
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            rt.mark_catchup_pending()
+            await rt.run_poll()
+            assert emitted == []
+            assert store.get_audit_cursor(SERVER_ID) == old.entry_id
+            # An empty log has no entry ID to start from: the server's own ID is older than any.
+            assert store.get_audit_cursor(empty.guild_id) == empty.guild_id
+
+            # Added 5 real minutes later while the watcher is disconnected.
+            added_id = int(utc_to_snowflake(real_now + dt.timedelta(minutes=5)))
+            for n, g in enumerate((guild, empty)):
+                g.audit_log.append(
+                    AuditEntry(
+                        entry_id=str(added_id + n),
+                        action="bot_add",
+                        target_id="888000000000000003",
+                        created_at=real_now + dt.timedelta(minutes=5),
+                    )
+                )
+            rt.mark_catchup_pending()
+            await rt.run_poll()
+            assert len(emitted) == 2
+            assert all("888000000000000003" in "".join(a.lines) for a in emitted)
 
     asyncio.run(_run())

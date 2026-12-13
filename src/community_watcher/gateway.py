@@ -75,6 +75,7 @@ AUDIT_CATCHUP_MAX_PAGES = 10
 AUDIT_ENTRY_MAX_ATTEMPTS = 3
 AUDIT_CATCHUP_FAILING_ALERT_AFTER = dt.timedelta(minutes=10)
 AUDIT_FIRST_START_LOOKBACK = dt.timedelta(minutes=10)
+AUDIT_FIRST_CURSOR_READ_LIMIT = 100
 AUDIT_REMOVAL_SEARCH_LIMIT = 50
 BOT_ADD_SETTLE_SECONDS = 5.0
 TEST_ALERTS_COOLDOWN_SECONDS = 60.0
@@ -1290,13 +1291,15 @@ class WatcherRuntime:
                     return
 
                 # Seed cursor on first start even if no entries were present in the 10-min lookback.
+                # From Discord's own IDs, never the local clock: a clock running ahead would put
+                # the cursor past entries not yet written, and catch-up would skip them.
                 if self._store.get_audit_cursor(server_id) is None:
-                    self._advance_audit_cursor(
-                        server_id,
-                        utc_to_snowflake(utc_now),
-                        utc_now,
-                        from_catchup=True,
+                    newest = await self._backend.fetch_audit_logs(
+                        server_id, limit=AUDIT_FIRST_CURSOR_READ_LIMIT
                     )
+                    # An empty log: the server's ID is older than any entry it will ever have.
+                    seed = max((int(e.entry_id) for e in newest), default=int(server_id))
+                    self._advance_audit_cursor(server_id, str(seed), utc_now, from_catchup=True)
                 catchup_ok = True
             except Exception as exc:
                 # Keep the cursor before the failed entry and retry next poll; other servers
