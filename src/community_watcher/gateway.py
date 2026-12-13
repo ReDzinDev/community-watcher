@@ -2399,7 +2399,11 @@ class DiscordPyClient(discord.Client):
             return False
         team = app_info.team
         if team is not None:
-            ids = {str(member.id) for member in team.members}
+            ids = {
+                str(member.id)
+                for member in team.members
+                if member.membership_state is discord.TeamMembershipState.accepted
+            }
             if team.owner_id is not None:
                 ids.add(str(team.owner_id))
         else:

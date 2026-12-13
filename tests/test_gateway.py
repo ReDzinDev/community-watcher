@@ -2244,3 +2244,29 @@ def test_catchup_reads_every_entry_when_backlog_exceeds_one_page(tmp_path: Path)
             assert store.get_audit_cursor(SERVER_ID) == backlog[-1].entry_id
 
     asyncio.run(_run())
+
+
+def test_owner_lookup_trusts_only_accepted_team_members(tmp_path: Path) -> None:
+    """A user invited to the application's team who hasn't accepted is not a member yet."""
+
+    async def _run() -> None:
+        invitee_id = 444444444444444444
+        team_owner_id = 333333333333333333
+
+        async def _app_info() -> Any:
+            accepted = discord.TeamMembershipState.accepted
+            invited = discord.TeamMembershipState.invited
+            members = [
+                SimpleNamespace(id=int(OPERATOR_ID), membership_state=accepted),
+                SimpleNamespace(id=invitee_id, membership_state=invited),
+            ]
+            return SimpleNamespace(team=SimpleNamespace(members=members, owner_id=team_owner_id))
+
+        with Store(tmp_path / "lookup.db") as store:
+            client, _ = _owner_lookup_client(store, _FakeClock(), _app_info)
+            await client.on_ready()
+            assert client.operator_ids == frozenset({OPERATOR_ID, str(team_owner_id)})
+            assert not client.is_trusted_guild("666666666666666666", str(invitee_id))
+            await client.close()
+
+    asyncio.run(_run())
