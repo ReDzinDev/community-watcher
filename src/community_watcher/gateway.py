@@ -433,6 +433,7 @@ class WatcherRuntime:
         self._audit_locks: dict[str, asyncio.Lock] = {}
         self._seen_audit_ids: dict[str, None] = {}
         self._inflight_audit_ids: dict[str, set[int]] = {}
+        self._failed_audit_ids: dict[str, set[int]] = {}
         self._deferred_audit_cursor: dict[str, tuple[int, dt.datetime]] = {}
         self._catchup_active: set[str] = set()
         self._catchup_pending: set[str] = set()
@@ -1011,6 +1012,13 @@ class WatcherRuntime:
         if current is None or entry_id > int(current):
             self._store.set_audit_cursor(server_id, str(entry_id), utc_now)
 
+    def _min_unfinished_audit_id(self, server_id: str) -> int | None:
+        """Lowest entry still being handled or failed and not yet retried by catch-up."""
+        unfinished = self._inflight_audit_ids.get(server_id, set()) | self._failed_audit_ids.get(
+            server_id, set()
+        )
+        return min(unfinished) if unfinished else None
+
     def _flush_deferred_audit_cursor(self, server_id: str) -> None:
         if server_id in self._catchup_active or server_id in self._catchup_pending:
             return
@@ -1018,8 +1026,8 @@ class WatcherRuntime:
         if deferred is None:
             return
         high_id, high_ts = deferred
-        inflight = self._inflight_audit_ids.get(server_id)
-        if inflight and high_id >= min(inflight):
+        min_unfinished = self._min_unfinished_audit_id(server_id)
+        if min_unfinished is not None and high_id >= min_unfinished:
             return
         self._persist_audit_cursor_if_newer(server_id, high_id, high_ts)
         del self._deferred_audit_cursor[server_id]
@@ -1033,8 +1041,7 @@ class WatcherRuntime:
         from_catchup: bool = False,
     ) -> None:
         eid = int(entry_id)
-        inflight = self._inflight_audit_ids.get(server_id)
-        min_inflight = min(inflight) if inflight else None
+        min_inflight = self._min_unfinished_audit_id(server_id)
 
         prev = self._deferred_audit_cursor.get(server_id)
         if from_catchup:
@@ -1114,6 +1121,7 @@ class WatcherRuntime:
             if not inflight:
                 self._inflight_audit_ids.pop(server_id, None)
             if completed:
+                self._forget_failed_audit_id(server_id, eid)
                 self._advance_audit_cursor(
                     server_id,
                     entry.entry_id,
@@ -1121,13 +1129,18 @@ class WatcherRuntime:
                     from_catchup=catchup,
                 )
             else:
-                # Never flush higher deferred live entries past a cancelled/failed entry.
+                # Hold the cursor before a cancelled/failed entry, even against a catch-up
+                # already running, until the next poll's catch-up retries it.
                 self._seen_audit_ids.pop(entry.entry_id, None)
-                deferred = self._deferred_audit_cursor.get(server_id)
-                if deferred is not None and deferred[0] >= eid:
-                    del self._deferred_audit_cursor[server_id]
-                # Nor later ones: hold the cursor until the next poll's catch-up retries it.
+                self._failed_audit_ids.setdefault(server_id, set()).add(eid)
                 self.mark_catchup_pending((server_id,))
+
+    def _forget_failed_audit_id(self, server_id: str, entry_id: int) -> None:
+        failed = self._failed_audit_ids.get(server_id)
+        if failed is not None:
+            failed.discard(entry_id)
+            if not failed:
+                del self._failed_audit_ids[server_id]
 
     def _give_up_on_audit_entry(self, server_id: str, entry: AuditEntry) -> bool:
         """Count a catch-up failure of `entry`; on the last attempt alert and move past it."""
@@ -1158,6 +1171,7 @@ class WatcherRuntime:
             attempts,
         )
         self._catchup_entry_failures.pop(server_id, None)
+        self._forget_failed_audit_id(server_id, int(entry.entry_id))
         self._advance_audit_cursor(server_id, entry.entry_id, self._utc_clock(), from_catchup=True)
         return True
 
@@ -1174,6 +1188,7 @@ class WatcherRuntime:
             try:
                 utc_now = self._utc_clock()
                 cursor = self._store.get_audit_cursor(server_id)
+                retrying = set(self._failed_audit_ids.get(server_id, ()))
                 # Read page after page (oldest first) until a short page: a live entry
                 # handled after catch-up would save its cursor past any unread rest.
                 # At most AUDIT_CATCHUP_MAX_PAGES a run; the rest waits for the next poll.
@@ -1207,6 +1222,14 @@ class WatcherRuntime:
                     cursor = ordered[-1].entry_id
                 else:
                     # Unread entries remain: stay pending so the next poll carries on.
+                    self._catchup_pending.add(server_id)
+                    return
+
+                # Read to the end: a failed entry not seen again is gone from Discord's log.
+                for eid in retrying:
+                    self._forget_failed_audit_id(server_id, eid)
+                if server_id in self._failed_audit_ids:
+                    # A live entry failed during this run, maybe behind it: read again.
                     self._catchup_pending.add(server_id)
                     return
 
