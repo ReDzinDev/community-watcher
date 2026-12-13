@@ -1293,10 +1293,6 @@ class WatcherRuntime:
                 # Read to the end: a failed entry not seen again is gone from Discord's log.
                 for eid in retrying:
                     self._forget_failed_audit_id(server_id, eid)
-                if server_id in self._failed_audit_ids:
-                    # A live entry failed during this run, maybe behind it: read again.
-                    self._catchup_pending.add(server_id)
-                    return
 
                 # Seed cursor on first start even if no entries were present in the 10-min lookback.
                 # From Discord's own IDs, never the local clock: a clock running ahead would put
@@ -1308,6 +1304,12 @@ class WatcherRuntime:
                     # An empty log: the server's ID is older than any entry it will ever have.
                     seed = max((int(e.entry_id) for e in newest), default=int(server_id))
                     self._advance_audit_cursor(server_id, str(seed), utc_now, from_catchup=True)
+                # Checked last, with no await before the run ends: finishing as healthy would
+                # clear the pending flag a failure during the read above has just set.
+                if server_id in self._failed_audit_ids:
+                    # A live entry failed during this run, maybe behind it: read again.
+                    self._catchup_pending.add(server_id)
+                    return
                 catchup_ok = True
             except Exception as exc:
                 # Keep the cursor before the failed entry and retry next poll; other servers

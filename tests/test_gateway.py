@@ -2916,3 +2916,65 @@ def test_first_start_lookback_does_not_slide_while_catchup_keeps_failing(tmp_pat
             assert store.get_audit_cursor(SERVER_ID) == added.entry_id
 
     asyncio.run(_run())
+
+
+def test_live_entry_failing_while_first_cursor_is_read_is_still_retried(tmp_path: Path) -> None:
+    """A live entry that fails during the last read of a first catch-up must stay pending.
+
+    The run finished as healthy and cleared the pending flag the failure had just set, so
+    nothing retried the entry and the cursor stayed held before it.
+    """
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        guild = _make_guild()
+        backend.guilds[SERVER_ID] = guild
+        added = AuditEntry(
+            entry_id=utc_to_snowflake(clock.utc),
+            action="bot_add",
+            target_id="888000000000000005",
+            created_at=clock.utc,
+        )
+
+        with Store(tmp_path / "w.db") as store:
+            emitted: list[Alert] = []
+            rt = WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            grade = cast(Any, rt)._grade_and_alert_bot_added
+            fail_live = True
+
+            async def _grade(server_id: str, entry: AuditEntry, **kwargs: Any) -> None:
+                if fail_live and not kwargs["catchup"]:
+                    raise RuntimeError("simulated failure")
+                await grade(server_id, entry, **kwargs)
+
+            cast(Any, rt)._grade_and_alert_bot_added = _grade
+            fetch = backend.fetch_audit_logs
+
+            async def _fetch(server_id: str, **kwargs: Any) -> list[AuditEntry]:
+                if kwargs.get("after_id") is None and kwargs.get("after_time") is None:
+                    # The read for the first cursor: a bot is added and its live entry fails.
+                    guild.audit_log.append(added)
+                    with pytest.raises(RuntimeError):
+                        await rt.handle_audit_log_entry(SERVER_ID, added)
+                return await fetch(server_id, **kwargs)
+
+            cast(Any, backend).fetch_audit_logs = _fetch
+            rt.mark_catchup_pending()
+            await rt.run_poll()
+            assert emitted == []
+
+            await rt.run_poll()
+            assert len(emitted) == 1
+            assert any(added.target_id in line for line in emitted[0].lines)
+            assert store.get_audit_cursor(SERVER_ID) == added.entry_id
+
+    asyncio.run(_run())
