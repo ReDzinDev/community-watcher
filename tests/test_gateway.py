@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import itertools
 import socket
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import discord
+import pytest
 from aiohttp import web
 
 from community_watcher.alerts.model import Alert
@@ -45,6 +47,7 @@ from community_watcher.delivery.outbox import DeliveryManager
 from community_watcher.delivery.slack import SlackSender
 from community_watcher.delivery.telegram import TelegramSender
 from community_watcher.gateway import (
+    AUDIT_CATCHUP_LIMIT,
     DISCORD_STATUS_URL,
     AuditEntry,
     DiscordPyClient,
@@ -1741,6 +1744,7 @@ def test_setup_slash_commands_enforce_server_owner_and_hot_reload_without_leakin
                 enqueue_audit_alert=audit_alerts.append,
             )
             cast(Any, client)._connection.user = SimpleNamespace(id=int(WATCHER_ID))
+            client.operator_ids = frozenset({str(owner_id)})
 
             # 1. Verify /setup group & all 8 subcommands registered with guild_only + admin perm.
             top_cmds = client.tree.get_commands()
@@ -1799,6 +1803,30 @@ def test_setup_slash_commands_enforce_server_owner_and_hot_reload_without_leakin
             assert reloaded == []
             assert await grp._preset_autocomplete(bad_inter, "wick") == []
 
+            # 2b. The owner of a server the host never vouched for is refused everywhere,
+            # even though they own the server the command runs in.
+            stranger_id = 555555555555555555
+            stranger_guild = SimpleNamespace(
+                id=666666666666666666, name="Stranger Server", owner_id=stranger_id
+            )
+            stranger_calls: list[tuple[Any, dict[str, Any]]] = [
+                (grp.modules, {"bot_watch": False}),
+                (grp.alerts, {"dm_add": SimpleNamespace(id=stranger_id), "min_severity": "high"}),
+                (grp.channels, {"auto": True}),
+                (grp.test_alerts, {}),
+                (grp.status, {}),
+            ]
+            for command, kwargs in stranger_calls:
+                stranger_inter = _FakeInteraction(user_id=stranger_id, guild=stranger_guild)
+                await command.callback(grp, stranger_inter, **kwargs)
+                assert len(stranger_inter.response.messages) == 1
+                assert "trust this server" in stranger_inter.response.messages[0]["content"]
+                assert stranger_inter.response.messages[0]["ephemeral"] is True
+            assert reloaded == []
+            assert audit_alerts == []
+            assert test_alert_calls["count"] == 0
+            assert store.list_guild_setups() == {}
+
             # 3. Owner runs /setup bot-detect -> defers, detects Wick, hot-reloads, emits LOW audit!
             detect_inter = _FakeInteraction(user_id=owner_id, guild=fake_guild)
             await grp.bot_detect.callback(grp, detect_inter, include_other_bots=False)
@@ -1840,6 +1868,12 @@ def test_setup_slash_commands_enforce_server_owner_and_hot_reload_without_leakin
             assert test_alert_calls["count"] == 1
             assert "[TEST]" in test_inter.response.messages[0]["content"]
 
+            # 5b. A second /setup test-alerts inside the cooldown sends nothing.
+            again_inter = _FakeInteraction(user_id=owner_id, guild=fake_guild)
+            await grp.test_alerts.callback(grp, again_inter)
+            assert test_alert_calls["count"] == 1
+            assert "Try again in" in again_inter.response.messages[0]["content"]
+
             # 6. Owner runs /setup status -> interactive view (owner-gated) & ZERO secrets!
             status_inter = _FakeInteraction(user_id=owner_id, guild=fake_guild)
             await grp.status.callback(grp, status_inter)
@@ -1868,8 +1902,371 @@ def test_setup_slash_commands_enforce_server_owner_and_hot_reload_without_leakin
             yaml_edit_inter = _FakeInteraction(user_id=owner_id, guild=fake_guild)
             await yaml_grp.modules.callback(yaml_grp, yaml_edit_inter, bot_watch=False)
             assert "YAML config mode" in yaml_edit_inter.response.messages[0]["content"]
+            # A server missing from the YAML `servers:` list gets no status and no test alerts.
+            yaml_stranger_inter = _FakeInteraction(user_id=stranger_id, guild=stranger_guild)
+            await yaml_grp.status.callback(yaml_grp, yaml_stranger_inter)
+            assert "trust this server" in yaml_stranger_inter.response.messages[0]["content"]
 
             await client.close()
             await yaml_client.close()
+
+    asyncio.run(_run())
+
+
+class _OwnerLookupGuild:
+    """A joined server owned by OPERATOR_ID with no bots to detect."""
+
+    def __init__(self) -> None:
+        self.id = int(SERVER_ID)
+        self.name = "Operator Server"
+        self.owner_id = int(OPERATOR_ID)
+        self.unavailable = False
+        self.roles: list[Any] = []
+
+    async def fetch_member(self, uid: int) -> Any:
+        raise discord.NotFound(
+            SimpleNamespace(status=404, reason="Not Found"),  # type: ignore[arg-type]
+            "not found",
+        )
+
+
+class _OwnerLookupResponse:
+    def __init__(self) -> None:
+        self.messages: list[str] = []
+
+    def is_done(self) -> bool:
+        return bool(self.messages)
+
+    async def send_message(self, content: str = "", **_kwargs: Any) -> None:
+        self.messages.append(content)
+
+
+OPERATOR_ID = "222222222222222222"
+
+
+def _owner_lookup_client(
+    store: Store,
+    clock: _FakeClock,
+    app_info: Any,
+    *,
+    env: dict[str, str] | None = None,
+) -> tuple[DiscordPyClient, list[AppConfig]]:
+    from community_watcher.setup_state import SetupController
+
+    ctrl = SetupController(store=store, env=env or {"DISCORD_TOKEN": "FAKE_LOOKUP_TOKEN"})
+    reloaded: list[AppConfig] = []
+
+    async def _on_updated(new_cfg: AppConfig) -> None:
+        reloaded.append(new_cfg)
+
+    client = DiscordPyClient(
+        config=ctrl.current_config(),
+        setup_controller=ctrl,
+        on_config_updated=_on_updated,
+    )
+    raw = cast(Any, client)
+    raw._connection.user = SimpleNamespace(id=int(WATCHER_ID))
+    raw._connection._guilds = {int(SERVER_ID): _OwnerLookupGuild()}
+    raw._mono_clock = lambda: clock.mono
+    raw.application_info = app_info
+    return client, reloaded
+
+
+async def _setup_status_reply(client: DiscordPyClient) -> str:
+    grp = cast(Any, client.tree.get_command("setup"))
+    inter = SimpleNamespace(
+        user=SimpleNamespace(id=int(OPERATOR_ID)),
+        guild=_OwnerLookupGuild(),
+        response=_OwnerLookupResponse(),
+    )
+    await grp.status.callback(grp, inter)
+    return inter.response.messages[0]
+
+
+def test_failed_owner_lookup_is_retried_and_enrolls_skipped_servers(tmp_path: Path) -> None:
+    """A transient application_info failure must not leave the owner's servers unwatched."""
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        calls = {"n": 0}
+        fail = {"on": True}
+        release = asyncio.Event()
+
+        async def _app_info() -> Any:
+            calls["n"] += 1
+            if fail["on"]:
+                raise OSError("network down")
+            await release.wait()
+            return SimpleNamespace(team=None, owner=SimpleNamespace(id=int(OPERATOR_ID)))
+
+        with Store(tmp_path / "lookup.db") as store:
+            client, reloaded = _owner_lookup_client(store, clock, _app_info)
+            ctrl = client.setup_controller
+            assert ctrl is not None
+
+            await client.on_ready()
+            assert calls["n"] == 1
+            assert client.operator_ids == frozenset()
+            assert not ctrl.has_guild_setup(SERVER_ID)
+            assert not client.is_trusted_guild(SERVER_ID, OPERATOR_ID)
+
+            # Backoff: an early poll tick does not ask Discord again.
+            await client.retry_operator_lookup()
+            assert calls["n"] == 1
+
+            # Retry in flight: /setup gets the "try again" answer, a second retry is a no-op.
+            fail["on"] = False
+            clock.advance(60)
+            retry = asyncio.create_task(client.retry_operator_lookup())
+            await asyncio.sleep(0)
+            assert calls["n"] == 2
+            assert "couldn't verify" in await _setup_status_reply(client)
+            await client.retry_operator_lookup()
+            assert calls["n"] == 2
+
+            release.set()
+            await retry
+            assert client.operator_ids == frozenset({OPERATOR_ID})
+            assert ctrl.has_guild_setup(SERVER_ID)
+            assert len(reloaded) == 1
+
+            # Recovered: no more lookups and no second enrolment.
+            clock.advance(3600)
+            await client.retry_operator_lookup()
+            await client.on_ready()
+            assert calls["n"] == 2
+            assert len(reloaded) == 1
+
+            await client.close()
+
+    asyncio.run(_run())
+
+
+def test_owner_lookup_that_keeps_failing_stays_closed_and_backs_off(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        calls: list[float] = []
+
+        async def _app_info() -> Any:
+            calls.append(clock.mono)
+            raise OSError("network down")
+
+        with Store(tmp_path / "lookup.db") as store:
+            client, reloaded = _owner_lookup_client(store, clock, _app_info)
+            ctrl = client.setup_controller
+            assert ctrl is not None
+            start = clock.mono
+
+            await client.on_ready()
+            # Poll ticks every 30 s for 4 hours (more often than the real 2-minute poll).
+            for _ in range(4 * 120):
+                clock.advance(30)
+                await client.retry_operator_lookup()
+
+            last_hour = [t for t in calls if t > clock.mono - 3600]
+            assert len(last_hour) <= 4
+            assert len(calls) <= 21  # ramp 60/120/240/480 s, then every 900 s
+            assert min(b - a for a, b in itertools.pairwise(calls)) >= 60
+            assert calls[-1] - start > 3 * 3600  # still retrying, not given up
+            assert client.operator_ids == frozenset()
+            assert not client.is_trusted_guild(SERVER_ID, OPERATOR_ID)
+            assert not ctrl.has_guild_setup(SERVER_ID)
+            assert reloaded == []
+            failures = [
+                r
+                for r in caplog.records
+                if "operator_lookup_failed" in r.getMessage() and r.levelname == "WARNING"
+            ]
+            assert len(failures) == 1
+
+            await client.close()
+
+    caplog.set_level("DEBUG", logger="community_watcher")
+    asyncio.run(_run())
+
+
+def test_setup_while_owner_unknown_says_try_again(tmp_path: Path) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+
+        async def _app_info() -> Any:
+            raise OSError("network down")
+
+        with Store(tmp_path / "lookup.db") as store:
+            client, _ = _owner_lookup_client(store, clock, _app_info)
+            await client.on_ready()
+            reply = await _setup_status_reply(client)
+            assert "couldn't verify" in reply
+            assert "try" in reply and "again" in reply
+            assert "WATCH_SERVERS" not in reply
+            await client.close()
+
+        # With WATCH_SERVERS set the owner lookup is irrelevant: an unlisted server is untrusted.
+        with Store(tmp_path / "listed.db") as store:
+            client, _ = _owner_lookup_client(
+                store,
+                clock,
+                _app_info,
+                env={"DISCORD_TOKEN": "FAKE_LOOKUP_TOKEN", "WATCH_SERVERS": "333333333333333333"},
+            )
+            await client.on_ready()
+            assert "trust this server" in await _setup_status_reply(client)
+            await client.close()
+
+    asyncio.run(_run())
+
+
+def test_discord_py_audit_catchup_reads_oldest_entries_after_cursor() -> None:
+    """With more than `limit` entries after the cursor, catch-up must read the oldest ones.
+
+    Reading the newest ones moves the cursor past entries that were never handled.
+    """
+
+    async def _run() -> None:
+        client = DiscordPyClient(config=_make_config())
+        calls: list[dict[str, Any]] = []
+
+        async def _audit_logs(**kwargs: Any) -> Any:
+            calls.append(kwargs)
+            for _ in ():
+                yield None
+
+        fake_guild = SimpleNamespace(unavailable=False, audit_logs=_audit_logs)
+
+        def _get_guild(_gid: int) -> Any:
+            return fake_guild
+
+        cast(Any, client)._connection = SimpleNamespace(_get_guild=_get_guild)
+        await client.fetch_audit_logs(SERVER_ID, after_id="600000000000000000", limit=500)
+        await client.fetch_audit_logs(
+            SERVER_ID, after_time=dt.datetime(2026, 12, 7, tzinfo=UTC), limit=500
+        )
+        await client.fetch_audit_logs(SERVER_ID, actions=("kick",), limit=50)
+        assert [c["oldest_first"] for c in calls] == [True, True, False]
+
+    asyncio.run(_run())
+
+
+def test_catchup_entry_newer_than_inflight_live_entry_saves_cursor(tmp_path: Path) -> None:
+    """A catch-up entry handled while an older live entry settles is saved once that ends."""
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        guild = _make_guild()
+        live = AuditEntry(
+            entry_id="600000000000000010",
+            action="bot_add",
+            target_id="888000000000000001",
+            created_at=clock.utc,
+        )
+        later = AuditEntry(
+            entry_id="600000000000000020",
+            action="bot_add",
+            target_id="888000000000000002",
+            created_at=clock.utc,
+        )
+        guild.audit_log = [live, later]
+        backend.guilds[SERVER_ID] = guild
+
+        def _runtime(store: Store, emitted: list[Alert], settle: float) -> WatcherRuntime:
+            return WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=settle,
+            )
+
+        with Store(tmp_path / "w.db") as store:
+            store.set_audit_cursor(SERVER_ID, "600000000000000001", clock.utc)
+            emitted: list[Alert] = []
+            rt = _runtime(store, emitted, 0.2)
+            live_task = asyncio.create_task(rt.handle_audit_log_entry(SERVER_ID, live))
+            await asyncio.sleep(0)
+            await rt.run_audit_catchup(SERVER_ID)
+            await live_task
+            assert len(emitted) == 2
+            assert store.get_audit_cursor(SERVER_ID) == later.entry_id
+
+            # After a restart, catch-up must not post the same bot again.
+            emitted_after_restart: list[Alert] = []
+            await _runtime(store, emitted_after_restart, 0.0).run_audit_catchup(SERVER_ID)
+            assert emitted_after_restart == []
+
+    asyncio.run(_run())
+
+
+def test_catchup_reads_every_entry_when_backlog_exceeds_one_page(tmp_path: Path) -> None:
+    """More entries than one read returns must all be handled before live entries move on.
+
+    Otherwise the next live entry saves its cursor past the unread rest of the backlog.
+    """
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        guild = _make_guild()
+        base = 600000000000001000
+        backlog = [
+            AuditEntry(entry_id=str(base + i), action="other", target_id="", created_at=clock.utc)
+            for i in range(AUDIT_CATCHUP_LIMIT + 100)
+        ]
+        late_bot = AuditEntry(
+            entry_id=str(base + AUDIT_CATCHUP_LIMIT + 50),
+            action="bot_add",
+            target_id="888000000000000003",
+            created_at=clock.utc,
+        )
+        backlog[AUDIT_CATCHUP_LIMIT + 50] = late_bot
+        guild.audit_log = backlog
+        backend.guilds[SERVER_ID] = guild
+
+        with Store(tmp_path / "w.db") as store:
+            store.set_audit_cursor(SERVER_ID, str(base - 1), clock.utc)
+            emitted: list[Alert] = []
+            rt = WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            await rt.run_audit_catchup(SERVER_ID)
+            assert len(emitted) == 1
+            assert any(late_bot.target_id in line for line in emitted[0].lines)
+            assert store.get_audit_cursor(SERVER_ID) == backlog[-1].entry_id
+
+    asyncio.run(_run())
+
+
+def test_owner_lookup_trusts_only_accepted_team_members(tmp_path: Path) -> None:
+    """A user invited to the application's team who hasn't accepted is not a member yet."""
+
+    async def _run() -> None:
+        invitee_id = 444444444444444444
+        team_owner_id = 333333333333333333
+
+        async def _app_info() -> Any:
+            accepted = discord.TeamMembershipState.accepted
+            invited = discord.TeamMembershipState.invited
+            members = [
+                SimpleNamespace(id=int(OPERATOR_ID), membership_state=accepted),
+                SimpleNamespace(id=invitee_id, membership_state=invited),
+            ]
+            return SimpleNamespace(team=SimpleNamespace(members=members, owner_id=team_owner_id))
+
+        with Store(tmp_path / "lookup.db") as store:
+            client, _ = _owner_lookup_client(store, _FakeClock(), _app_info)
+            await client.on_ready()
+            assert client.operator_ids == frozenset({OPERATOR_ID, str(team_owner_id)})
+            assert not client.is_trusted_guild("666666666666666666", str(invitee_id))
+            await client.close()
 
     asyncio.run(_run())

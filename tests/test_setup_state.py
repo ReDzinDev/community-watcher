@@ -112,6 +112,7 @@ def test_setup_controller_persists_mutations_across_reopen_and_never_stores_secr
         cfg, enrolled = ctrl.auto_enroll_guild(
             SERVER_1,
             owner_id=OWNER_1,
+            operator_ids={OWNER_1},
             detected_presets=("wick", "beemo"),
         )
         assert enrolled is True
@@ -121,6 +122,7 @@ def test_setup_controller_persists_mutations_across_reopen_and_never_stores_secr
         cfg_again, enrolled_again = ctrl.auto_enroll_guild(
             SERVER_1,
             owner_id=OWNER_1,
+            operator_ids={OWNER_1},
             detected_presets=("carl-bot",),
         )
         assert enrolled_again is False
@@ -218,6 +220,7 @@ def test_auto_enroll_seeds_owner_dm_when_no_env_alert_destinations_exist(tmp_pat
         cfg, enrolled = ctrl.auto_enroll_guild(
             SERVER_1,
             owner_id=OWNER_1,
+            operator_ids={OWNER_1},
             detected_presets=("wick",),
         )
         assert enrolled is True
@@ -236,7 +239,62 @@ def test_auto_enroll_seeds_owner_dm_when_no_env_alert_destinations_exist(tmp_pat
         assert "disabled" in msg
         assert cfg.servers == ()
         cfg_re, enrolled_re = ctrl.auto_enroll_guild(
-            SERVER_1, owner_id=OWNER_1, detected_presets=("wick",)
+            SERVER_1, owner_id=OWNER_1, operator_ids={OWNER_1}, detected_presets=("wick",)
         )
         assert enrolled_re is False
         assert cfg_re.servers == ()
+
+
+def test_untrusted_server_is_never_auto_enrolled(tmp_path: Path) -> None:
+    server_2 = "111111111111111112"
+    with Store(tmp_path / "trust.db") as store:
+        # No WATCH_SERVERS: only servers owned by the application's owner or team count.
+        ctrl = SetupController(store=store, env={"DISCORD_TOKEN": "tok"})
+        cfg, enrolled = ctrl.auto_enroll_guild(
+            SERVER_1, owner_id=OTHER_USER, operator_ids={OWNER_1}, detected_presets=("wick",)
+        )
+        assert enrolled is False
+        assert cfg.servers == ()
+        assert cfg.alerts == ()
+        _, enrolled = ctrl.auto_enroll_guild(
+            SERVER_1, owner_id=OTHER_USER, operator_ids=(), detected_presets=()
+        )
+        assert enrolled is False
+        _, enrolled = ctrl.auto_enroll_guild(
+            SERVER_1, owner_id=None, operator_ids={OWNER_1}, detected_presets=()
+        )
+        assert enrolled is False
+
+        # WATCH_SERVERS set: the list decides, whoever owns the server.
+        listed = SetupController(
+            store=store, env={"DISCORD_TOKEN": "tok", "WATCH_SERVERS": SERVER_1}
+        )
+        _, enrolled = listed.auto_enroll_guild(
+            server_2, owner_id=OWNER_1, operator_ids={OWNER_1}, detected_presets=()
+        )
+        assert enrolled is False
+        cfg, enrolled = listed.auto_enroll_guild(
+            SERVER_1, owner_id=OTHER_USER, operator_ids=(), detected_presets=()
+        )
+        assert enrolled is True
+        assert [s.id for s in cfg.servers] == [SERVER_1]
+
+
+def test_saved_setup_rows_never_widen_watch_servers(tmp_path: Path) -> None:
+    server_2 = "111111111111111112"
+    env = {"DISCORD_TOKEN": "tok", "WATCH_SERVERS": SERVER_1}
+    with Store(tmp_path / "allowlist.db") as store:
+        ctrl = SetupController(store=store, env=env)
+        cfg, _ = ctrl.set_server_enabled(server_2, enabled=True)
+        assert [s.id for s in cfg.servers] == [SERVER_1]
+        cfg, _ = ctrl.update_channels(server_2, auto=True)
+        assert [s.id for s in cfg.servers] == [SERVER_1]
+
+
+def test_zero_yaml_non_ascii_digit_duration_is_a_config_error() -> None:
+    """A value like '²²²' passes str.isdigit() but isn't a number; it must not crash startup."""
+    with pytest.raises(ConfigError, match="WATCH_OFFLINE_AFTER"):
+        load_zero_yaml_config(
+            env={"DISCORD_TOKEN": "fake-token", "WATCH_OFFLINE_AFTER": "²²²"},
+            store=None,
+        )

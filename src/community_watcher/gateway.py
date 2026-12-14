@@ -74,6 +74,9 @@ AUDIT_CATCHUP_LIMIT = 500
 AUDIT_FIRST_START_LOOKBACK = dt.timedelta(minutes=10)
 AUDIT_REMOVAL_SEARCH_LIMIT = 50
 BOT_ADD_SETTLE_SECONDS = 5.0
+TEST_ALERTS_COOLDOWN_SECONDS = 60.0
+OPERATOR_RETRY_INITIAL_SECONDS = 60.0
+OPERATOR_RETRY_MAX_SECONDS = 900.0
 QUERY_MEMBERS_BATCH_SIZE = 100
 SEEN_AUDIT_IDS_MAX = 2_000
 
@@ -1029,12 +1032,15 @@ class WatcherRuntime:
         inflight = self._inflight_audit_ids.get(server_id)
         min_inflight = min(inflight) if inflight else None
 
+        prev = self._deferred_audit_cursor.get(server_id)
         if from_catchup:
             if min_inflight is None or eid < min_inflight:
                 self._persist_audit_cursor_if_newer(server_id, eid, utc_now)
+            elif prev is None or eid > prev[0]:
+                # Saved once the older in-flight entry finishes.
+                self._deferred_audit_cursor[server_id] = (eid, utc_now)
             return
 
-        prev = self._deferred_audit_cursor.get(server_id)
         if prev is None or eid > prev[0]:
             self._deferred_audit_cursor[server_id] = (eid, utc_now)
 
@@ -1118,7 +1124,7 @@ class WatcherRuntime:
                     del self._deferred_audit_cursor[server_id]
 
     async def run_audit_catchup(self, server_id: str) -> None:
-        """Catch up up to 500 audit-log entries after cursor (or 10m back on first run)."""
+        """Catch up all audit-log entries after cursor (or 10m back on first run), 500 a read."""
         if server_id not in self._servers_by_id:
             return
         if not (self._config.modules.bot_watch.enabled or self._config.modules.bot_added):
@@ -1130,29 +1136,38 @@ class WatcherRuntime:
             try:
                 utc_now = self._utc_clock()
                 cursor = self._store.get_audit_cursor(server_id)
-                try:
-                    if cursor is not None:
-                        entries = await self._backend.fetch_audit_logs(
-                            server_id, after_id=cursor, limit=AUDIT_CATCHUP_LIMIT
+                # Read page after page (oldest first) until a short page: a live entry
+                # handled after catch-up would save its cursor past any unread rest.
+                while True:
+                    try:
+                        if cursor is not None:
+                            entries = await self._backend.fetch_audit_logs(
+                                server_id, after_id=cursor, limit=AUDIT_CATCHUP_LIMIT
+                            )
+                        else:
+                            entries = await self._backend.fetch_audit_logs(
+                                server_id,
+                                after_time=utc_now - AUDIT_FIRST_START_LOOKBACK,
+                                limit=AUDIT_CATCHUP_LIMIT,
+                            )
+                    except Exception as exc:
+                        logger.warning(
+                            "audit_catchup server=%s error=%s", server_id, type(exc).__name__
                         )
-                    else:
-                        entries = await self._backend.fetch_audit_logs(
-                            server_id,
-                            after_time=utc_now - AUDIT_FIRST_START_LOOKBACK,
-                            limit=AUDIT_CATCHUP_LIMIT,
-                        )
-                except Exception as exc:
-                    logger.warning(
-                        "audit_catchup server=%s error=%s", server_id, type(exc).__name__
-                    )
-                    return
+                        return
 
-                ordered = sorted(entries, key=lambda e: int(e.entry_id))
-                cursor_int = int(cursor) if cursor is not None else -1
-                for entry in ordered:
-                    if int(entry.entry_id) <= cursor_int:
-                        continue
-                    await self.handle_audit_log_entry(server_id, entry, catchup=True)
+                    ordered = sorted(entries, key=lambda e: int(e.entry_id))
+                    cursor_int = int(cursor) if cursor is not None else -1
+                    for entry in ordered:
+                        if int(entry.entry_id) <= cursor_int:
+                            continue
+                        await self.handle_audit_log_entry(server_id, entry, catchup=True)
+                    if (
+                        len(entries) < AUDIT_CATCHUP_LIMIT
+                        or int(ordered[-1].entry_id) <= cursor_int
+                    ):
+                        break
+                    cursor = ordered[-1].entry_id
 
                 # Seed cursor on first start even if no entries were present in the 10-min lookback.
                 if self._store.get_audit_cursor(server_id) is None:
@@ -1739,6 +1754,23 @@ class _SetupGroup(app_commands.Group):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return None
+        if not self._client.is_trusted_guild(str(guild.id), owner_id):
+            if self._client.operator_lookup_pending:
+                await interaction.response.send_message(
+                    "This watcher couldn't verify who owns its Discord application yet "
+                    "(Discord didn't answer). It retries on its own; try `/setup` again "
+                    "in a few minutes.",
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return None
+            await interaction.response.send_message(
+                "This watcher isn't set up to trust this server. Whoever hosts it must add "
+                "this server's ID to `WATCH_SERVERS` (or to `servers:` in the YAML config).",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return None
         return guild
 
     async def _require_writable(
@@ -2287,6 +2319,12 @@ class DiscordPyClient(discord.Client):
         self._ready_once = False
         self._gateway_connected = False
         self._synced_guild_ids: set[int] = set()
+        self.operator_ids: frozenset[str] = frozenset()
+        self._operator_lookup_failures = 0
+        self._operator_retry_at = 0.0
+        self._operator_lookup_in_flight = False
+        self._mono_clock: Callable[[], float] = time.monotonic
+        self._last_test_alerts_at: float | None = None
 
         self.tree: app_commands.CommandTree[DiscordPyClient] = app_commands.CommandTree(self)
         self._setup_group = _SetupGroup(self)
@@ -2300,6 +2338,81 @@ class DiscordPyClient(discord.Client):
     @property
     def setup_controller(self) -> SetupController | None:
         return self._setup_controller
+
+    def is_trusted_guild(self, server_id: str, owner_id: str | None) -> bool:
+        """Whether `/setup` may be used in this server (see SetupController.is_trusted_guild)."""
+        ctrl = self._setup_controller
+        if ctrl is None:
+            return any(srv.id == server_id for srv in self._config.servers)
+        return ctrl.is_trusted_guild(server_id, owner_id=owner_id, operator_ids=self.operator_ids)
+
+    @property
+    def operator_lookup_pending(self) -> bool:
+        """Whether the trust gate is closed only because the owner lookup hasn't succeeded."""
+        ctrl = self._setup_controller
+        return ctrl is not None and not self.operator_ids and ctrl.trusts_by_operator()
+
+    async def retry_operator_lookup(self) -> None:
+        """Retry a failed owner lookup once its backoff has passed (called after each poll)."""
+        if (
+            self.operator_ids
+            or self._operator_lookup_failures == 0
+            or self._mono_clock() < self._operator_retry_at
+        ):
+            return
+        await self._lookup_operators()
+
+    async def _lookup_operators(self) -> None:
+        """Look up the application's owner; after an earlier failure, enrol what it skipped."""
+        if self._operator_lookup_in_flight:
+            return
+        self._operator_lookup_in_flight = True
+        try:
+            recovering = self._operator_lookup_failures > 0
+            if await self._load_operator_ids() and recovering:
+                for guild in list(self.guilds):
+                    if not guild.unavailable:
+                        await self._auto_enroll_guild(guild)
+        finally:
+            self._operator_lookup_in_flight = False
+
+    async def _load_operator_ids(self) -> bool:
+        """Record who owns the Discord application (its owner, or its team's members)."""
+        try:
+            app_info = await self.application_info()
+        except Exception as exc:
+            self._operator_lookup_failures += 1
+            failures = self._operator_lookup_failures
+            delay = min(
+                OPERATOR_RETRY_INITIAL_SECONDS * (2 ** min(failures - 1, 4)),
+                OPERATOR_RETRY_MAX_SECONDS,
+            )
+            self._operator_retry_at = self._mono_clock() + delay
+            # Warn once per outage; the retries that follow log at debug.
+            log = logger.warning if failures == 1 else logger.debug
+            log(
+                "operator_lookup_failed error=%s attempt=%d retry_in=%.0fs",
+                type(exc).__name__,
+                failures,
+                delay,
+            )
+            return False
+        team = app_info.team
+        if team is not None:
+            ids = {
+                str(member.id)
+                for member in team.members
+                if member.membership_state is discord.TeamMembershipState.accepted
+            }
+            if team.owner_id is not None:
+                ids.add(str(team.owner_id))
+        else:
+            ids = {str(app_info.owner.id)}
+        self.operator_ids = frozenset(ids)
+        if self._operator_lookup_failures:
+            logger.info("operator_lookup_recovered failures=%d", self._operator_lookup_failures)
+            self._operator_lookup_failures = 0
+        return True
 
     def update_config(self, new_config: AppConfig) -> None:
         """Update cached config reference after a `/setup` change."""
@@ -2351,7 +2464,14 @@ class DiscordPyClient(discord.Client):
         """Queue `[TEST]` sample alerts and return a short ephemeral status message."""
         if self._enqueue_test_alerts is None:
             return "Test alert delivery is not available in this mode."
+        now = time.monotonic()
+        last = self._last_test_alerts_at
+        if last is not None and now - last < TEST_ALERTS_COOLDOWN_SECONDS:
+            wait = int(TEST_ALERTS_COOLDOWN_SECONDS - (now - last)) + 1
+            return f"Test alerts were sent a moment ago. Try again in {wait} s."
         sample_count, dest_count = self._enqueue_test_alerts()
+        if dest_count:
+            self._last_test_alerts_at = now
         if dest_count == 0:
             return (
                 "No alert destinations are active yet. Add a DM user via "
@@ -2543,7 +2663,9 @@ class DiscordPyClient(discord.Client):
             limit=limit,
             after=after_arg,
             action=action_arg,
-            oldest_first=False,
+            # Catch-up (an `after` bound) reads the oldest entries first, so a capped read
+            # never skips entries between the cursor and the ones returned.
+            oldest_first=after_arg is not discord.utils.MISSING,
         ):
             converted = convert_audit_entry(raw_entry, include_other=include_other)
             if converted is None:
@@ -2633,6 +2755,8 @@ class DiscordPyClient(discord.Client):
     async def on_ready(self) -> None:
         self._gateway_connected = True
         logger.info("gateway_ready user_id=%s guilds=%d", self.watcher_user_id, len(self.guilds))
+        if self._setup_controller is not None and not self.operator_ids:
+            await self._lookup_operators()
         if self.runtime is not None:
             self.runtime.mark_catchup_pending()
         if not self._ready_once and self._on_ready_callback is not None:
@@ -2651,6 +2775,9 @@ class DiscordPyClient(discord.Client):
 
     async def on_guild_join(self, guild: discord.Guild) -> None:
         await self._sync_setup_commands_for_guild(guild)
+        await self._auto_enroll_guild(guild)
+
+    async def _auto_enroll_guild(self, guild: discord.Guild) -> None:
         ctrl = self._setup_controller
         if ctrl is not None and not ctrl.has_guild_setup(str(guild.id)):
             try:
@@ -2660,9 +2787,13 @@ class DiscordPyClient(discord.Client):
                 new_cfg, enrolled = ctrl.auto_enroll_guild(
                     str(guild.id),
                     owner_id=owner_id,
+                    operator_ids=self.operator_ids,
                     detected_presets=preset_keys,
                 )
                 if enrolled:
+                    logger.info(
+                        "guild_auto_enrolled server=%s presets=%d", guild.id, len(preset_keys)
+                    )
                     self._config = new_cfg
                     if self._on_config_updated is not None:
                         await self._on_config_updated(new_cfg)
