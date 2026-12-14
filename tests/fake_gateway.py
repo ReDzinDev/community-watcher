@@ -15,6 +15,7 @@ from community_watcher.gateway import (
     MemberLookupStatus,
     PresenceState,
     SelfMemberSnapshot,
+    utc_to_snowflake,
 )
 
 
@@ -37,6 +38,9 @@ class FakeGuildState:
         default_factory=dict[str, list[ChannelMessage]]
     )
     audit_log: list[AuditEntry] = field(default_factory=list[AuditEntry])
+    # IDs of entries Discord holds with no action type: discord.py drops them from a read
+    # but counts them against the page it asked for.
+    audit_untyped_ids: set[str] = field(default_factory=set[str])
     # Test fault injection flags
     gateway_query_returns_empty: bool = False
     rest_member_error: bool = False
@@ -127,19 +131,34 @@ class FakeDiscordBackend:
         g = self.guilds.get(server_id)
         if g is None or not g.available:
             raise RuntimeError("audit log unavailable")
-        entries = list(g.audit_log)
+        # Like DiscordPyClient.fetch_audit_logs over discord.py 2.7.1's Guild.audit_logs.
+        typed = sorted(g.audit_log, key=lambda e: int(e.entry_id))
+        if after_id is not None or after_time is not None:
+            # After a bound: oldest first, entries with no action type dropped, read on
+            # until `limit` are kept, so a list shorter than limit means nothing more is
+            # unread. A time bound is turned into the highest ID of that millisecond.
+            if after_id is not None:
+                after_int = int(after_id)
+            else:
+                assert after_time is not None
+                after_int = int(utc_to_snowflake(after_time)) + (1 << 22) - 1
+            kept = [e for e in typed if int(e.entry_id) > after_int]
+            if actions is not None:
+                kept = [e for e in kept if e.action in set(actions)]
+            return kept[:limit]
+        # No bound: the newest `limit` entries Discord holds, newest first. Discord filters
+        # one action type itself; entries with no action type count against `limit` and are
+        # then dropped, so the list can be shorter than limit with older entries unread.
+        raw: list[tuple[int, AuditEntry | None]] = [(int(e.entry_id), e) for e in typed]
+        if actions is not None and len(actions) == 1:
+            raw = [(i, e) for i, e in raw if e is not None and e.action == actions[0]]
+        else:
+            raw.extend((int(i), None) for i in g.audit_untyped_ids)
+            raw.sort(key=lambda pair: pair[0])
+        newest = [e for _, e in reversed(raw[max(0, len(raw) - limit) :]) if e is not None]
         if actions is not None:
-            action_set = set(actions)
-            entries = [e for e in entries if e.action in action_set]
-        if after_id is not None:
-            after_int = int(after_id)
-            entries = [e for e in entries if int(e.entry_id) > after_int]
-        if after_time is not None:
-            entries = [e for e in entries if e.created_at >= after_time]
-        # Like DiscordPyClient: oldest first after a bound, else newest first; capped to limit.
-        bounded = after_id is not None or after_time is not None
-        entries.sort(key=lambda e: int(e.entry_id), reverse=not bounded)
-        return entries[:limit]
+            newest = [e for e in newest if e.action in set(actions)]
+        return newest
 
     async def fetch_channel_history_first_read(
         self,

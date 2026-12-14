@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,7 @@ from community_watcher.config import (
 )
 from community_watcher.setup_state import (
     SetupController,
+    format_config_status_summary,
     is_server_owner,
     load_zero_yaml_config,
 )
@@ -298,3 +300,24 @@ def test_zero_yaml_non_ascii_digit_duration_is_a_config_error() -> None:
             env={"DISCORD_TOKEN": "fake-token", "WATCH_OFFLINE_AFTER": "²²²"},
             store=None,
         )
+
+
+def test_status_summary_shows_servers_with_failing_catchup() -> None:
+    cfg = load_zero_yaml_config(env={"DISCORD_TOKEN": "SUPER_SECRET_DISCORD_TOK"}, store=None)
+    healthy = format_config_status_summary(
+        cfg, server_id=SERVER_1, guild_name="Test Guild", watched_channel_count=0
+    )
+    assert "Audit-log catch-up: ok" in healthy
+
+    since = dt.datetime(2026, 12, 13, 9, 30, tzinfo=dt.UTC)
+    failing = format_config_status_summary(
+        cfg,
+        server_id=SERVER_1,
+        guild_name="Test Guild",
+        watched_channel_count=0,
+        catchup_failing=((SERVER_1, since),),
+    )
+    assert (
+        f"Audit-log catch-up: **failing in 1 server(s)**: `{SERVER_1}` since 2026-12-13 09:30 UTC"
+        in failing
+    )

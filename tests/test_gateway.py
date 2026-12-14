@@ -6,6 +6,7 @@ import asyncio
 import datetime as dt
 import itertools
 import socket
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -14,6 +15,7 @@ import discord
 import pytest
 from aiohttp import web
 
+from community_watcher import gateway
 from community_watcher.alerts.model import Alert
 from community_watcher.config import (
     AppConfig,
@@ -47,7 +49,9 @@ from community_watcher.delivery.outbox import DeliveryManager
 from community_watcher.delivery.slack import SlackSender
 from community_watcher.delivery.telegram import TelegramSender
 from community_watcher.gateway import (
+    AUDIT_CATCHUP_FAILING_ALERT_AFTER,
     AUDIT_CATCHUP_LIMIT,
+    AUDIT_ENTRY_MAX_ATTEMPTS,
     DISCORD_STATUS_URL,
     AuditEntry,
     DiscordPyClient,
@@ -61,6 +65,7 @@ from community_watcher.gateway import (
     convert_member_details,
     map_discord_fatal_error,
     required_permissions_int,
+    utc_to_snowflake,
 )
 from community_watcher.store import IncidentRow, Store
 from tests.fake_gateway import FakeDiscordBackend, FakeGuildState
@@ -515,7 +520,7 @@ def test_first_start_catchup_10m_watched_bot_skipped_unknown_role_high_and_fatal
         guild.audit_log = [
             # Too old (15 min ago) -> outside first-start 10-min lookback!
             AuditEntry(
-                entry_id="500000000000000001",
+                entry_id=utc_to_snowflake(clock.utc - dt.timedelta(minutes=15)),
                 action="bot_add",
                 target_id="888000000000000002",
                 target_name="OldBot",
@@ -525,7 +530,7 @@ def test_first_start_catchup_10m_watched_bot_skipped_unknown_role_high_and_fatal
             ),
             # Watched bot re-added (Wick) -> skipped by bot_added!
             AuditEntry(
-                entry_id="500000000000000002",
+                entry_id=utc_to_snowflake(clock.utc - dt.timedelta(minutes=3)),
                 action="bot_add",
                 target_id=WICK_ID,
                 target_name="Wick",
@@ -535,7 +540,7 @@ def test_first_start_catchup_10m_watched_bot_skipped_unknown_role_high_and_fatal
             ),
             # Mystery bot added 2 min ago -> unknown role -> HIGH!
             AuditEntry(
-                entry_id="500000000000000003",
+                entry_id=utc_to_snowflake(clock.utc - dt.timedelta(minutes=2)),
                 action="bot_add",
                 target_id=mystery_bot,
                 target_name="MysteryBot",
@@ -2246,6 +2251,275 @@ def test_catchup_reads_every_entry_when_backlog_exceeds_one_page(tmp_path: Path)
     asyncio.run(_run())
 
 
+def test_discord_py_audit_read_after_cursor_is_full_despite_dropped_entries() -> None:
+    """discord.py drops raw entries with no action type but counts them against `limit`.
+
+    A page that comes back short only because of them must not look like the end of the log.
+    """
+
+    async def _run() -> None:
+        client = DiscordPyClient(config=_make_config())
+        created = dt.datetime(2026, 12, 7, tzinfo=UTC)
+        base = 600000000000001000
+        raw_entries = [
+            SimpleNamespace(
+                id=base + i,
+                # The first 10 have no action type, as Discord sometimes sends.
+                action=None if i < 10 else discord.AuditLogAction.channel_create,
+                target=None,
+                user=None,
+                user_id=None,
+                created_at=created,
+            )
+            for i in range(AUDIT_CATCHUP_LIMIT + 100)
+        ]
+
+        async def _audit_logs(*, limit: int | None, after: Any, **_kwargs: Any) -> Any:
+            # Like discord.py 2.7.1 Guild.audit_logs with `after`: oldest first, `limit`
+            # counts raw entries, and an entry with no action type is skipped.
+            remaining = limit
+            for raw in raw_entries:
+                if raw.id <= after.id:
+                    continue
+                if remaining is not None:
+                    if remaining < 1:
+                        return
+                    remaining -= 1
+                if raw.action is None:
+                    continue
+                yield raw
+
+        fake_guild = SimpleNamespace(unavailable=False, audit_logs=_audit_logs)
+
+        def _get_guild(_gid: int) -> Any:
+            return fake_guild
+
+        cast(Any, client)._connection = SimpleNamespace(_get_guild=_get_guild)
+
+        first = await client.fetch_audit_logs(
+            SERVER_ID, after_id=str(base - 1), limit=AUDIT_CATCHUP_LIMIT
+        )
+        assert len(first) == AUDIT_CATCHUP_LIMIT
+        assert first[0].entry_id == str(base + 10)
+        rest = await client.fetch_audit_logs(
+            SERVER_ID, after_id=first[-1].entry_id, limit=AUDIT_CATCHUP_LIMIT
+        )
+        assert [e.entry_id for e in rest] == [str(r.id) for r in raw_entries[510:]]
+
+    asyncio.run(_run())
+
+
+def test_catchup_bounds_pages_per_run_and_carries_on_next_poll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A huge backlog is read a bounded number of pages per run; the rest on the next poll.
+
+    Until then live entries must not save the cursor past the unread rest.
+    """
+    monkeypatch.setattr(gateway, "AUDIT_CATCHUP_MAX_PAGES", 2)
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        guild = _make_guild()
+        base = 600000000000001000
+        backlog = [
+            AuditEntry(entry_id=str(base + i), action="other", target_id="", created_at=clock.utc)
+            for i in range(2 * AUDIT_CATCHUP_LIMIT + 100)
+        ]
+        late_bot = AuditEntry(
+            entry_id=str(base + 2 * AUDIT_CATCHUP_LIMIT + 50),
+            action="bot_add",
+            target_id="888000000000000003",
+            created_at=clock.utc,
+        )
+        backlog[2 * AUDIT_CATCHUP_LIMIT + 50] = late_bot
+        guild.audit_log = backlog
+        backend.guilds[SERVER_ID] = guild
+
+        with Store(tmp_path / "w.db") as store:
+            store.set_audit_cursor(SERVER_ID, str(base - 1), clock.utc)
+            emitted: list[Alert] = []
+            rt = WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            rt.mark_catchup_pending()
+            await rt.run_audit_catchup(SERVER_ID)
+            assert emitted == []
+            page_end = backlog[2 * AUDIT_CATCHUP_LIMIT - 1].entry_id
+            assert store.get_audit_cursor(SERVER_ID) == page_end
+
+            live = AuditEntry(
+                entry_id=str(base + 5000), action="other", target_id="", created_at=clock.utc
+            )
+            await rt.handle_audit_log_entry(SERVER_ID, live)
+            assert store.get_audit_cursor(SERVER_ID) == page_end
+
+            await rt.run_poll()
+            assert len(emitted) == 1
+            assert any(late_bot.target_id in line for line in emitted[0].lines)
+            assert store.get_audit_cursor(SERVER_ID) == live.entry_id
+
+    asyncio.run(_run())
+
+
+def test_catchup_error_in_one_server_spares_others_and_heartbeat(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A catch-up failure in one server must not stop the other servers or the heartbeat.
+
+    The failing server keeps its cursor and retries each poll, warning once per outage.
+    """
+    caplog.set_level("DEBUG", logger="community_watcher")
+    other_id = "222000000000000002"
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        failing = _make_guild()
+        healthy = _make_guild()
+        healthy.guild_id = other_id
+        bad_entry = AuditEntry(
+            entry_id="600000000000000010",
+            action="bot_add",
+            target_id="888000000000000001",
+            created_at=clock.utc,
+        )
+        good_entry = AuditEntry(
+            entry_id="600000000000000020",
+            action="bot_add",
+            target_id="888000000000000002",
+            created_at=clock.utc,
+        )
+        failing.audit_log = [bad_entry]
+        healthy.audit_log = [good_entry]
+        backend.guilds[SERVER_ID] = failing
+        backend.guilds[other_id] = healthy
+        base_cfg = _make_config(channel_watch=False)
+        cfg = replace(
+            base_cfg, servers=(*base_cfg.servers, replace(base_cfg.servers[0], id=other_id))
+        )
+        heartbeats: list[None] = []
+
+        async def _heartbeat() -> None:
+            heartbeats.append(None)
+
+        with Store(tmp_path / "w.db") as store:
+            start = "600000000000000001"
+            store.set_audit_cursor(SERVER_ID, start, clock.utc)
+            store.set_audit_cursor(other_id, start, clock.utc)
+            emitted: list[Alert] = []
+            rt = WatcherRuntime(
+                config=cfg,
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+                on_poll_complete=_heartbeat,
+            )
+            handle = rt.handle_audit_log_entry
+            broken = True
+
+            async def _handle(server_id: str, entry: AuditEntry, *, catchup: bool = False) -> None:
+                if broken and server_id == SERVER_ID:
+                    raise RuntimeError("simulated failure")
+                await handle(server_id, entry, catchup=catchup)
+
+            cast(Any, rt).handle_audit_log_entry = _handle
+            rt.mark_catchup_pending()
+
+            await rt.run_poll()
+            await rt.run_poll()
+            assert len(heartbeats) == 2
+            assert len(emitted) == 1
+            assert any(good_entry.target_id in line for line in emitted[0].lines)
+            assert store.get_audit_cursor(SERVER_ID) == start
+            assert store.get_audit_cursor(other_id) == good_entry.entry_id
+            failed = [r for r in caplog.records if r.getMessage().startswith("audit_catchup_")]
+            msg = f"audit_catchup_failed server={SERVER_ID} error=RuntimeError attempt="
+            assert [(r.levelname, r.getMessage()) for r in failed] == [
+                ("WARNING", msg + "1"),
+                ("DEBUG", msg + "2"),
+            ]
+
+            broken = False
+            await rt.run_poll()
+            assert len(heartbeats) == 3
+            assert len(emitted) == 2
+            assert any(bad_entry.target_id in line for line in emitted[1].lines)
+            assert store.get_audit_cursor(SERVER_ID) == bad_entry.entry_id
+            assert any(
+                r.levelname == "INFO"
+                and r.getMessage() == f"audit_catchup_recovered server={SERVER_ID} failures=2"
+                for r in caplog.records
+            )
+
+    asyncio.run(_run())
+
+
+def test_failed_live_audit_entry_is_retried_by_catchup(tmp_path: Path) -> None:
+    """A later live entry must not save the cursor past an earlier one that failed.
+
+    The next poll's catch-up reads the failed entry again and alerts.
+    """
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        guild = _make_guild()
+        failed = AuditEntry(
+            entry_id="600000000000000010",
+            action="bot_add",
+            target_id="888000000000000001",
+            created_at=clock.utc,
+        )
+        later = AuditEntry(
+            entry_id="600000000000000020", action="other", target_id="", created_at=clock.utc
+        )
+        guild.audit_log = [failed, later]
+        backend.guilds[SERVER_ID] = guild
+        emitted: list[Alert] = []
+        broken = True
+
+        def _enqueue(alert: Alert) -> None:
+            if broken:
+                raise RuntimeError("simulated failure")
+            emitted.append(alert)
+
+        with Store(tmp_path / "w.db") as store:
+            start = "600000000000000001"
+            store.set_audit_cursor(SERVER_ID, start, clock.utc)
+            rt = WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=_enqueue,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            with pytest.raises(RuntimeError):
+                await rt.handle_audit_log_entry(SERVER_ID, failed)
+            await rt.handle_audit_log_entry(SERVER_ID, later)
+            assert store.get_audit_cursor(SERVER_ID) == start
+
+            broken = False
+            await rt.run_poll()
+            assert len(emitted) == 1
+            assert any(failed.target_id in line for line in emitted[0].lines)
+            assert store.get_audit_cursor(SERVER_ID) == later.entry_id
+
+    asyncio.run(_run())
+
+
 def test_owner_lookup_trusts_only_accepted_team_members(tmp_path: Path) -> None:
     """A user invited to the application's team who hasn't accepted is not a member yet."""
 
@@ -2268,5 +2542,594 @@ def test_owner_lookup_trusts_only_accepted_team_members(tmp_path: Path) -> None:
             assert client.operator_ids == frozenset({OPERATOR_ID, str(team_owner_id)})
             assert not client.is_trusted_guild("666666666666666666", str(invitee_id))
             await client.close()
+
+    asyncio.run(_run())
+
+
+def test_catchup_moves_past_an_entry_that_always_fails_after_alerting(tmp_path: Path) -> None:
+    """One entry that fails every time must not hold back the newer entries forever.
+
+    After AUDIT_ENTRY_MAX_ATTEMPTS it is reported once (ID and action only) and skipped.
+    """
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        guild = _make_guild()
+        poison = AuditEntry(
+            entry_id="600000000000000010",
+            action="bot_add",
+            target_id="888000000000000001",
+            created_at=clock.utc,
+        )
+        newer = AuditEntry(
+            entry_id="600000000000000020",
+            action="bot_add",
+            target_id="888000000000000002",
+            created_at=clock.utc,
+        )
+        guild.audit_log = [poison, newer]
+        backend.guilds[SERVER_ID] = guild
+
+        with Store(tmp_path / "w.db") as store:
+            start = "600000000000000001"
+            store.set_audit_cursor(SERVER_ID, start, clock.utc)
+            emitted: list[Alert] = []
+            rt = WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            grade = cast(Any, rt)._grade_and_alert_bot_added
+
+            async def _grade(server_id: str, entry: AuditEntry, **kwargs: Any) -> None:
+                if entry.entry_id == poison.entry_id:
+                    raise RuntimeError("simulated failure")
+                await grade(server_id, entry, **kwargs)
+
+            cast(Any, rt)._grade_and_alert_bot_added = _grade
+            rt.mark_catchup_pending()
+
+            for _ in range(AUDIT_ENTRY_MAX_ATTEMPTS - 1):
+                await rt.run_poll()
+            assert emitted == []
+            assert store.get_audit_cursor(SERVER_ID) == start
+
+            await rt.run_poll()
+            assert len(emitted) == 2
+            gave_up, found = emitted
+            assert gave_up.severity is Severity.HIGH
+            assert "could not be processed" in gave_up.title
+            text = "\n".join(gave_up.lines)
+            assert poison.entry_id in text
+            assert "bot_add" in text
+            assert poison.target_id not in text
+            assert any(newer.target_id in line for line in found.lines)
+            assert store.get_audit_cursor(SERVER_ID) == newer.entry_id
+
+            await rt.run_poll()
+            assert len(emitted) == 2
+
+    asyncio.run(_run())
+
+
+def test_live_entry_failing_during_catchup_is_still_retried(tmp_path: Path) -> None:
+    """A live entry that fails while catch-up is running must not be left behind.
+
+    Catch-up skips it as in flight; entries it handles afterwards must not save the cursor
+    past it, and the run must stay pending so the next poll reads it again.
+    """
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        guild = _make_guild()
+        base = 600000000000000000
+        failing = AuditEntry(
+            entry_id=str(base + 10),
+            action="bot_add",
+            target_id="888000000000000001",
+            created_at=clock.utc,
+        )
+        between = AuditEntry(
+            entry_id=str(base + 11), action="other", target_id="", created_at=clock.utc
+        )
+        after = AuditEntry(
+            entry_id=str(base + 12),
+            action="bot_add",
+            target_id="888000000000000002",
+            created_at=clock.utc,
+        )
+        guild.audit_log = [failing, between, after]
+        backend.guilds[SERVER_ID] = guild
+
+        with Store(tmp_path / "w.db") as store:
+            start = str(base + 1)
+            store.set_audit_cursor(SERVER_ID, start, clock.utc)
+            emitted: list[Alert] = []
+            rt = WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            grade = cast(Any, rt)._grade_and_alert_bot_added
+            fail_now = asyncio.Event()
+
+            async def _grade(
+                server_id: str, entry: AuditEntry, *, settle: bool, catchup: bool
+            ) -> None:
+                if entry.entry_id == failing.entry_id and not catchup:
+                    await fail_now.wait()
+                    raise RuntimeError("simulated failure")
+                if entry.entry_id == after.entry_id:
+                    # The live entry fails while catch-up is in the middle of a later one.
+                    fail_now.set()
+                    for _ in range(3):
+                        await asyncio.sleep(0)
+                await grade(server_id, entry, settle=settle, catchup=catchup)
+
+            cast(Any, rt)._grade_and_alert_bot_added = _grade
+            rt.mark_catchup_pending()
+            live = asyncio.create_task(rt.handle_audit_log_entry(SERVER_ID, failing))
+            await asyncio.sleep(0)
+
+            await rt.run_audit_catchup(SERVER_ID)
+            with pytest.raises(RuntimeError):
+                await live
+            assert len(emitted) == 1
+            assert int(store.get_audit_cursor(SERVER_ID) or 0) < int(failing.entry_id)
+
+            await rt.run_poll()
+            assert len(emitted) == 2
+            assert any(failing.target_id in line for line in emitted[1].lines)
+            assert store.get_audit_cursor(SERVER_ID) == after.entry_id
+
+            await rt.run_poll()
+            assert len(emitted) == 2
+
+    asyncio.run(_run())
+
+
+def test_failing_catchup_is_listed_and_alerted_once_then_recovery_once(tmp_path: Path) -> None:
+    """A server whose catch-up keeps failing shows in health with its ID and start time.
+
+    One alert once it has failed for AUDIT_CATCHUP_FAILING_ALERT_AFTER, one on recovery.
+    """
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        backend.guilds[SERVER_ID] = _make_guild()
+
+        with Store(tmp_path / "w.db") as store:
+            store.set_audit_cursor(SERVER_ID, "600000000000000001", clock.utc)
+            emitted: list[Alert] = []
+            rt = WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            fetch = backend.fetch_audit_logs
+            broken = True
+
+            async def _fetch(server_id: str, **kwargs: Any) -> list[AuditEntry]:
+                if broken:
+                    raise RuntimeError("simulated failure")
+                return await fetch(server_id, **kwargs)
+
+            cast(Any, backend).fetch_audit_logs = _fetch
+            rt.mark_catchup_pending()
+            assert rt.catchup_failing() == ()
+
+            since = clock.utc
+            await rt.run_poll()
+            assert rt.catchup_failing() == ((SERVER_ID, since),)
+            threshold = AUDIT_CATCHUP_FAILING_ALERT_AFTER.total_seconds()
+            clock.advance(threshold - 1)
+            await rt.run_poll()
+            assert emitted == []
+
+            clock.advance(1)
+            await rt.run_poll()
+            clock.advance(600)
+            await rt.run_poll()
+            assert rt.catchup_failing() == ((SERVER_ID, since),)
+            assert len(emitted) == 1
+            failing = emitted[0]
+            assert not failing.is_resolved
+            assert failing.bypass_min_severity
+            assert "catch-up failing" in failing.title
+            assert any(SERVER_ID in line for line in failing.lines)
+            assert "Test Server" not in failing.title + "".join(failing.lines)
+
+            broken = False
+            await rt.run_poll()
+            await rt.run_poll()
+            assert rt.catchup_failing() == ()
+            assert len(emitted) == 2
+            assert emitted[1].is_resolved
+            assert any(SERVER_ID in line for line in emitted[1].lines)
+
+    asyncio.run(_run())
+
+
+def test_short_catchup_failure_is_listed_but_not_alerted(tmp_path: Path) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        guild = _make_guild()
+        backend.guilds[SERVER_ID] = guild
+
+        with Store(tmp_path / "w.db") as store:
+            store.set_audit_cursor(SERVER_ID, "600000000000000001", clock.utc)
+            emitted: list[Alert] = []
+            rt = WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            rt.mark_catchup_pending()
+            guild.available = False
+            await rt.run_audit_catchup(SERVER_ID)
+            assert len(rt.catchup_failing()) == 1
+            guild.available = True
+            clock.advance(120)
+            await rt.run_poll()
+            assert rt.catchup_failing() == ()
+            assert emitted == []
+
+    asyncio.run(_run())
+
+
+def test_first_cursor_comes_from_discord_ids_not_the_local_clock(tmp_path: Path) -> None:
+    """With the host clock ahead, a first cursor built from it sits past real entries.
+
+    A bot added before real time reaches that cursor would then never be read by catch-up.
+    """
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        real_now = clock.utc
+        clock.utc = real_now + dt.timedelta(hours=1)  # host clock runs an hour ahead
+        backend = FakeDiscordBackend()
+        guild = _make_guild()
+        old = AuditEntry(
+            entry_id=utc_to_snowflake(real_now - dt.timedelta(hours=2)),
+            action="other",
+            target_id="",
+            created_at=real_now - dt.timedelta(hours=2),
+        )
+        guild.audit_log = [old]
+        backend.guilds[SERVER_ID] = guild
+        empty = _make_guild()
+        empty.guild_id = "222000000000000002"
+        backend.guilds[empty.guild_id] = empty
+        base_cfg = _make_config(channel_watch=False)
+        cfg = replace(
+            base_cfg,
+            servers=(*base_cfg.servers, replace(base_cfg.servers[0], id=empty.guild_id)),
+        )
+
+        with Store(tmp_path / "w.db") as store:
+            emitted: list[Alert] = []
+            rt = WatcherRuntime(
+                config=cfg,
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            rt.mark_catchup_pending()
+            await rt.run_poll()
+            assert emitted == []
+            assert store.get_audit_cursor(SERVER_ID) == old.entry_id
+            # An empty log has no entry ID to start from: the server's own ID is older than any.
+            assert store.get_audit_cursor(empty.guild_id) == empty.guild_id
+
+            # Added 5 real minutes later while the watcher is disconnected.
+            added_id = int(utc_to_snowflake(real_now + dt.timedelta(minutes=5)))
+            for n, g in enumerate((guild, empty)):
+                g.audit_log.append(
+                    AuditEntry(
+                        entry_id=str(added_id + n),
+                        action="bot_add",
+                        target_id="888000000000000003",
+                        created_at=real_now + dt.timedelta(minutes=5),
+                    )
+                )
+            rt.mark_catchup_pending()
+            await rt.run_poll()
+            assert len(emitted) == 2
+            assert all("888000000000000003" in "".join(a.lines) for a in emitted)
+
+    asyncio.run(_run())
+
+
+def test_first_start_lookback_does_not_slide_while_catchup_keeps_failing(tmp_path: Path) -> None:
+    """A first catch-up that fails for a while must still read the same 10 minutes.
+
+    The window was measured back from each retry, so a bot added 5 minutes before the first
+    attempt fell out of it once catch-up had failed for 6 minutes, and was never reported.
+    """
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        guild = _make_guild()
+        added = AuditEntry(
+            entry_id=utc_to_snowflake(clock.utc - dt.timedelta(minutes=5)),
+            action="bot_add",
+            target_id="888000000000000004",
+            created_at=clock.utc - dt.timedelta(minutes=5),
+        )
+        guild.audit_log = [added]
+        backend.guilds[SERVER_ID] = guild
+
+        with Store(tmp_path / "w.db") as store:
+            emitted: list[Alert] = []
+            rt = WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            fetch = backend.fetch_audit_logs
+            broken = True
+
+            async def _fetch(server_id: str, **kwargs: Any) -> list[AuditEntry]:
+                if broken:
+                    raise RuntimeError("simulated failure")
+                return await fetch(server_id, **kwargs)
+
+            cast(Any, backend).fetch_audit_logs = _fetch
+            rt.mark_catchup_pending()
+            for _ in range(3):
+                await rt.run_poll()
+                clock.advance(120)
+            assert store.get_audit_cursor(SERVER_ID) is None
+
+            broken = False
+            await rt.run_poll()
+            assert len(emitted) == 1
+            assert any(added.target_id in line for line in emitted[0].lines)
+            assert store.get_audit_cursor(SERVER_ID) == added.entry_id
+
+    asyncio.run(_run())
+
+
+def test_live_entry_failing_during_last_read_of_first_catchup_is_retried(tmp_path: Path) -> None:
+    """A live entry that fails during the last read of a first catch-up must stay pending.
+
+    The run finished as healthy and cleared the pending flag the failure had just set, so
+    nothing retried the entry and the cursor stayed held before it.
+    """
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        guild = _make_guild()
+        backend.guilds[SERVER_ID] = guild
+        added = AuditEntry(
+            entry_id=utc_to_snowflake(clock.utc),
+            action="bot_add",
+            target_id="888000000000000005",
+            created_at=clock.utc,
+        )
+
+        with Store(tmp_path / "w.db") as store:
+            emitted: list[Alert] = []
+            rt = WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            grade = cast(Any, rt)._grade_and_alert_bot_added
+            fail_live = True
+
+            async def _grade(server_id: str, entry: AuditEntry, **kwargs: Any) -> None:
+                if fail_live and not kwargs["catchup"]:
+                    raise RuntimeError("simulated failure")
+                await grade(server_id, entry, **kwargs)
+
+            cast(Any, rt)._grade_and_alert_bot_added = _grade
+            fetch = backend.fetch_audit_logs
+
+            async def _fetch(server_id: str, **kwargs: Any) -> list[AuditEntry]:
+                entries = await fetch(server_id, **kwargs)
+                if kwargs.get("after_time") is not None:
+                    # The last read: right after it a bot is added and its live entry fails.
+                    guild.audit_log.append(added)
+                    with pytest.raises(RuntimeError):
+                        await rt.handle_audit_log_entry(SERVER_ID, added)
+                return entries
+
+            cast(Any, backend).fetch_audit_logs = _fetch
+            rt.mark_catchup_pending()
+            await rt.run_poll()
+            assert emitted == []
+
+            await rt.run_poll()
+            assert len(emitted) == 1
+            assert any(added.target_id in line for line in emitted[0].lines)
+            assert store.get_audit_cursor(SERVER_ID) == added.entry_id
+
+    asyncio.run(_run())
+
+
+def test_entry_failing_again_live_during_its_retry_run_is_not_dropped(tmp_path: Path) -> None:
+    """A failed entry that catch-up could not retry because its live event was being handled.
+
+    The run passed it as in flight, the live handling failed too, and the run then dropped
+    it as "not seen again" and saved the cursor past it.
+    """
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        guild = _make_guild()
+        base = 600000000000000000
+        failing = AuditEntry(
+            entry_id=str(base + 10),
+            action="bot_add",
+            target_id="888000000000000001",
+            created_at=clock.utc,
+        )
+        after = AuditEntry(
+            entry_id=str(base + 12),
+            action="bot_add",
+            target_id="888000000000000002",
+            created_at=clock.utc,
+        )
+        guild.audit_log = [failing, after]
+        backend.guilds[SERVER_ID] = guild
+
+        with Store(tmp_path / "w.db") as store:
+            store.set_audit_cursor(SERVER_ID, str(base + 1), clock.utc)
+            emitted: list[Alert] = []
+            rt = WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            grade = cast(Any, rt)._grade_and_alert_bot_added
+            fail_now = asyncio.Event()
+            failures_left = 2
+
+            async def _grade(
+                server_id: str, entry: AuditEntry, *, settle: bool, catchup: bool
+            ) -> None:
+                nonlocal failures_left
+                if entry.entry_id == failing.entry_id and failures_left:
+                    if not catchup:
+                        await fail_now.wait()
+                    failures_left -= 1
+                    raise RuntimeError("simulated failure")
+                if entry.entry_id == after.entry_id:
+                    # The live handling fails while catch-up is in the middle of a later entry.
+                    fail_now.set()
+                    for _ in range(3):
+                        await asyncio.sleep(0)
+                await grade(server_id, entry, settle=settle, catchup=catchup)
+
+            cast(Any, rt)._grade_and_alert_bot_added = _grade
+            rt.mark_catchup_pending()
+            await rt.run_poll()  # catch-up reads the entry before its live event; it fails
+            assert emitted == []
+
+            live = asyncio.create_task(rt.handle_audit_log_entry(SERVER_ID, failing))
+            await asyncio.sleep(0)
+            await rt.run_poll()
+            with pytest.raises(RuntimeError):
+                await live
+            assert len(emitted) == 1
+            assert int(store.get_audit_cursor(SERVER_ID) or 0) < int(failing.entry_id)
+
+            await rt.run_poll()
+            assert len(emitted) == 2
+            assert any(failing.target_id in line for line in emitted[1].lines)
+            assert store.get_audit_cursor(SERVER_ID) == after.entry_id
+
+    asyncio.run(_run())
+
+
+def test_live_entry_still_being_completed_holds_the_cursor(tmp_path: Path) -> None:
+    """A live integration_delete is first completed over REST, which takes a moment.
+
+    A newer live entry handled in that moment must not save the cursor past it: after a
+    restart or a failure, catch-up would start after the removal and never report it.
+    """
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        backend.guilds[SERVER_ID] = _make_guild()
+        base = 600000000000000000
+        raw_removal = SimpleNamespace(
+            id=base + 10,
+            action=discord.AuditLogAction.integration_delete,
+            target=None,
+            user=None,
+            user_id=None,
+            before=SimpleNamespace(),
+            guild=SimpleNamespace(id=int(SERVER_ID)),
+            created_at=clock.utc,
+        )
+        newer = AuditEntry(
+            entry_id=str(base + 11), action="other", target_id="", created_at=clock.utc
+        )
+
+        with Store(tmp_path / "w.db") as store:
+            start = str(base + 1)
+            store.set_audit_cursor(SERVER_ID, start, clock.utc)
+            emitted: list[Alert] = []
+            rt = WatcherRuntime(
+                config=_make_config(channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            client = DiscordPyClient(config=_make_config(channel_watch=False))
+            client.runtime = rt
+            rest_done = asyncio.Event()
+
+            async def _fetch(server_id: str, **kwargs: Any) -> list[AuditEntry]:
+                assert kwargs["actions"] == ("integration_delete",)
+                await rest_done.wait()
+                return [
+                    AuditEntry(
+                        entry_id=str(base + 10),
+                        action="integration_delete",
+                        target_id="",
+                        account_id=WICK_ID,
+                        created_at=clock.utc,
+                    )
+                ]
+
+            cast(Any, client).fetch_audit_logs = _fetch
+            try:
+                live = asyncio.create_task(client.on_audit_log_entry_create(cast(Any, raw_removal)))
+                await asyncio.sleep(0)
+                await rt.handle_audit_log_entry(SERVER_ID, newer)
+                assert store.get_audit_cursor(SERVER_ID) == start
+
+                rest_done.set()
+                await live
+                assert len(emitted) == 1
+                assert "Wick" in emitted[0].title + "".join(emitted[0].lines)
+                assert store.get_audit_cursor(SERVER_ID) == newer.entry_id
+            finally:
+                await client.close()
 
     asyncio.run(_run())

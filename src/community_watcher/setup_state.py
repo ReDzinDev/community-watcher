@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 from collections.abc import Collection, Mapping, Sequence
@@ -1033,6 +1034,7 @@ class SetupController:
         *,
         guild_name: str,
         watched_channel_count: int,
+        catchup_failing: Sequence[tuple[str, dt.datetime]] = (),
     ) -> str:
         """Render a concise, secret-free status overview for `/setup status`."""
         cfg = self.current_config()
@@ -1044,7 +1046,20 @@ class SetupController:
             watched_channel_count=watched_channel_count,
             yaml_mode=False,
             telegram_token_present=tg_tok_set,
+            catchup_failing=catchup_failing,
         )
+
+
+def _format_catchup_health(catchup_failing: Sequence[tuple[str, dt.datetime]]) -> str:
+    """One status line: servers (IDs only) whose audit-log catch-up is failing, and since when."""
+    if not catchup_failing:
+        return "Audit-log catch-up: ok"
+    shown = ", ".join(
+        f"`{sid}` since {since.astimezone(dt.UTC):%Y-%m-%d %H:%M} UTC"
+        for sid, since in catchup_failing[:5]
+    )
+    more = f" (+{len(catchup_failing) - 5} more)" if len(catchup_failing) > 5 else ""
+    return f"Audit-log catch-up: **failing in {len(catchup_failing)} server(s)**: {shown}{more}"
 
 
 def format_config_status_summary(
@@ -1055,6 +1070,7 @@ def format_config_status_summary(
     watched_channel_count: int,
     yaml_mode: bool = False,
     telegram_token_present: bool = False,
+    catchup_failing: Sequence[tuple[str, dt.datetime]] = (),
 ) -> str:
     """Render a secret-free status overview from any `AppConfig` (Zero-YAML or YAML mode)."""
     m = cfg.modules
@@ -1064,6 +1080,7 @@ def format_config_status_summary(
     lines: list[str] = [
         f"**community-watcher setup — {_sanitize_label(guild_name)}** (`{server_id}`)",
         f"Mode: `{mode_label}`",
+        _format_catchup_health(catchup_failing),
         "",
         "**Modules**",
         (

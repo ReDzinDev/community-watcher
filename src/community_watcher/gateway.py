@@ -62,7 +62,7 @@ from community_watcher.setup_state import (
     format_config_status_summary,
     is_server_owner,
 )
-from community_watcher.store import Store
+from community_watcher.store import Store, format_utc, parse_utc
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +71,11 @@ DISCORD_STATUS_URL = "https://discordstatus.com"
 POLL_INTERVAL_SECONDS = 120.0
 STARTUP_POLL_GRACE_SECONDS = 15.0
 AUDIT_CATCHUP_LIMIT = 500
+AUDIT_CATCHUP_MAX_PAGES = 10
+AUDIT_ENTRY_MAX_ATTEMPTS = 3
+AUDIT_CATCHUP_FAILING_ALERT_AFTER = dt.timedelta(minutes=10)
 AUDIT_FIRST_START_LOOKBACK = dt.timedelta(minutes=10)
+AUDIT_FIRST_CURSOR_READ_LIMIT = 100
 AUDIT_REMOVAL_SEARCH_LIMIT = 50
 BOT_ADD_SETTLE_SECONDS = 5.0
 TEST_ALERTS_COOLDOWN_SECONDS = 60.0
@@ -87,6 +91,7 @@ UNUSUAL_SENDER_NOTE = (
 )
 
 _REMOVAL_ACTIONS = ("kick", "ban", "integration_delete")
+_FIRST_START_META_PREFIX = "audit_first_start:"
 
 
 class PresenceState(Enum):
@@ -431,9 +436,15 @@ class WatcherRuntime:
         self._audit_locks: dict[str, asyncio.Lock] = {}
         self._seen_audit_ids: dict[str, None] = {}
         self._inflight_audit_ids: dict[str, set[int]] = {}
+        self._failed_audit_ids: dict[str, set[int]] = {}
         self._deferred_audit_cursor: dict[str, tuple[int, dt.datetime]] = {}
         self._catchup_active: set[str] = set()
         self._catchup_pending: set[str] = set()
+        self._catchup_marks: dict[str, int] = {}
+        self._catchup_failures: dict[str, int] = {}
+        self._catchup_failing_since: dict[str, dt.datetime] = {}
+        self._catchup_failing_alerted: set[str] = set()
+        self._catchup_entry_failures: dict[str, tuple[str, int]] = {}
         self._live_watcher_removed_gen: dict[str, int] = {}
         self._live_bot_removed_gen: dict[tuple[str, str], int] = {}
         self._poll_task: asyncio.Task[None] | None = None
@@ -518,6 +529,77 @@ class WatcherRuntime:
         for sid in targets:
             if sid in self._servers_by_id:
                 self._catchup_pending.add(sid)
+                self._catchup_marks[sid] = self._catchup_marks.get(sid, 0) + 1
+                if self._store.get_audit_cursor(sid) is None:
+                    self._first_start_lookback(sid)
+
+    def _first_start_lookback(self, server_id: str) -> dt.datetime:
+        """Start of a server's first catch-up: 10 minutes before it was first marked pending.
+
+        Kept in the store until its first cursor is saved, so it stays put however long the
+        first catch-up can't run (not connected, Discord errors, no permission) and across
+        restarts. Measured from each attempt or each start it slides past unread entries.
+        """
+        key = _FIRST_START_META_PREFIX + server_id
+        saved = self._store.get_meta(key)
+        if saved:
+            return parse_utc(saved)
+        lookback_from = self._utc_clock() - AUDIT_FIRST_START_LOOKBACK
+        self._store.set_meta(key, format_utc(lookback_from))
+        return lookback_from
+
+    def catchup_failing(self) -> tuple[tuple[str, dt.datetime], ...]:
+        """Servers whose audit-log catch-up is failing, with the time of the first failure."""
+        return tuple(
+            sorted(
+                (sid, since)
+                for sid, since in self._catchup_failing_since.items()
+                if sid in self._servers_by_id
+            )
+        )
+
+    def _note_catchup_result(self, server_id: str, *, ok: bool) -> None:
+        """Track a catch-up outage: one alert once it has lasted, one when it is over."""
+        utc_now = self._utc_clock()
+        if ok:
+            since = self._catchup_failing_since.pop(server_id, None)
+            if since is None or server_id not in self._catchup_failing_alerted:
+                return
+            self._catchup_failing_alerted.discard(server_id)
+            alert = Alert(
+                severity=Severity.MEDIUM,
+                title="Audit-log catch-up recovered",
+                lines=(f"Server ID: {server_id}", f"Was failing since {since:%Y-%m-%d %H:%M} UTC."),
+                is_resolved=True,
+                bypass_min_severity=True,
+            )
+        else:
+            since = self._catchup_failing_since.setdefault(server_id, utc_now)
+            if (
+                server_id in self._catchup_failing_alerted
+                or utc_now - since < AUDIT_CATCHUP_FAILING_ALERT_AFTER
+            ):
+                return
+            alert = Alert(
+                severity=Severity.MEDIUM,
+                title="Audit-log catch-up failing",
+                lines=(
+                    f"Server ID: {server_id}",
+                    f"Failing since {since:%Y-%m-%d %H:%M} UTC; retried every poll.",
+                    "Bots added or removed while the watcher was disconnected may go unreported.",
+                ),
+                bypass_min_severity=True,
+            )
+        try:
+            self._enqueue_alert(alert)
+        except Exception as exc:
+            # Never let the health alert break the poll; a failing one is tried again.
+            logger.error(
+                "audit_catchup_health_alert server=%s error=%s", server_id, type(exc).__name__
+            )
+            return
+        if not ok:
+            self._catchup_failing_alerted.add(server_id)
 
     def _audit_lock_for(self, server_id: str) -> asyncio.Lock:
         lock = self._audit_locks.get(server_id)
@@ -1006,6 +1088,16 @@ class WatcherRuntime:
         current = self._store.get_audit_cursor(server_id)
         if current is None or entry_id > int(current):
             self._store.set_audit_cursor(server_id, str(entry_id), utc_now)
+        if current is None:
+            # A server removed and added again later starts a new first-start window.
+            self._store.set_meta(_FIRST_START_META_PREFIX + server_id, "")
+
+    def _min_unfinished_audit_id(self, server_id: str) -> int | None:
+        """Lowest entry still being handled or failed and not yet retried by catch-up."""
+        unfinished = self._inflight_audit_ids.get(server_id, set()) | self._failed_audit_ids.get(
+            server_id, set()
+        )
+        return min(unfinished) if unfinished else None
 
     def _flush_deferred_audit_cursor(self, server_id: str) -> None:
         if server_id in self._catchup_active or server_id in self._catchup_pending:
@@ -1014,8 +1106,8 @@ class WatcherRuntime:
         if deferred is None:
             return
         high_id, high_ts = deferred
-        inflight = self._inflight_audit_ids.get(server_id)
-        if inflight and high_id >= min(inflight):
+        min_unfinished = self._min_unfinished_audit_id(server_id)
+        if min_unfinished is not None and high_id >= min_unfinished:
             return
         self._persist_audit_cursor_if_newer(server_id, high_id, high_ts)
         del self._deferred_audit_cursor[server_id]
@@ -1029,8 +1121,7 @@ class WatcherRuntime:
         from_catchup: bool = False,
     ) -> None:
         eid = int(entry_id)
-        inflight = self._inflight_audit_ids.get(server_id)
-        min_inflight = min(inflight) if inflight else None
+        min_inflight = self._min_unfinished_audit_id(server_id)
 
         prev = self._deferred_audit_cursor.get(server_id)
         if from_catchup:
@@ -1051,9 +1142,18 @@ class WatcherRuntime:
         self._flush_deferred_audit_cursor(server_id)
 
     async def handle_audit_log_entry(
-        self, server_id: str, entry: AuditEntry, *, catchup: bool = False
+        self,
+        server_id: str,
+        entry: AuditEntry,
+        *,
+        catchup: bool = False,
+        enrich: Callable[[AuditEntry], Awaitable[AuditEntry]] | None = None,
     ) -> None:
-        """Process a live or catch-up audit-log entry for a watched server."""
+        """Process a live or catch-up audit-log entry for a watched server.
+
+        `enrich` completes a live entry over REST. It runs here, with the entry already in
+        flight, so a newer entry handled meanwhile cannot save the cursor past this one.
+        """
         srv = self._servers_by_id.get(server_id)
         if srv is None:
             return
@@ -1065,6 +1165,8 @@ class WatcherRuntime:
         inflight.add(eid)
         completed = False
         try:
+            if enrich is not None:
+                entry = await enrich(entry)
             now = self._mono_clock()
             utc_now = self._utc_clock()
 
@@ -1110,6 +1212,7 @@ class WatcherRuntime:
             if not inflight:
                 self._inflight_audit_ids.pop(server_id, None)
             if completed:
+                self._forget_failed_audit_id(server_id, eid)
                 self._advance_audit_cursor(
                     server_id,
                     entry.entry_id,
@@ -1117,11 +1220,56 @@ class WatcherRuntime:
                     from_catchup=catchup,
                 )
             else:
-                # Never flush higher deferred live entries past a cancelled/failed entry.
+                # Hold the cursor before a cancelled/failed entry, even against a catch-up
+                # already running, until the next poll's catch-up retries it.
                 self._seen_audit_ids.pop(entry.entry_id, None)
-                deferred = self._deferred_audit_cursor.get(server_id)
-                if deferred is not None and deferred[0] >= eid:
-                    del self._deferred_audit_cursor[server_id]
+                saved = self._store.get_audit_cursor(server_id)
+                if saved is None or eid > int(saved):
+                    # At or before the cursor it is a late copy of an entry already dealt
+                    # with: catch-up never reads it again, so it would hold the cursor
+                    # for good if the run cannot reach the end of the log.
+                    self._failed_audit_ids.setdefault(server_id, set()).add(eid)
+                    self.mark_catchup_pending((server_id,))
+
+    def _forget_failed_audit_id(self, server_id: str, entry_id: int) -> None:
+        failed = self._failed_audit_ids.get(server_id)
+        if failed is not None:
+            failed.discard(entry_id)
+            if not failed:
+                del self._failed_audit_ids[server_id]
+
+    def _give_up_on_audit_entry(self, server_id: str, entry: AuditEntry) -> bool:
+        """Count a catch-up failure of `entry`; on the last attempt alert and move past it."""
+        last_id, attempts = self._catchup_entry_failures.get(server_id, ("", 0))
+        attempts = attempts + 1 if last_id == entry.entry_id else 1
+        if attempts < AUDIT_ENTRY_MAX_ATTEMPTS:
+            self._catchup_entry_failures[server_id] = (entry.entry_id, attempts)
+            return False
+        # One bad entry must not hold back every newer one. If the alert can't be queued
+        # this raises and the entry is tried again at the next poll.
+        self._enqueue_alert(
+            Alert(
+                severity=Severity.HIGH,
+                title=f"Audit-log entry could not be processed in {self._server_label(server_id)}",
+                lines=(
+                    f"Entry ID: {entry.entry_id}",
+                    f"Action: {entry.action}",
+                    f"Skipped after {attempts} failed attempts. Check the server's audit log.",
+                ),
+                bypass_min_severity=True,
+            )
+        )
+        logger.error(
+            "audit_entry_skipped server=%s entry=%s action=%s attempts=%d",
+            server_id,
+            entry.entry_id,
+            entry.action,
+            attempts,
+        )
+        self._catchup_entry_failures.pop(server_id, None)
+        self._forget_failed_audit_id(server_id, int(entry.entry_id))
+        self._advance_audit_cursor(server_id, entry.entry_id, self._utc_clock(), from_catchup=True)
+        return True
 
     async def run_audit_catchup(self, server_id: str) -> None:
         """Catch up all audit-log entries after cursor (or 10m back on first run), 500 a read."""
@@ -1135,54 +1283,105 @@ class WatcherRuntime:
             catchup_ok = False
             try:
                 utc_now = self._utc_clock()
+                marks = self._catchup_marks.get(server_id, 0)
                 cursor = self._store.get_audit_cursor(server_id)
+                retrying = set(self._failed_audit_ids.get(server_id, ()))
+                lookback_from = self._first_start_lookback(server_id) if cursor is None else None
+                seed: int | None = None
+                if cursor is None:
+                    # The first cursor when the lookback saves none. From Discord's own IDs,
+                    # never the local clock: a clock running ahead would put the cursor past
+                    # entries not yet written, and catch-up would skip them. Read before
+                    # the lookback, which then reads every later entry: read after it, the
+                    # cursor would sit past an entry written between the two reads.
+                    newest = await self._backend.fetch_audit_logs(
+                        server_id, limit=AUDIT_FIRST_CURSOR_READ_LIMIT
+                    )
+                    # An empty log: the server's ID is older than any entry it will ever have.
+                    seed = max((int(e.entry_id) for e in newest), default=int(server_id))
                 # Read page after page (oldest first) until a short page: a live entry
                 # handled after catch-up would save its cursor past any unread rest.
-                while True:
-                    try:
-                        if cursor is not None:
-                            entries = await self._backend.fetch_audit_logs(
-                                server_id, after_id=cursor, limit=AUDIT_CATCHUP_LIMIT
-                            )
-                        else:
-                            entries = await self._backend.fetch_audit_logs(
-                                server_id,
-                                after_time=utc_now - AUDIT_FIRST_START_LOOKBACK,
-                                limit=AUDIT_CATCHUP_LIMIT,
-                            )
-                    except Exception as exc:
-                        logger.warning(
-                            "audit_catchup server=%s error=%s", server_id, type(exc).__name__
+                # At most AUDIT_CATCHUP_MAX_PAGES a run; the rest waits for the next poll.
+                for _page in range(AUDIT_CATCHUP_MAX_PAGES):
+                    if cursor is not None:
+                        entries = await self._backend.fetch_audit_logs(
+                            server_id, after_id=cursor, limit=AUDIT_CATCHUP_LIMIT
                         )
-                        return
+                    else:
+                        entries = await self._backend.fetch_audit_logs(
+                            server_id,
+                            after_time=lookback_from,
+                            limit=AUDIT_CATCHUP_LIMIT,
+                        )
 
                     ordered = sorted(entries, key=lambda e: int(e.entry_id))
                     cursor_int = int(cursor) if cursor is not None else -1
                     for entry in ordered:
                         if int(entry.entry_id) <= cursor_int:
                             continue
-                        await self.handle_audit_log_entry(server_id, entry, catchup=True)
+                        retrying.discard(int(entry.entry_id))
+                        try:
+                            await self.handle_audit_log_entry(server_id, entry, catchup=True)
+                        except Exception:
+                            if not self._give_up_on_audit_entry(server_id, entry):
+                                raise
                     if (
                         len(entries) < AUDIT_CATCHUP_LIMIT
                         or int(ordered[-1].entry_id) <= cursor_int
                     ):
                         break
                     cursor = ordered[-1].entry_id
+                else:
+                    # Unread entries remain: stay pending so the next poll carries on.
+                    self._catchup_pending.add(server_id)
+                    return
+
+                # Read to the end: a failed entry not read again is gone from Discord's log.
+                # One that was read stays failed until its handling succeeds: this run may
+                # have passed it as in flight just before its live handling failed again.
+                for eid in retrying:
+                    self._forget_failed_audit_id(server_id, eid)
 
                 # Seed cursor on first start even if no entries were present in the 10-min lookback.
-                if self._store.get_audit_cursor(server_id) is None:
-                    self._advance_audit_cursor(
-                        server_id,
-                        utc_to_snowflake(utc_now),
-                        utc_now,
-                        from_catchup=True,
-                    )
+                if seed is not None and self._store.get_audit_cursor(server_id) is None:
+                    self._advance_audit_cursor(server_id, str(seed), utc_now, from_catchup=True)
+                # Checked last, with no await before the run ends: finishing as healthy would
+                # clear the pending flag a failure during a read above has just set.
+                if (
+                    server_id in self._failed_audit_ids
+                    or self._catchup_marks.get(server_id, 0) != marks
+                ):
+                    # A live entry failed during this run, maybe behind it, or a catch-up
+                    # was asked for after its reads began (a reconnect): entries it has not
+                    # read may have had no live event. Stay pending and read again.
+                    self._catchup_pending.add(server_id)
+                    return
                 catchup_ok = True
+            except Exception as exc:
+                # Keep the cursor before the failed entry and retry next poll; other servers
+                # and the heartbeat go on. Warn once per outage, retries at debug.
+                failures = self._catchup_failures.get(server_id, 0) + 1
+                self._catchup_failures[server_id] = failures
+                log = logger.warning if failures == 1 else logger.debug
+                log(
+                    "audit_catchup_failed server=%s error=%s attempt=%d",
+                    server_id,
+                    type(exc).__name__,
+                    failures,
+                )
+                self._catchup_pending.add(server_id)
+                self._note_catchup_result(server_id, ok=False)
             finally:
                 self._catchup_active.discard(server_id)
                 if catchup_ok:
                     self._catchup_pending.discard(server_id)
                     self._flush_deferred_audit_cursor(server_id)
+                    failures = self._catchup_failures.pop(server_id, 0)
+                    if failures:
+                        logger.info(
+                            "audit_catchup_recovered server=%s failures=%d", server_id, failures
+                        )
+                    self._note_catchup_result(server_id, ok=True)
 
     async def handle_guild_remove(self, server_id: str, *, server_name: str | None = None) -> None:
         """Handle live removal of the watcher from a configured server."""
@@ -1258,6 +1457,10 @@ class WatcherRuntime:
             is_owner=self_member.is_owner,
         )
         lost_audit_log = need_audit and not has_audit
+        if lost_audit_log:
+            # Discord sends no live audit events without the permission, and the next one
+            # after it returns would save the cursor past everything written meanwhile.
+            self.mark_catchup_pending((srv.id,))
         if need_audit and has_audit and srv.id in self._catchup_pending:
             await self.run_audit_catchup(srv.id)
 
@@ -1801,12 +2004,16 @@ class _SetupGroup(app_commands.Group):
             if self._client.runtime is not None
             else 0
         )
+        catchup_failing = (
+            self._client.runtime.catchup_failing() if self._client.runtime is not None else ()
+        )
         ctrl = self._client.setup_controller
         if ctrl is not None:
             text = ctrl.format_status_summary(
                 sid,
                 guild_name=guild.name,
                 watched_channel_count=ch_count,
+                catchup_failing=catchup_failing,
             )
             owner_id = str(guild.owner_id) if guild.owner_id is not None else ""
             view = _SetupStatusView(self._client, guild_id=guild.id, owner_id=owner_id)
@@ -1823,6 +2030,7 @@ class _SetupGroup(app_commands.Group):
                 guild_name=guild.name,
                 watched_channel_count=ch_count,
                 yaml_mode=True,
+                catchup_failing=catchup_failing,
             )
             await interaction.response.send_message(
                 text,
@@ -2659,13 +2867,16 @@ class DiscordPyClient(discord.Client):
         results: list[AuditEntry] = []
         action_filter = None if actions is None else set(actions)
         include_other = actions is None
+        bounded = after_arg is not discord.utils.MISSING
         async for raw_entry in guild.audit_logs(
-            limit=limit,
+            # discord.py counts entries with no action type against `limit` but skips them,
+            # so after a bound read until `limit` are kept: a short list means the end.
+            limit=None if bounded else limit,
             after=after_arg,
             action=action_arg,
             # Catch-up (an `after` bound) reads the oldest entries first, so a capped read
             # never skips entries between the cursor and the ones returned.
-            oldest_first=after_arg is not discord.utils.MISSING,
+            oldest_first=bounded,
         ):
             converted = convert_audit_entry(raw_entry, include_other=include_other)
             if converted is None:
@@ -2673,6 +2884,8 @@ class DiscordPyClient(discord.Client):
             if action_filter is not None and converted.action not in action_filter:
                 continue
             results.append(converted)
+            if len(results) >= limit:
+                break
         return results
 
     async def fetch_channel_history_first_read(
@@ -2841,29 +3054,29 @@ class DiscordPyClient(discord.Client):
         converted = convert_audit_entry(entry, include_other=True)
         if converted is None:
             return
-        # Live integration_delete omits Discord's REST integrations sideload; fetch via REST.
-        if (
-            converted.action == "integration_delete"
-            and converted.application_id is None
-            and converted.account_id is None
-        ):
-            try:
-                recent = await self.fetch_audit_logs(
-                    str(entry.guild.id),
-                    actions=("integration_delete",),
-                    limit=5,
-                )
-                for candidate in recent:
-                    if candidate.entry_id == converted.entry_id:
-                        converted = candidate
-                        break
-            except Exception as exc:
-                logger.warning(
-                    "integration_delete_enrich server=%s error=%s",
-                    entry.guild.id,
-                    type(exc).__name__,
-                )
-        await self.runtime.handle_audit_log_entry(str(entry.guild.id), converted)
+        server_id = str(entry.guild.id)
+
+        async def _enrich(live: AuditEntry) -> AuditEntry:
+            # Live integration_delete omits Discord's REST integrations sideload; fetch via REST.
+            if (
+                live.action != "integration_delete"
+                or live.application_id is not None
+                or live.account_id is not None
+            ):
+                return live
+            recent = await self.fetch_audit_logs(
+                server_id,
+                actions=("integration_delete",),
+                limit=5,
+            )
+            for candidate in recent:
+                if candidate.entry_id == live.entry_id:
+                    return candidate
+            # Without its details the entry matches no watched bot and would count as
+            # handled. Fail it instead (as a failed read does): catch-up reads it in full.
+            raise LookupError("integration_delete details not read")
+
+        await self.runtime.handle_audit_log_entry(server_id, converted, enrich=_enrich)
 
     async def on_message(self, message: discord.Message) -> None:
         if self.runtime is None or message.guild is None:
