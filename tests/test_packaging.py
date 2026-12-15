@@ -13,6 +13,7 @@ DOCKERFILE = REPO_ROOT / "Dockerfile"
 COMPOSE_FILE = REPO_ROOT / "docker-compose.yml"
 DOCKERIGNORE = REPO_ROOT / ".dockerignore"
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+PRESETS_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "presets.yml"
 DEPENDABOT = REPO_ROOT / ".github" / "dependabot.yml"
 
 _PINNED_FROM_RE = re.compile(r"^FROM\s+\S+@sha256:[0-9a-f]{64}(\s+AS\s+\S+)?$", re.IGNORECASE)
@@ -117,6 +118,34 @@ def test_ci_workflow_pins_actions_to_shas_and_uses_minimal_permissions() -> None
             if isinstance(uses, str):
                 assert _PINNED_USES_RE.fullmatch(uses), (
                     f"Action in job {job_name} must be pinned to 40-char commit SHA: {uses}"
+                )
+                if uses.startswith("actions/checkout@"):
+                    step_with = cast(dict[str, object], step.get("with") or {})
+                    assert step_with.get("persist-credentials") is False
+
+
+def test_presets_workflow_pins_actions_and_scopes_permissions() -> None:
+    assert PRESETS_WORKFLOW.exists(), ".github/workflows/presets.yml is missing"
+    raw: object = yaml.safe_load(PRESETS_WORKFLOW.read_text(encoding="utf-8"))
+    assert isinstance(raw, dict)
+    doc = cast(dict[str, object], raw)
+
+    raw_doc = cast(dict[object, object], raw)
+    assert raw_doc.get("permissions") == {}
+    triggers = cast(dict[str, object], raw_doc.get("on") or raw_doc.get(True))
+    assert "schedule" in triggers
+    assert "workflow_dispatch" in triggers
+
+    jobs = cast(dict[str, object], doc["jobs"])
+    for job_name, job_obj in jobs.items():
+        job = cast(dict[str, object], job_obj)
+        assert job.get("permissions") == {"contents": "read", "issues": "write"}
+        steps = cast(list[dict[str, object]], job["steps"])
+        for step in steps:
+            uses = step.get("uses")
+            if isinstance(uses, str):
+                assert _PINNED_USES_RE.fullmatch(uses), (
+                    f"Action in {job_name} must be pinned to 40-char commit SHA: {uses}"
                 )
                 if uses.startswith("actions/checkout@"):
                     step_with = cast(dict[str, object], step.get("with") or {})
