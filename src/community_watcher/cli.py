@@ -88,7 +88,11 @@ from community_watcher.health import (
     handle_fatal_error,
 )
 from community_watcher.presets import SNOWFLAKE_RE
-from community_watcher.setup_state import SetupController, load_zero_yaml_config
+from community_watcher.setup_state import (
+    SetupController,
+    load_zero_yaml_config,
+    zero_yaml_env_secrets,
+)
 from community_watcher.store import Store, StoreError
 
 logger = logging.getLogger(__name__)
@@ -145,6 +149,13 @@ class _UtcFormatter(logging.Formatter):
     def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:
         ts = dt.datetime.fromtimestamp(record.created, tz=dt.UTC)
         return ts.strftime(datefmt or "%Y-%m-%dT%H:%M:%SZ")
+
+
+def _register_handler_secrets(handler: logging.Handler, secrets: Sequence[str]) -> None:
+    """Update any SecretRedactingFilter attached to `handler` with newly active secrets."""
+    for flt in handler.filters:
+        if isinstance(flt, SecretRedactingFilter):
+            flt.add_secrets(secrets)
 
 
 def configure_logging(
@@ -1123,8 +1134,13 @@ async def _cmd_run(
         print(f"Configuration error: {exc}", file=stderr)
         return EX_CONFIG
 
+    initial_secrets = (
+        config.secret_values()
+        if yaml_mode
+        else (*config.secret_values(), *zero_yaml_env_secrets(env))
+    )
     handler = configure_logging(
-        secrets=config.secret_values(),
+        secrets=initial_secrets,
         replace_handlers=(deps.client_factory is None),
     )
 
@@ -1148,6 +1164,7 @@ async def _cmd_run(
             if deps.client_factory is not None:
                 logging.getLogger().removeHandler(handler)
             return EX_CONFIG
+        _register_handler_secrets(handler, config.secret_values())
         logger.info(
             "startup_mode mode=zero_yaml servers=%d alerts=%d",
             len(config.servers),
@@ -1206,6 +1223,7 @@ async def _cmd_run(
         async def _apply_hot_config(new_cfg: AppConfig) -> None:
             nonlocal config
             config = new_cfg
+            _register_handler_secrets(handler, new_cfg.secret_values())
             new_allowed = {DISCORD_STATUS_URL} | {
                 bot.status_page
                 for srv in new_cfg.servers

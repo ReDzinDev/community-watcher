@@ -5,11 +5,13 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import cast
 from urllib.parse import urlparse
 
+from community_watcher.alerts.render import escape_discord
 from community_watcher.config import (
     DEFAULT_OFFLINE_AFTER_SECONDS,
     DISCORD_WEBHOOK_URL_RE,
@@ -39,6 +41,73 @@ _STRIP_CHARS = " \t\r\n\ufeff"
 _VALID_DEST_TYPES = frozenset({"slack", "telegram", "discord_webhook", "discord_dm"})
 _ENV_DISCORD_KEY = "DISCORD_TOKEN"
 _ENV_TELEGRAM_KEY = "TELEGRAM_BOT_TOKEN"
+ZERO_YAML_SECRET_ENV_KEYS: tuple[str, ...] = (
+    "DISCORD_TOKEN",
+    "SLACK_WEBHOOK_URL",
+    "TELEGRAM_BOT_TOKEN",
+    "DISCORD_ALERT_WEBHOOK",
+    "HEARTBEAT_URL",
+)
+_SLACK_MENTION_TOKEN_RE = re.compile(
+    r"^(?:<!(?:here|channel|everyone)>|<@[UW][A-Z0-9]{1,32}>|<!subteam\^S[A-Z0-9]{1,32}>)\Z"
+)
+_TELEGRAM_MENTION_TOKEN_RE = re.compile(r"^@[A-Za-z0-9_]{3,32}\Z")
+_MAX_MENTION_TOKENS = 10
+
+
+def zero_yaml_env_secrets(env: Mapping[str, str]) -> tuple[str, ...]:
+    """Return raw and stripped values of all known Zero-YAML secret env vars for log redaction."""
+    values: list[str] = []
+    for key in ZERO_YAML_SECRET_ENV_KEYS:
+        raw = env.get(key)
+        if not raw:
+            continue
+        stripped = raw.strip(_STRIP_CHARS)
+        for item in (raw, stripped):
+            if item and item not in values:
+                values.append(item)
+    return tuple(values)
+
+
+def _has_ctrl(value: str) -> bool:
+    return any(
+        ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F or ch in "\ufeff\u0085\u2028\u2029" for ch in value
+    )
+
+
+def _validate_slack_mention(raw: str) -> str:
+    """Validate Slack mention tokens (only <!here>, <!channel>, <!everyone>, <@U...>, subteams)."""
+    if _has_ctrl(raw):
+        raise ValueError(
+            "slack_mention must contain only Slack mention tokens "
+            "(e.g. <!here>, <!channel>, <@U12345>)"
+        )
+    tokens = raw.strip().split()
+    if not tokens or len(tokens) > _MAX_MENTION_TOKENS:
+        raise ValueError(
+            "slack_mention must contain 1 to 10 Slack mention tokens "
+            "(e.g. <!here>, <!channel>, <@U12345>)"
+        )
+    for tok in tokens:
+        if not _SLACK_MENTION_TOKEN_RE.fullmatch(tok):
+            raise ValueError(
+                "slack_mention must contain only Slack mention tokens "
+                "(e.g. <!here>, <!channel>, <@U12345>, <!subteam^S12345>)"
+            )
+    return " ".join(tokens)
+
+
+def _validate_telegram_mention(raw: str) -> str:
+    """Validate Telegram mention tokens (only space-separated @username handles)."""
+    if _has_ctrl(raw):
+        raise ValueError("telegram_mention must contain only @username handles")
+    tokens = raw.strip().split()
+    if not tokens or len(tokens) > _MAX_MENTION_TOKENS:
+        raise ValueError("telegram_mention must contain 1 to 10 @username handles")
+    for tok in tokens:
+        if not _TELEGRAM_MENTION_TOKEN_RE.fullmatch(tok):
+            raise ValueError("telegram_mention must contain only valid @username handles")
+    return " ".join(tokens)
 
 
 def is_server_owner(actor_id: str, guild_owner_id: str | None) -> bool:
@@ -179,8 +248,11 @@ class SetupGlobalState:
     dm_users_override: bool = False
     telegram_chat_id: str | None = None
     discord_webhook_mention_role: str | None = None
+    discord_webhook_mention_role_override: bool = False
     slack_mention: str | None = None
+    slack_mention_override: bool = False
     telegram_mention: str | None = None
+    telegram_mention_override: bool = False
     min_severity_by_type: dict[str, str] = field(default_factory=_empty_str_dict)
 
     def to_json(self) -> str:
@@ -195,8 +267,11 @@ class SetupGlobalState:
                 "dm_users_override": self.dm_users_override,
                 "telegram_chat_id": self.telegram_chat_id,
                 "discord_webhook_mention_role": self.discord_webhook_mention_role,
+                "discord_webhook_mention_role_override": self.discord_webhook_mention_role_override,
                 "slack_mention": self.slack_mention,
+                "slack_mention_override": self.slack_mention_override,
                 "telegram_mention": self.telegram_mention,
+                "telegram_mention_override": self.telegram_mention_override,
                 "min_severity_by_type": dict(self.min_severity_by_type),
             },
             sort_keys=True,
@@ -254,6 +329,22 @@ class SetupGlobalState:
         if wh_role is not None and not SNOWFLAKE_RE.fullmatch(wh_role):
             wh_role = None
 
+        raw_slack_mention = _opt_str("slack_mention")
+        slack_mention: str | None = None
+        if raw_slack_mention is not None:
+            try:
+                slack_mention = _validate_slack_mention(raw_slack_mention)
+            except ValueError:
+                slack_mention = None
+
+        raw_tg_mention = _opt_str("telegram_mention")
+        tg_mention: str | None = None
+        if raw_tg_mention is not None:
+            try:
+                tg_mention = _validate_telegram_mention(raw_tg_mention)
+            except ValueError:
+                tg_mention = None
+
         return cls(
             bot_watch_enabled=_opt_bool("bot_watch_enabled"),
             bot_watch_offline=_opt_bool("bot_watch_offline"),
@@ -264,8 +355,13 @@ class SetupGlobalState:
             dm_users_override=bool(d.get("dm_users_override", False)),
             telegram_chat_id=tg_chat,
             discord_webhook_mention_role=wh_role,
-            slack_mention=_opt_str("slack_mention"),
-            telegram_mention=_opt_str("telegram_mention"),
+            discord_webhook_mention_role_override=bool(
+                d.get("discord_webhook_mention_role_override", False)
+            ),
+            slack_mention=slack_mention,
+            slack_mention_override=bool(d.get("slack_mention_override", False)),
+            telegram_mention=tg_mention,
+            telegram_mention_override=bool(d.get("telegram_mention_override", False)),
             min_severity_by_type=sev_map,
         )
 
@@ -498,9 +594,17 @@ def load_zero_yaml_config(
                 guild_states[sid] = parsed_gs
 
     custom_bots: dict[str, CustomBotConfig] = {}
-    for gs in guild_states.values():
+    for _sid, gs in sorted(guild_states.items()):
+        if not gs.enabled:
+            continue
         for bid, bname in gs.custom_bot_names.items():
             custom_bots[bid] = CustomBotConfig(user_id=bid, name=bname)
+
+    def _guild_custom_bots(gs: SetupGuildState) -> dict[str, CustomBotConfig]:
+        return {
+            bid: CustomBotConfig(user_id=bid, name=bname)
+            for bid, bname in gs.custom_bot_names.items()
+        }
 
     servers: list[ServerConfig] = []
     seen_server_ids: set[str] = set()
@@ -512,7 +616,7 @@ def load_zero_yaml_config(
                 servers.append(
                     ServerConfig(
                         id=sid,
-                        bots=_resolve_bot_refs(gs.bot_refs, custom_bots),
+                        bots=_resolve_bot_refs(gs.bot_refs, _guild_custom_bots(gs)),
                         channels=gs.channels,
                     )
                 )
@@ -520,7 +624,7 @@ def load_zero_yaml_config(
             servers.append(
                 ServerConfig(
                     id=sid,
-                    bots=_resolve_bot_refs(env_bot_refs, custom_bots),
+                    bots=_resolve_bot_refs(env_bot_refs, {}),
                     channels=ChannelWatchConfig(auto=True),
                 )
             )
@@ -532,7 +636,7 @@ def load_zero_yaml_config(
         servers.append(
             ServerConfig(
                 id=sid,
-                bots=_resolve_bot_refs(gs.bot_refs, custom_bots),
+                bots=_resolve_bot_refs(gs.bot_refs, _guild_custom_bots(gs)),
                 channels=gs.channels,
             )
         )
@@ -548,11 +652,17 @@ def load_zero_yaml_config(
     slack_url = _parse_env_secret(resolved_env, "SLACK_WEBHOOK_URL")
     if slack_url is not None:
         _validate_https_url(slack_url.get_secret_value(), "SLACK_WEBHOOK_URL")
-        slack_mention = (
-            global_state.slack_mention
-            if global_state.slack_mention is not None
-            else (resolved_env.get("SLACK_MENTION", "").strip(_STRIP_CHARS) or None)
-        )
+        if global_state.slack_mention_override or global_state.slack_mention is not None:
+            slack_mention = global_state.slack_mention
+        else:
+            raw_env_sm = resolved_env.get("SLACK_MENTION", "").strip(_STRIP_CHARS)
+            if raw_env_sm:
+                try:
+                    slack_mention = _validate_slack_mention(raw_env_sm)
+                except ValueError as exc:
+                    raise ConfigError(f"SLACK_MENTION: {exc}") from None
+            else:
+                slack_mention = None
         alerts.append(
             SlackAlertConfig(
                 name="slack",
@@ -570,11 +680,17 @@ def load_zero_yaml_config(
     if tg_token is not None and tg_chat is not None:
         if not TELEGRAM_CHAT_ID_RE.fullmatch(tg_chat):
             raise ConfigError("TELEGRAM_CHAT_ID: must be a non-zero numeric Telegram chat ID")
-        tg_mention = (
-            global_state.telegram_mention
-            if global_state.telegram_mention is not None
-            else (resolved_env.get("TELEGRAM_MENTION", "").strip(_STRIP_CHARS) or None)
-        )
+        if global_state.telegram_mention_override or global_state.telegram_mention is not None:
+            tg_mention = global_state.telegram_mention
+        else:
+            raw_env_tm = resolved_env.get("TELEGRAM_MENTION", "").strip(_STRIP_CHARS)
+            if raw_env_tm:
+                try:
+                    tg_mention = _validate_telegram_mention(raw_env_tm)
+                except ValueError as exc:
+                    raise ConfigError(f"TELEGRAM_MENTION: {exc}") from None
+            else:
+                tg_mention = None
         alerts.append(
             TelegramAlertConfig(
                 name="telegram",
@@ -598,7 +714,10 @@ def load_zero_yaml_config(
             raise ConfigError(
                 "DISCORD_WEBHOOK_MENTION_ROLE: must be a 15-21 digit numeric Discord role ID"
             )
-        mention_role = global_state.discord_webhook_mention_role or env_role
+        if global_state.discord_webhook_mention_role_override:
+            mention_role = global_state.discord_webhook_mention_role
+        else:
+            mention_role = global_state.discord_webhook_mention_role or env_role
         alerts.append(
             DiscordWebhookAlertConfig(
                 name="discord_webhook",
@@ -805,7 +924,7 @@ class SetupController:
                 target_uid = cleaned
                 safe_name = _sanitize_label(custom_name or "") or f"Bot {cleaned}"
                 custom_names[cleaned] = safe_name
-                label = f"{safe_name} ({cleaned})"
+                label = f"{escape_discord(safe_name)} ({cleaned})"
         else:
             raise ValueError(f"Unknown preset key or invalid bot ID: {cleaned!r}")
 
@@ -871,7 +990,8 @@ class SetupController:
             if SNOWFLAKE_RE.fullmatch(uid) and uid not in before_ids:
                 cfg, _ = self.add_bot(server_id, ref=uid, custom_name=name)
                 before_ids.add(uid)
-                added_labels.append(f"{_sanitize_label(name) or uid} ({uid})")
+                safe_name = _sanitize_label(name) or uid
+                added_labels.append(f"{escape_discord(safe_name)} ({uid})")
         if not added_labels:
             return cfg, "No new bots found to add (all detected bots are already watched)."
         return cfg, f"Added {len(added_labels)} detected bot(s): {', '.join(added_labels)}."
@@ -979,30 +1099,54 @@ class SetupController:
         min_severity: str | None = None,
     ) -> tuple[AppConfig, str]:
         g_state = self._load_global()
+        changes: list[str] = []
+
         next_tg_chat = g_state.telegram_chat_id
         if telegram_chat_id is not None:
             cleaned_chat = telegram_chat_id.strip(_STRIP_CHARS)
             if not TELEGRAM_CHAT_ID_RE.fullmatch(cleaned_chat):
                 raise ValueError("telegram_chat_id must be a non-zero numeric chat ID")
             next_tg_chat = cleaned_chat
+            changes.append(f"telegram_chat_id=`{cleaned_chat}`")
 
         next_wh_role = g_state.discord_webhook_mention_role
+        next_wh_role_override = g_state.discord_webhook_mention_role_override
         if clear_discord_mention_role:
             next_wh_role = None
+            next_wh_role_override = True
+            changes.append("webhook_mention_role=cleared")
         elif discord_mention_role is not None:
             if not SNOWFLAKE_RE.fullmatch(discord_mention_role):
                 raise ValueError("discord_mention_role must be a valid Discord role ID")
             next_wh_role = discord_mention_role
+            next_wh_role_override = True
+            changes.append(f"webhook_mention_role=`{discord_mention_role}`")
 
         next_slack_mention = g_state.slack_mention
+        next_slack_mention_override = g_state.slack_mention_override
         if slack_mention is not None:
-            cleaned_sm = _sanitize_label(slack_mention, max_len=64)
-            next_slack_mention = None if cleaned_sm.lower() in {"", "none", "clear"} else cleaned_sm
+            cleaned_sm = slack_mention.strip(_STRIP_CHARS)
+            if cleaned_sm.lower() in {"", "none", "clear"}:
+                next_slack_mention = None
+                next_slack_mention_override = True
+                changes.append("slack_mention=cleared")
+            else:
+                next_slack_mention = _validate_slack_mention(cleaned_sm)
+                next_slack_mention_override = True
+                changes.append(f"slack_mention=`{next_slack_mention}`")
 
         next_tg_mention = g_state.telegram_mention
+        next_tg_mention_override = g_state.telegram_mention_override
         if telegram_mention is not None:
-            cleaned_tm = _sanitize_label(telegram_mention, max_len=64)
-            next_tg_mention = None if cleaned_tm.lower() in {"", "none", "clear"} else cleaned_tm
+            cleaned_tm = telegram_mention.strip(_STRIP_CHARS)
+            if cleaned_tm.lower() in {"", "none", "clear"}:
+                next_tg_mention = None
+                next_tg_mention_override = True
+                changes.append("telegram_mention=cleared")
+            else:
+                next_tg_mention = _validate_telegram_mention(cleaned_tm)
+                next_tg_mention_override = True
+                changes.append(f"telegram_mention=`{next_tg_mention}`")
 
         sev_map = dict(g_state.min_severity_by_type)
         if min_severity is not None:
@@ -1013,19 +1157,27 @@ class SetupController:
                 if dest_type not in _VALID_DEST_TYPES:
                     raise ValueError(f"Unknown destination type: {dest_type}")
                 sev_map[dest_type] = sev_val
+                changes.append(f"min_severity({dest_type})={sev_val}")
             else:
                 for dt_key in _VALID_DEST_TYPES:
                     sev_map[dt_key] = sev_val
+                changes.append(f"min_severity(all)={sev_val}")
 
         updated = replace(
             g_state,
             telegram_chat_id=next_tg_chat,
             discord_webhook_mention_role=next_wh_role,
+            discord_webhook_mention_role_override=next_wh_role_override,
             slack_mention=next_slack_mention,
+            slack_mention_override=next_slack_mention_override,
             telegram_mention=next_tg_mention,
+            telegram_mention_override=next_tg_mention_override,
             min_severity_by_type=sev_map,
         )
         self._store.set_setup_global(updated.to_json())
+        if changes:
+            detail = ", ".join(changes)
+            return self.current_config(), f"Alert destination settings updated ({detail})."
         return self.current_config(), "Alert destination settings updated."
 
     def format_status_summary(
@@ -1077,8 +1229,9 @@ def format_config_status_summary(
     srv = next((s for s in cfg.servers if s.id == server_id), None)
     mode_label = "YAML config (read-only)" if yaml_mode else "Zero-YAML + /setup"
 
+    safe_guild = escape_discord(_sanitize_label(guild_name))
     lines: list[str] = [
-        f"**community-watcher setup — {_sanitize_label(guild_name)}** (`{server_id}`)",
+        f"**community-watcher setup — {safe_guild}** (`{server_id}`)",
         f"Mode: `{mode_label}`",
         _format_catchup_health(catchup_failing),
         "",
@@ -1096,7 +1249,9 @@ def format_config_status_summary(
     if srv is not None and srv.bots:
         for bot in srv.bots:
             key_tag = f" `{bot.preset_key}`" if bot.preset_key else ""
-            lines.append(f"- {_sanitize_label(bot.name)}{key_tag} (`{bot.user_id}`)")
+            lines.append(
+                f"- {escape_discord(_sanitize_label(bot.name))}{key_tag} (`{bot.user_id}`)"
+            )
     else:
         lines.append("- *(none — run `/setup bot-detect` or `/setup bot-add`)*")
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import re
+import unicodedata
 from collections.abc import Collection
 from dataclasses import dataclass
 from urllib.parse import urlparse
@@ -29,8 +30,8 @@ _STRIP_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\ufeff\u202a-\u202e\u2066-\u206
 _SCHEME_RE = re.compile(r"://")
 _MAILTO_RE = re.compile(r"(?i)mailto:")
 _WWW_RE = re.compile(r"(?i)www\.")
-_DOMAIN_DOT_RE = re.compile(r"(?<=\w)([.\u3002\uff0e\uff61])(?=\w)")
-_TG_COMMAND_RE = re.compile(r"(^|\s)/([A-Za-z0-9_])")
+_DOMAIN_DOT_CHARS = frozenset(".\u3002\uff0e\uff61")
+_TG_COMMAND_RE = re.compile(r"(^|[^\w/])/([A-Za-z0-9_])")
 _DISCORD_META_RE = re.compile(r"([\\*_~`|<>[\]()#\-+=])")
 _DISCORD_ORDERED_LIST_RE = re.compile(r"^(\s*[0-9]+)\.")
 
@@ -56,15 +57,36 @@ class DiscordPayload:
 
 
 def _sanitize_inline(text: str) -> str:
-    cleaned = _NEWLINE_RE.sub(" ", text)
+    normalized = unicodedata.normalize("NFC", text)
+    cleaned = _NEWLINE_RE.sub(" ", normalized)
     return _STRIP_CTRL_RE.sub("", cleaned)
+
+
+def _is_word_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _defang_domain_dots(text: str) -> str:
+    if not any(ch in _DOMAIN_DOT_CHARS for ch in text):
+        return text
+    out: list[str] = []
+    n = len(text)
+    for i, ch in enumerate(text):
+        out.append(ch)
+        if ch in _DOMAIN_DOT_CHARS and 0 < i < n - 1 and _is_word_char(text[i + 1]):
+            j = i - 1
+            while j >= 0 and unicodedata.category(text[j]) in {"Mn", "Mc"}:
+                j -= 1
+            if j >= 0 and _is_word_char(text[j]):
+                out.append(_ZWSP)
+    return "".join(out)
 
 
 def _defang_urls(text: str) -> str:
     out = _SCHEME_RE.sub(f":{_ZWSP}//", text)
     out = _MAILTO_RE.sub(lambda m: f"{m.group(0)[:-1]}{_ZWSP}:", out)
     out = _WWW_RE.sub(lambda m: f"{m.group(0)[:-1]}{_ZWSP}.", out)
-    return _DOMAIN_DOT_RE.sub(rf"\1{_ZWSP}", out)
+    return _defang_domain_dots(out)
 
 
 def escape_slack(text: str) -> str:

@@ -1608,3 +1608,39 @@ def test_zero_yaml_check_test_alerts_and_run_auto_enrolls_server_and_owner_dm(
         assert "OK (offline): 1 server(s), 1 watched bot(s), 1 alert destination(s)." in out_c
 
     asyncio.run(_exercise_zero_yaml_run())
+
+
+def test_zero_yaml_redacts_telegram_token_without_chat_id_and_secret_suffixes() -> None:
+    from community_watcher.setup_state import zero_yaml_env_secrets
+
+    tg_tok = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
+    wh_url = "https://discord.com/api/webhooks/111111111111111111/SECRET_WEBHOOK_SUFFIX_999"
+    env = {
+        "DISCORD_TOKEN": "FAKE_ZERO_YAML_DISCORD_SECRET",
+        "TELEGRAM_BOT_TOKEN": f"\ufeff{tg_tok}\r\n",
+        "DISCORD_ALERT_WEBHOOK": wh_url,
+    }
+    secrets = zero_yaml_env_secrets(env)
+    stream = io.StringIO()
+    handler = cli.configure_logging(secrets=secrets, stream=stream)
+    try:
+        child = logging.getLogger("community_watcher.test_zero_yaml_redaction")
+        child.error("full=%s", tg_tok)
+        child.error("suffix=%s", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890")
+        child.error("wh_suffix=%s", "SECRET_WEBHOOK_SUFFIX_999")
+        # Adding a newly registered secret at runtime updates the active filter.
+        from community_watcher.delivery.outbox import SecretRedactingFilter
+
+        for flt in handler.filters:
+            if isinstance(flt, SecretRedactingFilter):
+                flt.add_secrets(("RUNTIME_SECRET_TOKEN_XYZ",))
+        child.error("runtime=%s", "RUNTIME_SECRET_TOKEN_XYZ")
+    finally:
+        logging.getLogger().removeHandler(handler)
+
+    logged = stream.getvalue()
+    assert tg_tok not in logged
+    assert "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890" not in logged
+    assert "SECRET_WEBHOOK_SUFFIX_999" not in logged
+    assert "RUNTIME_SECRET_TOKEN_XYZ" not in logged
+    assert logged.count("[REDACTED]") >= 4

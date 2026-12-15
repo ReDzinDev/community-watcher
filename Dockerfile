@@ -10,12 +10,15 @@ WORKDIR /build
 
 RUN python -m venv /opt/venv
 
-COPY requirements.lock ./
-RUN /opt/venv/bin/pip install --no-cache-dir --require-hashes -r requirements.lock
+COPY requirements.lock requirements-build.lock ./
+RUN /opt/venv/bin/pip install --no-cache-dir --require-hashes -r requirements.lock \
+    && python -m venv /tmp/build-venv \
+    && /tmp/build-venv/bin/pip install --no-cache-dir --require-hashes -r requirements-build.lock
 
 COPY pyproject.toml README.md LICENSE NOTICE ./
 COPY src/ ./src/
-RUN /opt/venv/bin/pip install --no-cache-dir --no-deps .
+RUN /tmp/build-venv/bin/pip wheel --no-cache-dir --no-build-isolation --no-deps --wheel-dir /tmp/wheels . \
+    && /opt/venv/bin/pip install --no-cache-dir --no-deps /tmp/wheels/community_watcher-*.whl
 
 
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016

@@ -3133,3 +3133,498 @@ def test_live_entry_still_being_completed_holds_the_cursor(tmp_path: Path) -> No
                 await client.close()
 
     asyncio.run(_run())
+
+
+def test_setup_audit_alert_enqueued_before_hot_reload_and_bypasses_min_severity(
+    tmp_path: Path,
+) -> None:
+    from community_watcher.setup_state import SetupController
+
+    async def _run() -> None:
+        order: list[str] = []
+        audit_alerts: list[Alert] = []
+        with Store(tmp_path / "audit_order.db") as store:
+            ctrl = SetupController(store=store, env={"DISCORD_TOKEN": "FAKE_AUDIT_ORDER_TOKEN"})
+
+            async def _on_updated(_cfg: AppConfig) -> None:
+                order.append("hot_reload")
+
+            def _on_audit(alert: Alert) -> None:
+                order.append("audit_alert")
+                audit_alerts.append(alert)
+
+            client = DiscordPyClient(
+                config=ctrl.current_config(),
+                setup_controller=ctrl,
+                on_config_updated=_on_updated,
+                enqueue_audit_alert=_on_audit,
+            )
+            try:
+                fake_guild = cast(Any, SimpleNamespace(id=int(SERVER_ID), name="Audit Server"))
+                await client.apply_setup_change(
+                    guild=fake_guild,
+                    actor_id=OPERATOR_ID,
+                    new_config=ctrl.current_config(),
+                    summary="min_severity(all)=high",
+                )
+                assert order == ["audit_alert", "hot_reload"]
+                assert len(audit_alerts) == 1
+                assert audit_alerts[0].bypass_min_severity is True
+                assert audit_alerts[0].severity is Severity.LOW
+            finally:
+                await client.close()
+
+    asyncio.run(_run())
+
+
+def test_setup_status_view_and_autocomplete_enforce_live_owner_and_trust(
+    tmp_path: Path,
+) -> None:
+    import community_watcher.gateway as gw_mod
+    from community_watcher.setup_state import SetupController
+
+    class _Resp:
+        def __init__(self) -> None:
+            self.msgs: list[str] = []
+
+        async def send_message(self, content: str = "", **_kwargs: Any) -> None:
+            self.msgs.append(content)
+
+    async def _run() -> None:
+        with Store(tmp_path / "view_trust.db") as store:
+            ctrl = SetupController(store=store, env={"DISCORD_TOKEN": "FAKE_VIEW_TRUST_TOKEN"})
+            cfg, _ = ctrl.add_bot(SERVER_ID, ref="wick")
+            client = DiscordPyClient(config=cfg, setup_controller=ctrl)
+            client.operator_ids = frozenset({OPERATOR_ID})
+            try:
+                view_cls = cast(Any, gw_mod)._SetupStatusView
+                view = view_cls(client, guild_id=int(SERVER_ID), owner_id=OPERATOR_ID)
+                stranger_id = 555555555555555555
+
+                # 1. Ownership transferred away: captured old owner must be rejected!
+                transferred_guild = SimpleNamespace(id=int(SERVER_ID), owner_id=stranger_id)
+                old_owner_inter = cast(
+                    Any,
+                    SimpleNamespace(
+                        user=SimpleNamespace(id=int(OPERATOR_ID)),
+                        guild=transferred_guild,
+                        response=_Resp(),
+                    ),
+                )
+                assert await view.interaction_check(old_owner_inter) is False
+
+                # 2. New untrusted owner must also be rejected!
+                new_owner_inter = cast(
+                    Any,
+                    SimpleNamespace(
+                        user=SimpleNamespace(id=stranger_id),
+                        guild=transferred_guild,
+                        response=_Resp(),
+                    ),
+                )
+                assert await view.interaction_check(new_owner_inter) is False
+
+                # 3. Mismatched guild_id rejected even for operator!
+                other_guild_inter = cast(
+                    Any,
+                    SimpleNamespace(
+                        user=SimpleNamespace(id=int(OPERATOR_ID)),
+                        guild=SimpleNamespace(id=999999999999999999, owner_id=int(OPERATOR_ID)),
+                        response=_Resp(),
+                    ),
+                )
+                assert await view.interaction_check(other_guild_inter) is False
+
+                # 4. Autocomplete refuses untrusted guild owners!
+                grp = cast(Any, client.tree.get_command("setup"))
+                assert await grp._preset_autocomplete(new_owner_inter, "wick") == []
+                assert await grp._watched_bot_autocomplete(new_owner_inter, "wick") == []
+
+                # 5. Legitimate trusted owner succeeds on both view and autocomplete!
+                ok_inter = cast(
+                    Any,
+                    SimpleNamespace(
+                        user=SimpleNamespace(id=int(OPERATOR_ID)),
+                        guild=SimpleNamespace(id=int(SERVER_ID), owner_id=int(OPERATOR_ID)),
+                        response=_Resp(),
+                    ),
+                )
+                assert await view.interaction_check(ok_inter) is True
+                assert await grp._watched_bot_autocomplete(ok_inter, "wick") != []
+            finally:
+                await client.close()
+
+    asyncio.run(_run())
+
+
+def test_operator_lookup_excludes_read_only_team_members_and_revokes_removed_members(
+    tmp_path: Path,
+) -> None:
+    from community_watcher.gateway import OPERATOR_REFRESH_INTERVAL_SECONDS
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        read_only_id = 444444444444444444
+        dev_member_id = int(OPERATOR_ID)
+        team_owner_id = 333333333333333333
+        include_dev = {"yes": True}
+
+        async def _app_info() -> Any:
+            members = [
+                SimpleNamespace(
+                    id=read_only_id,
+                    membership_state=discord.TeamMembershipState.accepted,
+                    role=discord.TeamMemberRole.read_only,
+                ),
+            ]
+            if include_dev["yes"]:
+                members.append(
+                    SimpleNamespace(
+                        id=dev_member_id,
+                        membership_state=discord.TeamMembershipState.accepted,
+                        role=discord.TeamMemberRole.developer,
+                    )
+                )
+            return SimpleNamespace(team=SimpleNamespace(members=members, owner_id=team_owner_id))
+
+        with Store(tmp_path / "team_roles.db") as store:
+            client, reloaded = _owner_lookup_client(store, clock, _app_info)
+            try:
+                await client.on_ready()
+                assert str(read_only_id) not in client.operator_ids
+                assert OPERATOR_ID in client.operator_ids
+                assert str(team_owner_id) in client.operator_ids
+                # Server owned by dev_member_id is enrolled and trusted.
+                assert client.setup_controller is not None
+                await client.on_guild_join(client.guilds[0])
+                assert any(s.id == SERVER_ID for s in client.current_config.servers)
+
+                # Remove dev_member_id from team and advance past refresh interval.
+                include_dev["yes"] = False
+                clock.advance(OPERATOR_REFRESH_INTERVAL_SECONDS + 1.0)
+                await client.retry_operator_lookup()
+                assert OPERATOR_ID not in client.operator_ids
+                assert not any(s.id == SERVER_ID for s in client.current_config.servers)
+                assert len(reloaded) >= 2
+            finally:
+                await client.close()
+
+    asyncio.run(_run())
+
+
+def test_pre_trust_discovery_and_sync_skip_untrusted_guilds_and_ownership_transfer_revokes(
+    tmp_path: Path,
+) -> None:
+    from community_watcher.setup_state import SetupController
+
+    async def _run() -> None:
+        stranger_id = 555555555555555555
+        fetch_calls: list[int] = []
+        sync_calls: list[int] = []
+        reloaded: list[AppConfig] = []
+
+        class _UntrustedGuild:
+            def __init__(self, gid: int, owner_id: int) -> None:
+                self.id = gid
+                self.name = "Untrusted"
+                self.owner_id = owner_id
+                self.unavailable = False
+                self.roles: list[Any] = []
+
+            async def fetch_member(self, uid: int) -> Any:
+                fetch_calls.append(uid)
+                raise AssertionError("must not call fetch_member on untrusted guild")
+
+        with Store(tmp_path / "pretrust.db") as store:
+            ctrl = SetupController(store=store, env={"DISCORD_TOKEN": "FAKE_PRETRUST_TOKEN"})
+
+            async def _on_updated(cfg: AppConfig) -> None:
+                reloaded.append(cfg)
+
+            client = DiscordPyClient(
+                config=ctrl.current_config(),
+                setup_controller=ctrl,
+                on_config_updated=_on_updated,
+            )
+            client.operator_ids = frozenset({OPERATOR_ID})
+
+            async def _fake_sync(*, guild: Any = None) -> list[Any]:
+                if guild is not None:
+                    sync_calls.append(guild.id)
+                return []
+
+            cast(Any, client.tree).sync = _fake_sync
+            untrusted = _UntrustedGuild(666666666666666666, stranger_id)
+            cast(Any, client)._connection._guilds = {untrusted.id: untrusted}
+            try:
+                discovered = await client.discover_joined_guilds_for_setup()
+                assert discovered == []
+                await client.on_guild_join(cast(Any, untrusted))
+                assert fetch_calls == []
+                assert sync_calls == []
+
+                # Trusted guild transferred to stranger loses trust and disables monitoring.
+                cfg, _ = ctrl.auto_enroll_guild(
+                    SERVER_ID,
+                    owner_id=OPERATOR_ID,
+                    operator_ids={OPERATOR_ID},
+                    detected_presets=("wick",),
+                )
+                client.update_config(cfg)
+                before_g = cast(Any, SimpleNamespace(id=int(SERVER_ID), owner_id=int(OPERATOR_ID)))
+                after_g = cast(Any, SimpleNamespace(id=int(SERVER_ID), owner_id=stranger_id))
+                await client.on_guild_update(before_g, after_g)
+                assert not any(s.id == SERVER_ID for s in client.current_config.servers)
+                assert len(reloaded) == 1
+            finally:
+                await client.close()
+
+    asyncio.run(_run())
+
+
+def test_guild_remove_rejoin_runs_catchup_and_disconnect_clears_readable_channels(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        backend.guilds[SERVER_ID] = _make_guild()
+        emitted: list[Alert] = []
+        with Store(tmp_path / "rejoin.db") as store:
+            store.set_audit_cursor(SERVER_ID, "500000000000000001", clock.utc)
+            rt = WatcherRuntime(
+                config=_make_config(channel_watch=True),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            channel_id = "666666666666666666"
+            rt_any = cast(Any, rt)
+            rt_any._readable_channel_ids[SERVER_ID] = {channel_id}
+
+            # 1. Removal marks catch-up pending and clears readable channels.
+            await rt.handle_guild_remove(SERVER_ID, server_name="Test Server")
+            assert SERVER_ID in rt_any._catchup_pending
+            assert SERVER_ID not in rt_any._readable_channel_ids
+
+            # 2. Malicious bot_add occurred while watcher was out; rejoin triggers catch-up!
+            evil_entry = AuditEntry(
+                entry_id="500000000000000005",
+                action="bot_add",
+                target_id="888888888888888888",
+                actor_id=OPERATOR_ID,
+                actor_name="Attacker",
+                created_at=clock.utc,
+            )
+            backend.guilds[SERVER_ID].audit_log = [evil_entry]
+            client = DiscordPyClient(config=_make_config(channel_watch=True))
+            client.runtime = rt
+            try:
+                fake_g = cast(
+                    Any,
+                    SimpleNamespace(
+                        id=int(SERVER_ID),
+                        name="Test Server",
+                        owner_id=int(OPERATOR_ID),
+                        unavailable=False,
+                    ),
+                )
+                await client.on_guild_join(fake_g)
+                assert any("Bot added" in a.title for a in emitted)
+
+                # 3. Disconnect, unavailable, and channel overwrite change clear readable cache.
+                rt_any._readable_channel_ids[SERVER_ID] = {channel_id}
+                await client.on_disconnect()
+                assert rt_any._readable_channel_ids == {}
+
+                rt_any._readable_channel_ids[SERVER_ID] = {channel_id}
+                await client.on_guild_unavailable(fake_g)
+                assert SERVER_ID not in rt_any._readable_channel_ids
+
+                rt_any._readable_channel_ids[SERVER_ID] = {channel_id}
+                before_ch = cast(
+                    Any,
+                    SimpleNamespace(
+                        id=int(channel_id),
+                        guild=SimpleNamespace(id=int(SERVER_ID)),
+                        overwrites={"a": 1},
+                    ),
+                )
+                after_ch = cast(
+                    Any,
+                    SimpleNamespace(
+                        id=int(channel_id),
+                        guild=SimpleNamespace(id=int(SERVER_ID)),
+                        overwrites={"a": 2},
+                    ),
+                )
+                await client.on_guild_channel_update(before_ch, after_ch)
+                assert SERVER_ID not in rt_any._readable_channel_ids
+            finally:
+                await client.close()
+
+    asyncio.run(_run())
+
+
+def test_high_incidents_precede_medium_status_fetches_and_status_pages_are_cached(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        status_calls: list[str] = []
+
+        async def _status_fetcher(url: str) -> str | None:
+            status_calls.append(url)
+            return "Operational"
+
+        srv1_id = SERVER_ID
+        srv2_id = "111111111111111112"
+        bot_with_status = WatchedBotConfig(
+            user_id=WICK_ID,
+            name="Wick",
+            preset_key="wick",
+            status_page="https://status.wickbot.com",
+        )
+        cfg = AppConfig(
+            discord_token_env="DISCORD_TOKEN",
+            discord_token=SecretStr("FAKE_STATUS_CACHE_TOKEN"),
+            modules=ModulesConfig(
+                bot_watch=BotWatchModuleConfig(enabled=True, offline=True),
+                bot_added=False,
+                channel_watch=False,
+            ),
+            custom_bots={},
+            servers=(
+                ServerConfig(id=srv1_id, bots=(bot_with_status,), channels=ChannelWatchConfig()),
+                ServerConfig(id=srv2_id, bots=(bot_with_status,), channels=ChannelWatchConfig()),
+            ),
+            alerts=(),
+        )
+        emitted: list[Alert] = []
+        with Store(tmp_path / "status_cache.db") as store:
+            rt = WatcherRuntime(
+                config=cfg,
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                status_fetcher=_status_fetcher,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+            )
+            from community_watcher.core.incidents import (
+                IncidentKey,
+                IncidentPost,
+                IncidentRecord,
+                IncidentState,
+                IncidentTracker,
+            )
+
+            offline_post = IncidentPost(
+                kind=IncidentKind.BOT_OFFLINE,
+                severity=Severity.MEDIUM,
+                mention=False,
+                resolved=False,
+                items=(
+                    IncidentRecord(
+                        key=IncidentKey(IncidentKind.BOT_OFFLINE, srv1_id, WICK_ID),
+                        severity=Severity.MEDIUM,
+                        state=IncidentState.OPEN,
+                        first_seen=0.0,
+                    ),
+                    IncidentRecord(
+                        key=IncidentKey(IncidentKind.BOT_OFFLINE, srv2_id, WICK_ID),
+                        severity=Severity.MEDIUM,
+                        state=IncidentState.OPEN,
+                        first_seen=0.0,
+                    ),
+                ),
+            )
+            removed_post = IncidentPost(
+                kind=IncidentKind.BOT_REMOVED,
+                severity=Severity.HIGH,
+                mention=True,
+                resolved=False,
+                items=(
+                    IncidentRecord(
+                        key=IncidentKey(IncidentKind.BOT_REMOVED, srv1_id, WICK_ID),
+                        severity=Severity.HIGH,
+                        state=IncidentState.OPEN,
+                        first_seen=0.0,
+                    ),
+                ),
+            )
+            ordered = cast(Any, IncidentTracker)._build_posts(
+                {
+                    (IncidentKind.BOT_OFFLINE, False): list(offline_post.items),
+                    (IncidentKind.BOT_REMOVED, False): list(removed_post.items),
+                }
+            )
+            assert [p.kind for p in ordered] == [IncidentKind.BOT_REMOVED, IncidentKind.BOT_OFFLINE]
+
+            await cast(Any, rt)._emit_incident_posts(ordered)
+            assert [a.severity for a in emitted] == [Severity.HIGH, Severity.MEDIUM]
+            # Shared bot status page URL is fetched once across both servers!
+            assert status_calls.count("https://status.wickbot.com") == 1
+
+    asyncio.run(_run())
+
+
+def test_setup_status_filters_catchup_failing_to_current_guild(tmp_path: Path) -> None:
+    from community_watcher.setup_state import SetupController
+
+    class _Resp:
+        def __init__(self) -> None:
+            self.msgs: list[str] = []
+
+        async def send_message(self, content: str = "", **_kwargs: Any) -> None:
+            self.msgs.append(content)
+
+    async def _run() -> None:
+        srv2 = "111111111111111112"
+        with Store(tmp_path / "status_filter.db") as store:
+            ctrl = SetupController(
+                store=store,
+                env={
+                    "DISCORD_TOKEN": "FAKE_STATUS_FILTER_TOKEN",
+                    "WATCH_SERVERS": f"{SERVER_ID},{srv2}",
+                },
+            )
+            client = DiscordPyClient(config=ctrl.current_config(), setup_controller=ctrl)
+            client.operator_ids = frozenset({OPERATOR_ID})
+            since = dt.datetime(2026, 12, 13, 9, 30, tzinfo=dt.UTC)
+
+            def _zero_channels(_sid: str) -> int:
+                return 0
+
+            client.runtime = cast(
+                Any,
+                SimpleNamespace(
+                    watched_channel_count_for=_zero_channels,
+                    catchup_failing=lambda: ((srv2, since),),
+                ),
+            )
+            try:
+                grp = cast(Any, client.tree.get_command("setup"))
+                resp = _Resp()
+                inter = cast(
+                    Any,
+                    SimpleNamespace(
+                        user=SimpleNamespace(id=int(OPERATOR_ID)),
+                        guild=SimpleNamespace(
+                            id=int(SERVER_ID), name="Server One", owner_id=int(OPERATOR_ID)
+                        ),
+                        response=resp,
+                    ),
+                )
+                await grp.status.callback(grp, inter)
+                assert len(resp.msgs) == 1
+                assert srv2 not in resp.msgs[0]
+                assert "Audit-log catch-up: ok" in resp.msgs[0]
+            finally:
+                await client.close()
+
+    asyncio.run(_run())

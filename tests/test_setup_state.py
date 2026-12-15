@@ -321,3 +321,118 @@ def test_status_summary_shows_servers_with_failing_catchup() -> None:
         f"Audit-log catch-up: **failing in 1 server(s)**: `{SERVER_1}` since 2026-12-13 09:30 UTC"
         in failing
     )
+
+
+def test_setup_rejects_mention_injection_and_persists_explicit_clear_overrides(
+    tmp_path: Path,
+) -> None:
+    env = {
+        "DISCORD_TOKEN": "FAKE_MENTION_TEST_TOKEN",
+        "SLACK_WEBHOOK_URL": "https://hooks.slack.com/services/T1/B1/SecretSlackMention",
+        "SLACK_MENTION": "<!here>",
+        "TELEGRAM_BOT_TOKEN": VALID_TG_TOKEN,
+        "TELEGRAM_CHAT_ID": "-1001234567890",
+        "TELEGRAM_MENTION": "@oncall_ops",
+        "DISCORD_ALERT_WEBHOOK": "https://discord.com/api/webhooks/111111111111111111/SecretWh",
+        "DISCORD_WEBHOOK_MENTION_ROLE": MEMBER_ROLE_ID,
+    }
+    with Store(tmp_path / "mentions.db") as store:
+        ctrl = SetupController(store=store, env=env)
+
+        # Rejects phishing links, arbitrary mrkdwn, URLs, and slash commands in mentions.
+        for bad_slack in (
+            "<https://evil.example|Verify>",
+            "hello world",
+            "<!here>\n<https://evil.example|Click>",
+        ):
+            with pytest.raises(ValueError, match="slack_mention"):
+                ctrl.update_alert_options(slack_mention=bad_slack)
+
+        for bad_tg in (
+            "https://evil.example",
+            "/start",
+            "<b>Verify</b>",
+            "@a",
+        ):
+            with pytest.raises(ValueError, match="telegram_mention"):
+                ctrl.update_alert_options(telegram_mention=bad_tg)
+
+        # Rejects invalid mentions in Zero-YAML env vars too.
+        with pytest.raises(ConfigError, match="SLACK_MENTION"):
+            load_zero_yaml_config(
+                env={**env, "SLACK_MENTION": "<https://evil.example|Verify>"},
+                store=store,
+            )
+        with pytest.raises(ConfigError, match="TELEGRAM_MENTION"):
+            load_zero_yaml_config(
+                env={**env, "TELEGRAM_MENTION": "https://evil.example"},
+                store=store,
+            )
+
+        # Valid tokens succeed and produce an itemized non-secret summary.
+        cfg, summary = ctrl.update_alert_options(
+            slack_mention="<!channel> <@U12345ABC>",
+            telegram_mention="@alice_ops @bob_ops",
+            dest_type="slack",
+            min_severity="high",
+        )
+        assert "slack_mention=`<!channel> <@U12345ABC>`" in summary
+        assert "telegram_mention=`@alice_ops @bob_ops`" in summary
+        assert "min_severity(slack)=high" in summary
+        slack_d = next(d for d in cfg.alerts if isinstance(d, SlackAlertConfig))
+        tg_d = next(d for d in cfg.alerts if isinstance(d, TelegramAlertConfig))
+        assert slack_d.mention == "<!channel> <@U12345ABC>"
+        assert tg_d.mention == "@alice_ops @bob_ops"
+
+        # Explicit clearing stays cleared even when env vars remain set!
+        cfg, clear_summary = ctrl.update_alert_options(
+            slack_mention="none",
+            telegram_mention="clear",
+            clear_discord_mention_role=True,
+        )
+        assert "slack_mention=cleared" in clear_summary
+        assert "telegram_mention=cleared" in clear_summary
+        assert "webhook_mention_role=cleared" in clear_summary
+        slack_d = next(d for d in cfg.alerts if isinstance(d, SlackAlertConfig))
+        tg_d = next(d for d in cfg.alerts if isinstance(d, TelegramAlertConfig))
+        wh_d = next(d for d in cfg.alerts if isinstance(d, DiscordWebhookAlertConfig))
+        assert slack_d.mention is None
+        assert tg_d.mention is None
+        assert wh_d.mention_role is None
+
+
+def test_setup_escapes_markdown_links_and_isolates_custom_bot_names_per_guild(
+    tmp_path: Path,
+) -> None:
+    server_2 = "111111111111111112"
+    env = {"DISCORD_TOKEN": "FAKE_ISOLATION_TOKEN"}
+    with Store(tmp_path / "iso.db") as store:
+        ctrl = SetupController(store=store, env=env)
+        phish_name = "[Verify Now](https://evil.example/login)"
+
+        cfg, add_msg = ctrl.add_bot(SERVER_1, ref=CUSTOM_BOT_ID, custom_name=phish_name)
+        assert "[Verify Now](" not in add_msg
+        assert "https://evil.example" not in add_msg
+
+        cfg, det_msg = ctrl.apply_detected_bots(
+            SERVER_1,
+            preset_keys=(),
+            other_bots=(("444444444444444445", phish_name),),
+        )
+        assert "[Verify Now](" not in det_msg
+        assert "https://evil.example" not in det_msg
+
+        status = ctrl.format_status_summary(
+            SERVER_1,
+            guild_name=phish_name,
+            watched_channel_count=0,
+        )
+        assert "[Verify Now](" not in status
+        assert "https://evil.example" not in status
+
+        # Guild 2 watches the same bot ID with its own name; Guild 1's name must not bleed over.
+        cfg, _ = ctrl.add_bot(server_2, ref=CUSTOM_BOT_ID, custom_name="GuildTwoBot")
+        cfg, _ = ctrl.set_server_enabled(SERVER_1, enabled=False)
+        assert [s.id for s in cfg.servers] == [server_2]
+        assert cfg.servers[0].bots[0].name == "GuildTwoBot"
+        assert cfg.custom_bots[CUSTOM_BOT_ID].name == "GuildTwoBot"

@@ -8,7 +8,7 @@ import logging
 import socket
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import aiohttp
 from aiohttp import web
@@ -672,3 +672,176 @@ def test_worker_catches_unexpected_sender_exception_without_leaking_text(
         asyncio.run(_run())
     for rec in caplog.records:
         assert "INTERNAL_SECRET_CRASH_PAYLOAD_777" not in rec.getMessage()
+
+
+def test_outbox_hot_reload_preserves_concurrent_enqueue_and_revokes_dm_recipients(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        in_send = asyncio.Event()
+        release_send = asyncio.Event()
+        old_calls = 0
+        new_payloads: list[str] = []
+
+        class _BlockingSender:
+            name = "slack"
+            is_enabled = True
+            startup_disabled_reason = None
+
+            async def send(self, payload_json: str, *, session: aiohttp.ClientSession) -> Any:
+                nonlocal old_calls
+                old_calls += 1
+                in_send.set()
+                await release_send.wait()
+                from community_watcher.delivery.base import Delivered
+
+                return Delivered()
+
+        class _RecordingSender:
+            name = "slack"
+            is_enabled = True
+            startup_disabled_reason = None
+
+            async def send(self, payload_json: str, *, session: aiohttp.ClientSession) -> Any:
+                new_payloads.append(payload_json)
+                from community_watcher.delivery.base import Delivered
+
+                return Delivered()
+
+        cfg_v1 = SlackAlertConfig(
+            name="slack",
+            webhook_env="SLACK",
+            webhook_url=SecretStr("https://hooks.slack.com/services/T1/B1/SecretV1"),
+            min_severity=Severity.LOW,
+        )
+        cfg_v2 = SlackAlertConfig(
+            name="slack",
+            webhook_env="SLACK",
+            webhook_url=SecretStr("https://hooks.slack.com/services/T1/B1/SecretV1"),
+            min_severity=Severity.HIGH,
+        )
+        with Store(tmp_path / "reload.db") as store:
+            mgr = DeliveryManager(
+                store=store,
+                destinations=(cfg_v1,),
+                senders={"slack": _BlockingSender()},
+            )
+            await mgr.start()
+            try:
+                mgr.enqueue(Alert(severity=Severity.HIGH, title="First", lines=("1",)))
+                await asyncio.wait_for(in_send.wait(), timeout=2.0)
+
+                reload_task = asyncio.create_task(
+                    mgr.update_destinations(
+                        (cfg_v2,),
+                        allowed_status_urls=(),
+                        senders={"slack": _RecordingSender()},
+                    )
+                )
+                await asyncio.sleep(0)
+                # Enqueue while old worker is still exiting: must NOT be dropped!
+                enqueued = mgr.enqueue(
+                    Alert(severity=Severity.HIGH, title="DuringReload", lines=("2",))
+                )
+                assert enqueued == 1
+                release_send.set()
+                await reload_task
+                await mgr.wait_until_drained(timeout=2.0)
+                assert old_calls == 1
+                assert len(new_payloads) == 1
+                assert "DuringReload" in new_payloads[0]
+            finally:
+                await mgr.stop()
+
+        # Revoked Discord DM recipient in a queued outbox payload must NOT receive the DM.
+        delivered_to: list[str] = []
+
+        async def _dm_transport(
+            uid: str, content: str, allowed_mentions: dict[str, list[str]]
+        ) -> None:
+            _ = (content, allowed_mentions)
+            delivered_to.append(uid)
+
+        dm_cfg = DiscordDmAlertConfig(name="dm", users=("111111111111111111",))
+        sender = DiscordDmSender(dm_cfg, transport=_dm_transport)
+        async with aiohttp.ClientSession() as session:
+            out = await sender.send(
+                '{"content":"hi","users":["111111111111111111","222222222222222222"]}',
+                session=session,
+            )
+            from community_watcher.delivery.base import Delivered
+
+            assert isinstance(out, Delivered)
+            assert delivered_to == ["111111111111111111"]
+
+    asyncio.run(_run())
+
+
+def test_outbox_worker_survives_sqlite_error_and_marks_destination_failing(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    async def _run() -> None:
+        delivered: list[str] = []
+
+        class _OkSender:
+            name = "slack"
+            is_enabled = True
+            startup_disabled_reason = None
+
+            async def send(self, payload_json: str, *, session: aiohttp.ClientSession) -> Any:
+                delivered.append(payload_json)
+                from community_watcher.delivery.base import Delivered
+
+                return Delivered()
+
+        slack_cfg = SlackAlertConfig(
+            name="slack",
+            webhook_env="SLACK",
+            webhook_url=SecretStr("https://hooks.slack.com/services/T1/B1/SecretDbErr"),
+        )
+        with Store(tmp_path / "dberr.db") as store:
+            real_peek = store.peek_oldest_outbox
+            fail_once = {"fail": True}
+
+            def _flaky_peek(dest: str) -> Any:
+                if fail_once["fail"]:
+                    fail_once["fail"] = False
+                    raise sqlite3.OperationalError("database is locked")
+                return real_peek(dest)
+
+            cast(Any, store).peek_oldest_outbox = _flaky_peek
+            mgr = DeliveryManager(
+                store=store,
+                destinations=(slack_cfg,),
+                senders={"slack": _OkSender()},
+            )
+            await mgr.start()
+            try:
+                await asyncio.sleep(0.05)
+                assert mgr.is_destination_failing("slack") is True
+                assert mgr.all_destinations_failing() is True
+                # Worker survived the SQLite error; waking it delivers queued alerts & recovers.
+                mgr.enqueue(Alert(severity=Severity.HIGH, title="AfterDbErr", lines=("ok",)))
+                await mgr.wait_until_drained(timeout=2.0)
+                assert len(delivered) == 1
+                assert mgr.is_destination_failing("slack") is False
+            finally:
+                await mgr.stop()
+
+    asyncio.run(_run())
+
+
+def test_sanitize_telegram_description_scrubs_control_chars_and_line_separators() -> None:
+    tok = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef1234"
+    desc = sanitize_telegram_description(
+        {"description": f"bad\x00\x1b[31m\u2028\u2029err {tok}"},
+        tok,
+    )
+    assert "\x00" not in desc
+    assert "\x1b" not in desc
+    assert "\u2028" not in desc
+    assert "\u2029" not in desc
+    assert "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef1234" not in desc
+    assert "[REDACTED]" in desc

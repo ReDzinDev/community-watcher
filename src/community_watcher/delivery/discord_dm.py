@@ -88,11 +88,12 @@ class DiscordDmSender:
         data = cast(dict[str, object], parsed)
 
         content = str(data.get("content", ""))
+        active_users = set(self._config.users)
         raw_users = data.get("users")
         if not isinstance(raw_users, list):
             users = list(self._config.users)
         else:
-            users = [str(u) for u in cast(list[object], raw_users)]
+            users = [str(u) for u in cast(list[object], raw_users) if str(u) in active_users]
 
         allowed_mentions: dict[str, list[str]] = {"parse": [], "roles": [], "users": []}
 

@@ -37,6 +37,8 @@ def test_dockerfile_meets_security_and_packaging_policy() -> None:
 
     assert "--require-hashes" in text
     assert "requirements.lock" in text
+    assert "requirements-build.lock" in text
+    assert "--no-build-isolation" in text
     assert "PYTHONDONTWRITEBYTECODE=1" in text
     assert "PYTHONUNBUFFERED=1" in text
     assert "DATA_DIR=/data" in text
@@ -91,6 +93,7 @@ def test_gitleaks_config_uses_narrow_and_allowlist_and_discord_webhook_rule() ->
     assert gl_path.exists()
     text = gl_path.read_text(encoding="utf-8")
     assert 'condition = "AND"' in text
+    assert 'regexTarget = "secret"' in text
     assert "discord-webhook-url" in text
 
 

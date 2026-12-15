@@ -887,7 +887,10 @@ class IncidentTracker:
         grouped: dict[tuple[IncidentKind, bool], list[IncidentRecord]],
     ) -> list[IncidentPost]:
         posts: list[IncidentPost] = []
-        ordered_keys = sorted(grouped.keys(), key=lambda pair: (not pair[1], pair[0].value))
+        ordered_keys = sorted(
+            grouped.keys(),
+            key=lambda pair: (not pair[1], -severity_for_kind(pair[0]).rank, pair[0].value),
+        )
         for kind, resolved in ordered_keys:
             items = grouped[(kind, resolved)]
             if not items:

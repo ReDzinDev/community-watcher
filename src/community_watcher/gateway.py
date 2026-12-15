@@ -81,8 +81,10 @@ BOT_ADD_SETTLE_SECONDS = 5.0
 TEST_ALERTS_COOLDOWN_SECONDS = 60.0
 OPERATOR_RETRY_INITIAL_SECONDS = 60.0
 OPERATOR_RETRY_MAX_SECONDS = 900.0
+OPERATOR_REFRESH_INTERVAL_SECONDS = 900.0
 QUERY_MEMBERS_BATCH_SIZE = 100
 SEEN_AUDIT_IDS_MAX = 2_000
+SWEEP_MAX_MESSAGES = 5_000
 
 UNUSUAL_SENDER_NOTE = (
     "Usual senders are this channel's posters over the last 6 months. "
@@ -521,6 +523,25 @@ class WatcherRuntime:
         )
         return len(res.watched)
 
+    def clear_readable_channels(
+        self,
+        server_id: str | None = None,
+        *,
+        channel_id: str | None = None,
+    ) -> None:
+        """Invalidate cached readable channels so live messages wait for the next sweep."""
+        if server_id is None:
+            self._readable_channel_ids.clear()
+            return
+        if channel_id is None:
+            self._readable_channel_ids.pop(server_id, None)
+            return
+        readable = self._readable_channel_ids.get(server_id)
+        if readable is not None:
+            readable.discard(channel_id)
+            if not readable:
+                self._readable_channel_ids.pop(server_id, None)
+
     def mark_catchup_pending(self, server_ids: Iterable[str] | None = None) -> None:
         """Prevent live audit entries from advancing SQLite cursor until catch-up finishes."""
         if not (self._config.modules.bot_watch.enabled or self._config.modules.bot_added):
@@ -779,9 +800,14 @@ class WatcherRuntime:
         discord_status = (
             await self._fetch_status_quote(DISCORD_STATUS_URL) if needs_discord_status else None
         )
+        status_cache: dict[str, str | None] = {}
 
         for post in posts:
-            alert = await self._render_incident_post(post, discord_status=discord_status)
+            alert = await self._render_incident_post(
+                post,
+                discord_status=discord_status,
+                status_cache=status_cache,
+            )
             logger.info(
                 "alert_enqueued kind=%s resolved=%s severity=%s items=%d",
                 post.kind.value,
@@ -791,18 +817,21 @@ class WatcherRuntime:
             )
             self._enqueue_alert(alert)
 
-    async def _render_incident_post(
-        self, post: IncidentPost, *, discord_status: str | None
-    ) -> Alert:
+    def _emit_sync_incident_posts(self, posts: Sequence[IncidentPost]) -> None:
+        """Emit incident posts that require no async status-page lookups (safe inside SQLite tx)."""
+        for post in posts:
+            alert = self._render_sync_incident_post(post)
+            logger.info(
+                "alert_enqueued kind=%s resolved=%s severity=%s items=%d",
+                post.kind.value,
+                post.resolved,
+                alert.severity.value,
+                len(post.items),
+            )
+            self._enqueue_alert(alert)
+
+    def _render_sync_incident_post(self, post: IncidentPost) -> Alert:
         lines: list[str] = []
-        links: list[AlertLink] = []
-        seen_links: set[str] = set()
-
-        def _add_link(label: str, url: str) -> None:
-            if url not in seen_links:
-                seen_links.add(url)
-                links.append(AlertLink(label=label, url=url))
-
         if post.kind is IncidentKind.WATCHER_REMOVED:
             names = ", ".join(self._server_label(i.key.server_id) for i in post.items)
             if post.resolved:
@@ -814,7 +843,56 @@ class WatcherRuntime:
                     lines.append(
                         f"Server: {self._server_label(item.key.server_id)} ({item.key.server_id})"
                     )
-        elif post.kind is IncidentKind.CANT_CHECK_SERVER:
+        else:
+            if len(post.items) == 1:
+                only = post.items[0]
+                bot = self._bot_config(only.key.server_id, only.key.target_id)
+                bot_label = bot.name if bot is not None else only.key.target_id
+                srv_label = self._server_label(only.key.server_id)
+                title = (
+                    f"{bot_label} is back in {srv_label}"
+                    if post.resolved
+                    else f"{bot_label} removed from {srv_label}"
+                )
+            else:
+                title = "Watched bots restored" if post.resolved else "Watched bots removed"
+            for item in post.items:
+                bot = self._bot_config(item.key.server_id, item.key.target_id)
+                bot_label = bot.name if bot is not None else item.key.target_id
+                srv_label = self._server_label(item.key.server_id)
+                if post.resolved:
+                    lines.append(f"{bot_label} ({item.key.target_id}) is back in {srv_label}.")
+                else:
+                    detail = item.detail or "not found in the audit log"
+                    lines.append(f"{bot_label} ({item.key.target_id}) in {srv_label}: {detail}")
+        return Alert(
+            severity=post.severity,
+            title=title,
+            lines=tuple(lines),
+            mention=post.mention,
+            is_resolved=post.resolved,
+        )
+
+    async def _render_incident_post(
+        self,
+        post: IncidentPost,
+        *,
+        discord_status: str | None,
+        status_cache: dict[str, str | None] | None = None,
+    ) -> Alert:
+        lines: list[str] = []
+        links: list[AlertLink] = []
+        seen_links: set[str] = set()
+        cache = status_cache if status_cache is not None else {}
+
+        def _add_link(label: str, url: str) -> None:
+            if url not in seen_links:
+                seen_links.add(url)
+                links.append(AlertLink(label=label, url=url))
+
+        if post.kind in {IncidentKind.WATCHER_REMOVED, IncidentKind.BOT_REMOVED}:
+            return self._render_sync_incident_post(post)
+        if post.kind is IncidentKind.CANT_CHECK_SERVER:
             title = "Server check recovered" if post.resolved else "Can't check Discord server(s)"
             for item in post.items:
                 srv_name = self._server_label(item.key.server_id)
@@ -841,28 +919,6 @@ class WatcherRuntime:
                         f"{srv_name} ({item.key.server_id}): bots added and who removed a bot "
                         "can't be seen until View Audit Log is granted."
                     )
-        elif post.kind is IncidentKind.BOT_REMOVED:
-            if len(post.items) == 1:
-                only = post.items[0]
-                bot = self._bot_config(only.key.server_id, only.key.target_id)
-                bot_label = bot.name if bot is not None else only.key.target_id
-                srv_label = self._server_label(only.key.server_id)
-                title = (
-                    f"{bot_label} is back in {srv_label}"
-                    if post.resolved
-                    else f"{bot_label} removed from {srv_label}"
-                )
-            else:
-                title = "Watched bots restored" if post.resolved else "Watched bots removed"
-            for item in post.items:
-                bot = self._bot_config(item.key.server_id, item.key.target_id)
-                bot_label = bot.name if bot is not None else item.key.target_id
-                srv_label = self._server_label(item.key.server_id)
-                if post.resolved:
-                    lines.append(f"{bot_label} ({item.key.target_id}) is back in {srv_label}.")
-                else:
-                    detail = item.detail or "not found in the audit log"
-                    lines.append(f"{bot_label} ({item.key.target_id}) in {srv_label}: {detail}")
         elif post.kind is IncidentKind.BOT_OFFLINE:
             if len(post.items) == 1:
                 only = post.items[0]
@@ -890,7 +946,9 @@ class WatcherRuntime:
                     lines.append(f"{bot_label} ({item.key.target_id}) in {srv_label}: {state_txt}")
                     if bot is not None and bot.status_page:
                         _add_link(f"{bot.name} Status", bot.status_page)
-                        quote_txt = await self._fetch_status_quote(bot.status_page)
+                        if bot.status_page not in cache:
+                            cache[bot.status_page] = await self._fetch_status_quote(bot.status_page)
+                        quote_txt = cache[bot.status_page]
                         if quote_txt:
                             lines.append(f"{bot.name} status: {quote_txt}")
             if not post.resolved and discord_status:
@@ -1177,14 +1235,15 @@ class WatcherRuntime:
                     detail = _format_removal_detail(resolved_entry, catchup=catchup)
                     key = (server_id, matched_bot.user_id)
                     self._live_bot_removed_gen[key] = self._live_bot_removed_gen.get(key, 0) + 1
-                    posts = self._tracker.record_live_bot_removed(
-                        server_id=server_id,
-                        bot_id=matched_bot.user_id,
-                        detail=detail,
-                        now=now,
-                        utc_now=utc_now,
-                    )
-                    await self._emit_incident_posts(posts)
+                    with self._store.transaction():
+                        posts = self._tracker.record_live_bot_removed(
+                            server_id=server_id,
+                            bot_id=matched_bot.user_id,
+                            detail=detail,
+                            now=now,
+                            utc_now=utc_now,
+                        )
+                        self._emit_sync_incident_posts(posts)
                 completed = True
                 return
 
@@ -1390,15 +1449,19 @@ class WatcherRuntime:
         if server_name:
             self._guild_names[server_id] = server_name
         self._readable_channel_ids.pop(server_id, None)
+        # Hold audit cursor if the watcher is later re-added so entries written during
+        # removal are caught up before any live rejoin event can advance the cursor.
+        self.mark_catchup_pending((server_id,))
         self._live_watcher_removed_gen[server_id] = (
             self._live_watcher_removed_gen.get(server_id, 0) + 1
         )
-        posts = self._tracker.record_live_watcher_removed(
-            server_id=server_id,
-            now=self._mono_clock(),
-            utc_now=self._utc_clock(),
-        )
-        await self._emit_incident_posts(posts)
+        with self._store.transaction():
+            posts = self._tracker.record_live_watcher_removed(
+                server_id=server_id,
+                now=self._mono_clock(),
+                utc_now=self._utc_clock(),
+            )
+            self._emit_sync_incident_posts(posts)
 
     async def handle_guild_available(self, server_id: str) -> None:
         """Run audit catch-up when a previously unavailable watched server returns."""
@@ -1433,6 +1496,7 @@ class WatcherRuntime:
         guild = self._backend.get_guild(srv.id)
         if guild is None:
             self._readable_channel_ids.pop(srv.id, None)
+            self.mark_catchup_pending((srv.id,))
             return ServerPollObservation(server_id=srv.id, watcher_removed=True)
         self._guild_names[srv.id] = guild.name
         if not guild.available:
@@ -1866,9 +1930,25 @@ class _SetupStatusView(discord.ui.View):
         self._owner_id = owner_id
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if not is_server_owner(str(interaction.user.id), self._owner_id):
+        guild = interaction.guild
+        if guild is None or guild.id != self._guild_id:
+            await interaction.response.send_message(
+                "Run `/setup` inside the matching Discord server.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return False
+        live_owner_id = str(guild.owner_id) if guild.owner_id is not None else None
+        if not is_server_owner(str(interaction.user.id), live_owner_id):
             await interaction.response.send_message(
                 "Only the server owner can use `/setup` controls.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return False
+        if not self._client.is_trusted_guild(str(guild.id), live_owner_id):
+            await interaction.response.send_message(
+                "This watcher isn't set up to trust this server.",
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -1909,7 +1989,7 @@ class _SetupStatusView(discord.ui.View):
             summary=summary,
         )
         await interaction.followup.send(
-            summary,
+            summary[:1950],
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -2004,9 +2084,10 @@ class _SetupGroup(app_commands.Group):
             if self._client.runtime is not None
             else 0
         )
-        catchup_failing = (
+        all_catchup_failing = (
             self._client.runtime.catchup_failing() if self._client.runtime is not None else ()
         )
+        catchup_failing = tuple((s, ts) for s, ts in all_catchup_failing if s == sid)
         ctrl = self._client.setup_controller
         if ctrl is not None:
             text = ctrl.format_status_summary(
@@ -2118,7 +2199,7 @@ class _SetupGroup(app_commands.Group):
                 "Discord subscribes to the newly required gateway intent."
             )
         await interaction.response.send_message(
-            summary,
+            summary[:1950],
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -2199,7 +2280,7 @@ class _SetupGroup(app_commands.Group):
             summary=summary,
         )
         await interaction.response.send_message(
-            summary,
+            summary[:1950],
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -2212,7 +2293,11 @@ class _SetupGroup(app_commands.Group):
     ) -> list[app_commands.Choice[str]]:
         guild = interaction.guild
         owner_id = str(guild.owner_id) if guild is not None and guild.owner_id is not None else None
-        if not is_server_owner(str(interaction.user.id), owner_id):
+        if (
+            guild is None
+            or not is_server_owner(str(interaction.user.id), owner_id)
+            or not self._client.is_trusted_guild(str(guild.id), owner_id)
+        ):
             return []
         needle = current.strip().lower()
         choices: list[app_commands.Choice[str]] = []
@@ -2240,7 +2325,7 @@ class _SetupGroup(app_commands.Group):
             summary=summary,
         )
         await interaction.response.send_message(
-            summary,
+            summary[:1950],
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -2253,7 +2338,11 @@ class _SetupGroup(app_commands.Group):
     ) -> list[app_commands.Choice[str]]:
         guild = interaction.guild
         owner_id = str(guild.owner_id) if guild is not None and guild.owner_id is not None else None
-        if guild is None or not is_server_owner(str(interaction.user.id), owner_id):
+        if (
+            guild is None
+            or not is_server_owner(str(interaction.user.id), owner_id)
+            or not self._client.is_trusted_guild(str(guild.id), owner_id)
+        ):
             return []
         srv = next((s for s in self._client.current_config.servers if s.id == str(guild.id)), None)
         if srv is None:
@@ -2299,7 +2388,7 @@ class _SetupGroup(app_commands.Group):
             summary=summary,
         )
         await interaction.followup.send(
-            summary,
+            summary[:1950],
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -2370,7 +2459,7 @@ class _SetupGroup(app_commands.Group):
             summary=summary,
         )
         await interaction.response.send_message(
-            summary,
+            summary[:1950],
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -2477,7 +2566,7 @@ class _SetupGroup(app_commands.Group):
             summary=combined,
         )
         await interaction.response.send_message(
-            combined,
+            combined[:1950],
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -2516,6 +2605,7 @@ class DiscordPyClient(discord.Client):
             member_cache_flags=discord.MemberCacheFlags.none(),
             chunk_guilds_at_startup=False,
             max_messages=None,
+            max_ratelimit_timeout=30.0,
         )
         self._config = config
         self._on_ready_callback = on_ready_callback
@@ -2530,6 +2620,8 @@ class DiscordPyClient(discord.Client):
         self.operator_ids: frozenset[str] = frozenset()
         self._operator_lookup_failures = 0
         self._operator_retry_at = 0.0
+        self._operator_loaded_at: float | None = None
+        self._operator_is_team = False
         self._operator_lookup_in_flight = False
         self._mono_clock: Callable[[], float] = time.monotonic
         self._last_test_alerts_at: float | None = None
@@ -2560,15 +2652,46 @@ class DiscordPyClient(discord.Client):
         ctrl = self._setup_controller
         return ctrl is not None and not self.operator_ids and ctrl.trusts_by_operator()
 
+    def _operator_team_refresh_due(self) -> bool:
+        return (
+            self._operator_is_team
+            and self._operator_loaded_at is not None
+            and self._mono_clock() - self._operator_loaded_at >= OPERATOR_REFRESH_INTERVAL_SECONDS
+        )
+
     async def retry_operator_lookup(self) -> None:
-        """Retry a failed owner lookup once its backoff has passed (called after each poll)."""
-        if (
-            self.operator_ids
-            or self._operator_lookup_failures == 0
-            or self._mono_clock() < self._operator_retry_at
-        ):
+        """Retry a failed owner lookup once its backoff has passed, or refresh team membership."""
+        if self.operator_ids:
+            if self._operator_team_refresh_due():
+                await self._lookup_operators()
+            return
+        if self._operator_lookup_failures == 0 or self._mono_clock() < self._operator_retry_at:
             return
         await self._lookup_operators()
+
+    async def _revoke_untrusted_monitored_guilds(self) -> None:
+        """Disable monitoring for any joined guild that lost host trust (e.g. team removal)."""
+        ctrl = self._setup_controller
+        if ctrl is None or self.operator_lookup_pending:
+            return
+        monitored_ids = {s.id for s in self._config.servers}
+        latest_cfg = self._config
+        changed = False
+        for guild in list(self.guilds):
+            sid = str(guild.id)
+            if guild.unavailable or sid not in monitored_ids:
+                continue
+            owner_id = str(guild.owner_id) if guild.owner_id is not None else None
+            if not self.is_trusted_guild(sid, owner_id):
+                latest_cfg, _ = ctrl.set_server_enabled(sid, enabled=False)
+                self._synced_guild_ids.discard(guild.id)
+                self.tree.clear_commands(guild=guild)
+                changed = True
+                logger.info("guild_trust_revoked server=%s", sid)
+        if changed:
+            self._config = latest_cfg
+            if self._on_config_updated is not None:
+                await self._on_config_updated(latest_cfg)
 
     async def _lookup_operators(self) -> None:
         """Look up the application's owner; after an earlier failure, enrol what it skipped."""
@@ -2577,15 +2700,18 @@ class DiscordPyClient(discord.Client):
         self._operator_lookup_in_flight = True
         try:
             recovering = self._operator_lookup_failures > 0
-            if await self._load_operator_ids() and recovering:
-                for guild in list(self.guilds):
-                    if not guild.unavailable:
-                        await self._auto_enroll_guild(guild)
+            if await self._load_operator_ids():
+                if recovering:
+                    for guild in list(self.guilds):
+                        if not guild.unavailable:
+                            await self._sync_setup_commands_for_guild(guild)
+                            await self._auto_enroll_guild(guild)
+                await self._revoke_untrusted_monitored_guilds()
         finally:
             self._operator_lookup_in_flight = False
 
     async def _load_operator_ids(self) -> bool:
-        """Record who owns the Discord application (its owner, or its team's members)."""
+        """Record who owns the Discord application (its owner, or non-read-only team members)."""
         try:
             app_info = await self.application_info()
         except Exception as exc:
@@ -2611,12 +2737,16 @@ class DiscordPyClient(discord.Client):
                 str(member.id)
                 for member in team.members
                 if member.membership_state is discord.TeamMembershipState.accepted
+                and getattr(member, "role", None) != discord.TeamMemberRole.read_only
             }
             if team.owner_id is not None:
                 ids.add(str(team.owner_id))
+            self._operator_is_team = True
         else:
             ids = {str(app_info.owner.id)}
+            self._operator_is_team = False
         self.operator_ids = frozenset(ids)
+        self._operator_loaded_at = self._mono_clock()
         if self._operator_lookup_failures:
             logger.info("operator_lookup_recovered failures=%d", self._operator_lookup_failures)
             self._operator_lookup_failures = 0
@@ -2632,15 +2762,21 @@ class DiscordPyClient(discord.Client):
         error: app_commands.AppCommandError,
     ) -> None:
         logger.error("slash_command_error error=%s", type(error).__name__)
-        if not interaction.response.is_done():
-            try:
+        try:
+            if not interaction.response.is_done():
                 await interaction.response.send_message(
                     "Setup command failed; check watcher logs.",
                     ephemeral=True,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
-            except Exception:
-                return
+            else:
+                await interaction.followup.send(
+                    "Setup command failed; check watcher logs.",
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+        except Exception:
+            return
 
     async def apply_setup_change(
         self,
@@ -2650,11 +2786,10 @@ class DiscordPyClient(discord.Client):
         new_config: AppConfig,
         summary: str,
     ) -> None:
-        """Apply hot-reloaded config, log change, and emit a quiet LOW audit trail alert."""
-        self._config = new_config
-        if self._on_config_updated is not None:
-            await self._on_config_updated(new_config)
+        """Emit an un-suppressible audit trail alert before applying hot-reloaded config."""
         logger.info("setup_updated server=%s actor=%s", guild.id, actor_id)
+        # Enqueue BEFORE swapping destinations/min_severity so a change that disables
+        # destinations or raises min_severity still alerts the pre-change destinations.
         if self._enqueue_audit_alert is not None:
             self._enqueue_audit_alert(
                 Alert(
@@ -2665,8 +2800,12 @@ class DiscordPyClient(discord.Client):
                         summary,
                     ),
                     mention=False,
+                    bypass_min_severity=True,
                 )
             )
+        self._config = new_config
+        if self._on_config_updated is not None:
+            await self._on_config_updated(new_config)
 
     def trigger_setup_test_alerts(self) -> str:
         """Queue `[TEST]` sample alerts and return a short ephemeral status message."""
@@ -2704,6 +2843,8 @@ class DiscordPyClient(discord.Client):
             if guild.unavailable or sid in skip:
                 continue
             owner_id = str(guild.owner_id) if guild.owner_id is not None else None
+            if not self.is_trusted_guild(sid, owner_id):
+                continue
             preset_bots, _ = await _detect_guild_bots(guild, self.watcher_user_id)
             preset_keys = tuple(b.preset_key for b in preset_bots if b.preset_key is not None)
             results.append((sid, owner_id, preset_keys))
@@ -2711,6 +2852,10 @@ class DiscordPyClient(discord.Client):
 
     async def _sync_setup_commands_for_guild(self, guild: discord.Guild) -> None:
         if guild.id in self._synced_guild_ids:
+            return
+        raw_owner = getattr(guild, "owner_id", None)
+        owner_id = str(raw_owner) if raw_owner is not None else None
+        if not self.is_trusted_guild(str(guild.id), owner_id):
             return
         try:
             self.tree.copy_global_to(guild=guild)
@@ -2926,6 +3071,8 @@ class DiscordPyClient(discord.Client):
         collected: list[ChannelMessage] = []
         async for raw_msg in channel.history(limit=None, after=after_obj, oldest_first=True):
             collected.append(convert_discord_message(raw_msg))
+            if len(collected) >= SWEEP_MAX_MESSAGES:
+                break
         return collected
 
     async def send_dm(
@@ -2968,7 +3115,9 @@ class DiscordPyClient(discord.Client):
     async def on_ready(self) -> None:
         self._gateway_connected = True
         logger.info("gateway_ready user_id=%s guilds=%d", self.watcher_user_id, len(self.guilds))
-        if self._setup_controller is not None and not self.operator_ids:
+        if self._setup_controller is not None and (
+            not self.operator_ids or self._operator_team_refresh_due()
+        ):
             await self._lookup_operators()
         if self.runtime is not None:
             self.runtime.mark_catchup_pending()
@@ -2989,16 +3138,23 @@ class DiscordPyClient(discord.Client):
     async def on_guild_join(self, guild: discord.Guild) -> None:
         await self._sync_setup_commands_for_guild(guild)
         await self._auto_enroll_guild(guild)
+        sid = str(guild.id)
+        if self.runtime is not None and any(s.id == sid for s in self._config.servers):
+            self.runtime.mark_catchup_pending((sid,))
+            await self.runtime.run_audit_catchup(sid)
 
     async def _auto_enroll_guild(self, guild: discord.Guild) -> None:
         ctrl = self._setup_controller
-        if ctrl is not None and not ctrl.has_guild_setup(str(guild.id)):
+        sid = str(guild.id)
+        if ctrl is not None and not ctrl.has_guild_setup(sid):
+            owner_id = str(guild.owner_id) if guild.owner_id is not None else None
+            if not self.is_trusted_guild(sid, owner_id):
+                return
             try:
                 preset_bots, _ = await _detect_guild_bots(guild, self.watcher_user_id)
                 preset_keys = tuple(b.preset_key for b in preset_bots if b.preset_key is not None)
-                owner_id = str(guild.owner_id) if guild.owner_id is not None else None
                 new_cfg, enrolled = ctrl.auto_enroll_guild(
-                    str(guild.id),
+                    sid,
                     owner_id=owner_id,
                     operator_ids=self.operator_ids,
                     detected_presets=preset_keys,
@@ -3011,13 +3167,38 @@ class DiscordPyClient(discord.Client):
                     if self._on_config_updated is not None:
                         await self._on_config_updated(new_cfg)
                     if self.runtime is not None:
-                        await self.runtime.run_audit_catchup(str(guild.id))
+                        await self.runtime.run_audit_catchup(sid)
             except Exception as exc:
                 logger.warning(
                     "guild_auto_enroll_failed server=%s error=%s",
                     guild.id,
                     type(exc).__name__,
                 )
+
+    async def on_guild_update(self, before: discord.Guild, after: discord.Guild) -> None:
+        if before.owner_id == after.owner_id or self._setup_controller is None:
+            return
+        sid = str(after.id)
+        new_owner = str(after.owner_id) if after.owner_id is not None else None
+        if self.is_trusted_guild(sid, new_owner):
+            await self._sync_setup_commands_for_guild(after)
+            return
+        if self.operator_lookup_pending:
+            return
+        self._synced_guild_ids.discard(after.id)
+        self.tree.clear_commands(guild=after)
+        if any(s.id == sid for s in self._config.servers):
+            new_cfg, _ = self._setup_controller.set_server_enabled(sid, enabled=False)
+            self._config = new_cfg
+            if self._on_config_updated is not None:
+                await self._on_config_updated(new_cfg)
+            logger.info("guild_ownership_trust_revoked server=%s", sid)
+
+    async def on_guild_channel_update(
+        self, before: discord.abc.GuildChannel, after: discord.abc.GuildChannel
+    ) -> None:
+        if self.runtime is not None and before.overwrites != after.overwrites:
+            self.runtime.clear_readable_channels(str(after.guild.id), channel_id=str(after.id))
 
     async def on_resumed(self) -> None:
         self._gateway_connected = True
@@ -3031,11 +3212,13 @@ class DiscordPyClient(discord.Client):
     async def on_disconnect(self) -> None:
         self._gateway_connected = False
         if self.runtime is not None:
+            self.runtime.clear_readable_channels()
             self.runtime.mark_catchup_pending()
         logger.warning("gateway_disconnected")
 
     async def on_guild_unavailable(self, guild: discord.Guild) -> None:
         if self.runtime is not None:
+            self.runtime.clear_readable_channels(str(guild.id))
             self.runtime.mark_catchup_pending((str(guild.id),))
 
     async def on_guild_available(self, guild: discord.Guild) -> None:
@@ -3045,6 +3228,7 @@ class DiscordPyClient(discord.Client):
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         self._synced_guild_ids.discard(guild.id)
+        self.tree.clear_commands(guild=guild)
         if self.runtime is not None:
             await self.runtime.handle_guild_remove(str(guild.id), server_name=guild.name)
 

@@ -330,3 +330,23 @@ def test_links_reject_traversal_and_delimiter_injection_and_escape_pipes_and_amp
     assert f"[Jump\\|Now](<{VALID_MSG_URL}>)" in dc_out.content
     assert "evil.com" not in dc_out.content
     assert "invite/scam" not in dc_out.content
+
+
+def test_telegram_punctuation_commands_and_combining_mark_domains_are_defanged() -> None:
+    # Punctuation-preceded Telegram commands (like server names inside "(...)") must be defanged.
+    for payload in ("(/start)", "[/help]", '"/admin"', "foo(/bot_cmd)"):
+        tg = escape_telegram_html(payload)
+        plain = escape_plain(payload)
+        assert "/start" not in tg and "/help" not in tg and "/admin" not in tg
+        assert "/bot_cmd" not in tg
+        assert "/start" not in plain and "/help" not in plain and "/admin" not in plain
+        assert "/bot_cmd" not in plain
+
+    # Both NFD precomposable (cafe\u0301.com) and non-precomposable (x\u0301.com, a\u0308\u0301.com)
+    # domain dots must be defanged with ZWSP across all escapers.
+    for domain in ("cafe\u0301.com", "x\u0301.com", "a\u0308\u0301.example"):
+        for fn in (escape_slack, escape_telegram_html, escape_discord, escape_plain):
+            escaped = fn(domain)
+            assert ".com" not in escaped
+            assert ".example" not in escaped
+            assert ".\u200b" in escaped or "\\.\u200b" in escaped or ".\\u200b" in escaped

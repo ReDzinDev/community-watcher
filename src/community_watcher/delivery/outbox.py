@@ -49,28 +49,50 @@ def compute_backoff_seconds(attempts: int) -> float:
     return min(BACKOFF_INITIAL_SECONDS * (2**exp), BACKOFF_MAX_SECONDS)
 
 
+def _expand_redaction_variants(secrets: Sequence[str]) -> set[str]:
+    expanded: set[str] = set()
+    for raw in secrets:
+        if not raw:
+            continue
+        expanded.add(raw)
+        repr_inner = repr(raw)[1:-1]
+        if repr_inner:
+            expanded.add(repr_inner)
+        encoded = quote(raw, safe="")
+        if encoded:
+            expanded.add(encoded)
+        for line in raw.splitlines():
+            stripped = line.strip(" \t\ufeff")
+            if len(stripped) >= 4:
+                expanded.add(stripped)
+                expanded.add(quote(stripped, safe=""))
+            if ":" in stripped:
+                suffix = stripped.split(":", 1)[1]
+                if len(suffix) >= 20:
+                    expanded.add(suffix)
+                    expanded.add(quote(suffix, safe=""))
+            if "/api/webhooks/" in stripped:
+                tail = stripped.rsplit("/", 1)[-1]
+                if len(tail) >= 10:
+                    expanded.add(tail)
+                    expanded.add(quote(tail, safe=""))
+    return expanded
+
+
 class SecretRedactingFilter(logging.Filter):
     """Defense-in-depth logging filter scrubbing secrets from messages, exc_info, and stacks."""
 
     def __init__(self, secrets: Sequence[str]) -> None:
         super().__init__()
-        expanded: set[str] = set()
-        for raw in secrets:
-            if not raw:
-                continue
-            expanded.add(raw)
-            repr_inner = repr(raw)[1:-1]
-            if repr_inner:
-                expanded.add(repr_inner)
-            encoded = quote(raw, safe="")
-            if encoded:
-                expanded.add(encoded)
-            for line in raw.splitlines():
-                stripped = line.strip(" \t\ufeff")
-                if len(stripped) >= 4:
-                    expanded.add(stripped)
-                    expanded.add(quote(stripped, safe=""))
-        self._secrets = tuple(sorted(expanded, key=len, reverse=True))
+        self._expanded: set[str] = _expand_redaction_variants(secrets)
+        self._secrets: tuple[str, ...] = tuple(sorted(self._expanded, key=len, reverse=True))
+
+    def add_secrets(self, secrets: Sequence[str]) -> None:
+        """Register additional secrets at runtime (e.g. after SQLite /setup hot-reload)."""
+        added = _expand_redaction_variants(secrets)
+        if added - self._expanded:
+            self._expanded.update(added)
+            self._secrets = tuple(sorted(self._expanded, key=len, reverse=True))
 
     def _scrub(self, text: str) -> str:
         out = text
@@ -184,10 +206,41 @@ class DeliveryManager:
             desired: dict[str, AlertDestinationConfig] = {d.name: d for d in destinations}
 
             to_stop: list[_DestinationState] = []
+            to_start: list[_DestinationState] = []
+
+            # Build and swap new/modified states BEFORE awaiting old worker shutdown so
+            # concurrent enqueue() calls never see a gap where a modified destination is absent.
             for name in list(self._states):
                 existing = self._states[name]
-                if name not in desired or existing.config != desired[name]:
+                if name not in desired:
                     to_stop.append(self._states.pop(name))
+                elif existing.config != desired[name]:
+                    to_stop.append(existing)
+                    dest = desired[name]
+                    sender = (
+                        senders[dest.name]
+                        if senders is not None and dest.name in senders
+                        else self._build_sender(dest, dm_transport=self._dm_transport)
+                    )
+                    if isinstance(sender, TelegramSender):
+                        sender.set_chat_migrated_callback(self._handle_telegram_chat_migrated)
+                    replacement = _DestinationState(config=dest, sender=sender)
+                    self._states[dest.name] = replacement
+                    to_start.append(replacement)
+
+            for dest in destinations:
+                if dest.name in self._states:
+                    continue
+                sender = (
+                    senders[dest.name]
+                    if senders is not None and dest.name in senders
+                    else self._build_sender(dest, dm_transport=self._dm_transport)
+                )
+                if isinstance(sender, TelegramSender):
+                    sender.set_chat_migrated_callback(self._handle_telegram_chat_migrated)
+                added = _DestinationState(config=dest, sender=sender)
+                self._states[dest.name] = added
+                to_start.append(added)
 
             for st in to_stop:
                 st.stopped = True
@@ -198,25 +251,17 @@ class DeliveryManager:
             for st in to_stop:
                 st.task = None
 
-            for dest in destinations:
-                if dest.name in self._states:
-                    continue
-                if senders is not None and dest.name in senders:
-                    sender = senders[dest.name]
-                else:
-                    sender = self._build_sender(dest, dm_transport=self._dm_transport)
-                if isinstance(sender, TelegramSender):
-                    sender.set_chat_migrated_callback(self._handle_telegram_chat_migrated)
-                st = _DestinationState(config=dest, sender=sender)
-                self._states[dest.name] = st
-                if self._started:
+            if self._started:
+                for st in to_start:
                     if not st.sender.is_enabled:
                         st.failing = True
                         st.ever_failed = True
-                        logger.error("delivery destination=%s error=StartupDisabled", dest.name)
+                        logger.error(
+                            "delivery destination=%s error=StartupDisabled", st.config.name
+                        )
                     else:
                         st.task = asyncio.create_task(
-                            self._worker_loop(st), name=f"delivery-{dest.name}"
+                            self._worker_loop(st), name=f"delivery-{st.config.name}"
                         )
 
     def is_destination_failing(self, name: str) -> bool:
@@ -396,71 +441,83 @@ class DeliveryManager:
             raise RuntimeError("delivery worker started without an active HTTP session")
         dest_name = st.config.name
         while not self._stop_event.is_set() and not st.stopped:
-            row = self._store.peek_oldest_outbox(dest_name)
-            if row is None:
-                await self._sleep_interruptible(st, 1.0)
-                continue
-
-            now = self._clock()
-            if now - row.created_at >= OUTBOX_RETENTION:
-                logger.warning("delivery destination=%s error=OutboxRowExpired", dest_name)
-                self._store.delete_outbox(row.id)
-                continue
-
-            wait_s = (row.next_attempt_at - now).total_seconds()
-            if wait_s > 0:
-                if now - row.created_at >= self._stall_after:
-                    self._notify_cant_deliver(dest_name)
-                await self._sleep_interruptible(st, min(wait_s, 1.0))
-                continue
-
-            st.busy = True
             try:
-                outcome = await st.sender.send(row.payload_json, session=session)
-            except Exception as exc:
-                err_name = type(exc).__name__
-                logger.warning("delivery destination=%s error=%s", dest_name, err_name)
-                outcome = TransientError(error_type=err_name)
-            finally:
-                st.busy = False
+                row = self._store.peek_oldest_outbox(dest_name)
+                if row is None:
+                    await self._sleep_interruptible(st, 1.0)
+                    continue
 
-            now_after = self._clock()
-            if isinstance(outcome, Delivered):
-                self._store.delete_outbox(row.id)
-                self._notify_recovered(dest_name)
-            elif isinstance(outcome, (DeliveredWithRefusal, Refused)):
-                self._store.delete_outbox(row.id)
-                self._notify_cant_deliver(dest_name)
-            elif isinstance(outcome, RateLimited):
-                self._store.reschedule_outbox(
-                    row.id,
-                    next_attempt_at=now_after + dt.timedelta(seconds=outcome.retry_after),
-                    attempts=row.attempts + 1,
-                )
-                if now_after - row.created_at >= self._stall_after:
+                now = self._clock()
+                if now - row.created_at >= OUTBOX_RETENTION:
+                    logger.warning("delivery destination=%s error=OutboxRowExpired", dest_name)
+                    self._store.delete_outbox(row.id)
+                    continue
+
+                wait_s = (row.next_attempt_at - now).total_seconds()
+                if wait_s > 0:
+                    if now - row.created_at >= self._stall_after:
+                        self._notify_cant_deliver(dest_name)
+                    await self._sleep_interruptible(st, min(wait_s, 1.0))
+                    continue
+
+                st.busy = True
+                try:
+                    outcome = await st.sender.send(row.payload_json, session=session)
+                except Exception as exc:
+                    err_name = type(exc).__name__
+                    logger.warning("delivery destination=%s error=%s", dest_name, err_name)
+                    outcome = TransientError(error_type=err_name)
+                finally:
+                    st.busy = False
+
+                now_after = self._clock()
+                if isinstance(outcome, Delivered):
+                    self._store.delete_outbox(row.id)
+                    self._notify_recovered(dest_name)
+                elif isinstance(outcome, (DeliveredWithRefusal, Refused)):
+                    self._store.delete_outbox(row.id)
                     self._notify_cant_deliver(dest_name)
-            elif isinstance(outcome, TransientError):
-                delay = compute_backoff_seconds(row.attempts)
-                self._store.reschedule_outbox(
-                    row.id,
-                    next_attempt_at=now_after + dt.timedelta(seconds=delay),
-                    attempts=row.attempts + 1,
-                )
-                if now_after - row.created_at >= self._stall_after:
+                elif isinstance(outcome, RateLimited):
+                    self._store.reschedule_outbox(
+                        row.id,
+                        next_attempt_at=now_after + dt.timedelta(seconds=outcome.retry_after),
+                        attempts=row.attempts + 1,
+                    )
+                    if now_after - row.created_at >= self._stall_after:
+                        self._notify_cant_deliver(dest_name)
+                elif isinstance(outcome, TransientError):
+                    delay = compute_backoff_seconds(row.attempts)
+                    self._store.reschedule_outbox(
+                        row.id,
+                        next_attempt_at=now_after + dt.timedelta(seconds=delay),
+                        attempts=row.attempts + 1,
+                    )
+                    if now_after - row.created_at >= self._stall_after:
+                        self._notify_cant_deliver(dest_name)
+                else:
+                    if outcome.refused_any:
+                        self._notify_cant_deliver(dest_name)
+                    delay = (
+                        outcome.outcome.retry_after
+                        if isinstance(outcome.outcome, RateLimited)
+                        else compute_backoff_seconds(row.attempts)
+                    )
+                    self._store.reschedule_outbox(
+                        row.id,
+                        next_attempt_at=now_after + dt.timedelta(seconds=delay),
+                        attempts=row.attempts + 1,
+                        payload_json=outcome.remaining_payload_json,
+                    )
+                    if now_after - row.created_at >= self._stall_after:
+                        self._notify_cant_deliver(dest_name)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                st.busy = False
+                logger.error("delivery destination=%s error=%s", dest_name, type(exc).__name__)
+                st.ever_failed = True
+                try:
                     self._notify_cant_deliver(dest_name)
-            else:
-                if outcome.refused_any:
-                    self._notify_cant_deliver(dest_name)
-                delay = (
-                    outcome.outcome.retry_after
-                    if isinstance(outcome.outcome, RateLimited)
-                    else compute_backoff_seconds(row.attempts)
-                )
-                self._store.reschedule_outbox(
-                    row.id,
-                    next_attempt_at=now_after + dt.timedelta(seconds=delay),
-                    attempts=row.attempts + 1,
-                    payload_json=outcome.remaining_payload_json,
-                )
-                if now_after - row.created_at >= self._stall_after:
-                    self._notify_cant_deliver(dest_name)
+                except Exception:
+                    st.failing = True
+                await self._sleep_interruptible(st, BACKOFF_INITIAL_SECONDS)

@@ -1,4 +1,8 @@
 .env
+.env.*
+config.yaml
+config.local.yaml
+HANDOFF.md
 data/
 .claude/playbook-gate.log
 __pycache__/

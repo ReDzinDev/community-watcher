@@ -47,11 +47,17 @@ def _parse_telegram_json(raw: bytes) -> dict[str, object]:
 
 
 def sanitize_telegram_description(payload: dict[str, object], token: str) -> str:
-    """Extract Telegram's `description` field with all token variants scrubbed."""
+    """Extract Telegram's `description` field with control chars and token variants scrubbed."""
     desc = payload.get("description")
     if not isinstance(desc, str):
         return ""
-    cleaned = desc.replace("\r", " ").replace("\n", " ").strip()
+    cleaned = "".join(
+        " "
+        if (ch in "\r\n\t\ufeff\u0085\u2028\u2029" or ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F)
+        else ch
+        for ch in desc
+    )
+    cleaned = " ".join(cleaned.split())
     if token:
         variants = [token, quote(token, safe="")]
         if ":" in token:

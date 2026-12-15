@@ -10,14 +10,15 @@ regex = '''https://discord\.com/api/webhooks/[0-9]{15,21}/[A-Za-z0-9._-]{20,}'''
 keywords = ["discord.com/api/webhooks"]
 
 # Narrow allowlist for synthetic test fixtures in tests/ only.
-# Uses AND so real tokens accidentally pasted into tests/ still fail CI.
+# Uses AND + regexTarget = "secret" so real tokens accidentally pasted into tests/
+# (even next to variable names like api_secret) still fail CI.
 [[allowlists]]
 description = "Synthetic test fixtures in tests/ only"
 condition = "AND"
 paths = [
   '''^tests/''',
 ]
-regexTarget = "match"
+regexTarget = "secret"
 regexes = [
   '''123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ''',
   '''(?i)(fake|secret|dummy|placeholder|sample)''',
