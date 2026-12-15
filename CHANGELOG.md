@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Security
+- Added `SECURITY-POLICY.md` and completed a security audit (`security-audit/2026-12-15-audit-summary.md`) with regression tests across all remediated issues:
+  - Seeded `SecretRedactingFilter` with all Zero-YAML secret env vars (including `TELEGRAM_BOT_TOKEN` before `TELEGRAM_CHAT_ID` is configured), expanded Telegram/Discord webhook secret suffixes, and dynamically refreshed filter secrets on SQLite load and `/setup` hot-reload.
+  - Enqueued `/setup` audit alerts with `bypass_min_severity=True` **before** applying hot-reloaded destinations, with non-secret itemized field summaries from `update_alert_options`.
+  - Re-verified live `guild.owner_id`, matching `guild_id`, and `is_trusted_guild` inside `_SetupStatusView.interaction_check` and `/setup` autocomplete handlers.
+  - Excluded `discord.TeamMemberRole.read_only` team members from operator trust, added periodic 15-minute team-membership refresh, and added `on_guild_update` trust revocation when guild ownership leaves trusted operators.
+  - Enforced strict Slack/Telegram mention token allowlists (`<!here>`, `<!channel>`, `<!everyone>`, `<@U...>`, `<!subteam^S...>`, `@username`) across `/setup alerts`, SQLite state, and Zero-YAML env vars, with explicit clear overrides and `escape_discord` escaping on untrusted guild/bot names in `/setup` replies.
+  - Hardened alert escaping for punctuation-preceded Telegram commands (e.g. `(/start)`), Unicode NFD/combining-mark domain dots (`cafe\u0301.com`, `x\u0301.com`), and control characters in Telegram API error descriptions.
+  - Isolated per-guild `custom_bot_names`, filtered `/setup status` `catchup_failing` to the current guild, gated pre-trust discovery/command sync before REST calls, cleared guild commands on `on_guild_remove`, capped channel sweeps at 5,000 messages/poll, and ordered `HIGH` incidents ahead of `MEDIUM` status-page fetches with per-poll status-page caching.
+  - Prevented alert loss on concurrent `enqueue()` during `DeliveryManager.update_destinations`, intersected queued Discord DM recipients with active `config.users` on send, made outbox workers resilient to transient SQLite errors, marked audit catch-up pending on guild removal and ran catch-up on rejoin, cleared readable-channel caches on disconnect/unavailable/channel overwrite changes, and wrapped live `BOT_REMOVED`/`WATCHER_REMOVED` persistence + outbox enqueue in one transaction.
+  - Hardened `.gitleaks.toml` `tests/` allowlist to `regexTarget = "secret"`, added hash-pinned `requirements-build.lock` + `--no-build-isolation` PEP 517 wheel build in `Dockerfile`, and expanded `.gitignore`.
 - `/setup` and Zero-YAML auto-enrol now only work in servers the host vouched for: those listed in `WATCH_SERVERS`, or, when it is unset, servers owned by the Discord application's owner or a member of its team (one who accepted the team invite). In YAML mode `/setup status` and `/setup test-alerts` only work in servers listed under `servers:`. Saved `/setup` rows for servers outside `WATCH_SERVERS` are ignored. If you host the watcher for a server you do not own, set `WATCH_SERVERS` to that server's ID.
 - `/setup test-alerts` (command and status button) sends at most one batch of samples every 60 seconds.
 
@@ -31,5 +41,9 @@ All notable changes to this project will be documented in this file.
 - When the lookup of the Discord application's owner fails at startup and `WATCH_SERVERS` is unset, the watcher now retries it after each poll (first after 1 minute, then backing off to every 15 minutes) and auto-enrols the owner's servers once it succeeds. Before, one transient Discord or network error left those servers unwatched and `/setup` refused them until a restart. Until the lookup succeeds, `/setup` says the owner couldn't be verified yet and to try again, and no server is trusted because of the failure. The failure is logged once as a warning, the recovery as info.
 
 ### Added
+- Full production `README.md` covering Zero-YAML + `/setup` (Railway/PaaS), YAML + Docker Compose (VPS), permissions/intents matrix, bundled presets, storage retention, and security policy.
+- Release workflow (`.github/workflows/release.yml`) on signed `v*` tags: verifies GitHub-verified annotated signed tags, builds and pushes multi-arch (`linux/amd64`, `linux/arm64`) images to GHCR with SPDX SBOM and SLSA build provenance attestation (`actions/attest-build-provenance`).
+- Preset drift checker (`scripts/check_presets.py`, `tests/test_check_presets.py`) and monthly/manual `.github/workflows/presets.yml` workflow verifying all 18 presets against Discord's application RPC endpoint and vendor sources.
+- Verification skill (`.claude/skills/verify/SKILL.md`), feature map (`docs/feature-map.md`), and review checklist (`REVIEW.md`).
 - A server whose audit-log catch-up keeps failing is now visible. `/setup status` shows `Audit-log catch-up: ok`, or the number of servers where it is failing with each server's ID and the time of the first failure. Once a server's catch-up has failed for 10 minutes the watcher sends one MEDIUM alert with the server ID (it ignores `min_severity`), and one resolved alert when catch-up works again; nothing in between.
 - Initial project scaffold, Apache-2.0 license, and hashed dependency lockfile.

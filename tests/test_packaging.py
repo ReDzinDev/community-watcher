@@ -14,6 +14,7 @@ COMPOSE_FILE = REPO_ROOT / "docker-compose.yml"
 DOCKERIGNORE = REPO_ROOT / ".dockerignore"
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 PRESETS_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "presets.yml"
+RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
 DEPENDABOT = REPO_ROOT / ".github" / "dependabot.yml"
 
 _PINNED_FROM_RE = re.compile(r"^FROM\s+\S+@sha256:[0-9a-f]{64}(\s+AS\s+\S+)?$", re.IGNORECASE)
@@ -150,6 +151,49 @@ def test_presets_workflow_pins_actions_and_scopes_permissions() -> None:
                 if uses.startswith("actions/checkout@"):
                     step_with = cast(dict[str, object], step.get("with") or {})
                     assert step_with.get("persist-credentials") is False
+
+
+def test_release_workflow_pins_actions_verifies_signed_tags_and_scopes_permissions() -> None:
+    assert RELEASE_WORKFLOW.exists(), ".github/workflows/release.yml is missing"
+    raw: object = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))
+    assert isinstance(raw, dict)
+    raw_doc = cast(dict[object, object], raw)
+    assert raw_doc.get("permissions") == {}
+    triggers = cast(dict[str, object], raw_doc.get("on") or raw_doc.get(True))
+    push_cfg = cast(dict[str, object], triggers["push"])
+    assert "v*" in cast(list[object], push_cfg["tags"])
+
+    jobs = cast(dict[str, object], raw_doc["jobs"])
+    assert {"verify-tag", "publish"}.issubset(set(jobs))
+    verify_job = cast(dict[str, object], jobs["verify-tag"])
+    assert verify_job.get("permissions") == {"contents": "read"}
+
+    publish_job = cast(dict[str, object], jobs["publish"])
+    assert publish_job.get("needs") == "verify-tag"
+    assert publish_job.get("permissions") == {
+        "contents": "read",
+        "packages": "write",
+        "id-token": "write",
+        "attestations": "write",
+    }
+
+    uses_seen: list[str] = []
+    for job_name, job_obj in jobs.items():
+        job = cast(dict[str, object], job_obj)
+        steps = cast(list[dict[str, object]], job["steps"])
+        for step in steps:
+            uses = step.get("uses")
+            if isinstance(uses, str):
+                uses_seen.append(uses)
+                assert _PINNED_USES_RE.fullmatch(uses), (
+                    f"Action in {job_name} must be pinned to 40-char commit SHA: {uses}"
+                )
+                if uses.startswith("actions/checkout@"):
+                    step_with = cast(dict[str, object], step.get("with") or {})
+                    assert step_with.get("persist-credentials") is False
+
+    assert any(u.startswith("docker/build-push-action@") for u in uses_seen)
+    assert any(u.startswith("actions/attest-build-provenance@") for u in uses_seen)
 
 
 def test_dependabot_covers_pip_docker_and_github_actions() -> None:

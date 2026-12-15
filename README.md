@@ -2,15 +2,197 @@
 
 Self-hosted Discord security watcher with minimum permissions.
 
+`community-watcher` monitors your Discord servers for high-signal security events that indicate a compromised moderator account, bot removal, rogue bot installation, or unauthorized post in a read-only/announcement channel—and delivers alerts out-of-band to Slack, Telegram, a separate Discord webhook, or Discord DMs.
+
+## What it watches
+
+| Module | What it detects | Default severity |
+|---|---|---|
+| `bot_watch` | Watched security bots removed (kicked, banned, or integration deleted), with audit-log attribution; optional sustained-offline alerting (`offline_after`, default `10m`) | **HIGH** (removed) / **MEDIUM** (offline) |
+| `bot_added` | Any new non-watched bot added to a server, graded by its effective permissions (dangerous permissions like Administrator / Manage Roles / Manage Webhooks / Ban / Kick vs. basic permissions) | **HIGH** (dangerous perms or unknown) / **MEDIUM** (basic) |
+| `channel_watch` | Messages in read-only or announcement channels from anyone who has not posted in that channel during the last 6 months (including webhooks, crossposts, and slash-command/interaction users) | **HIGH** |
+| Health & tamper visibility | Watcher removed from a server, `View Audit Log` revoked, unreadable watched channels, sustained audit-log catch-up failure (10m+), delivery refusal/stall (15m+), and optional dead-man's-switch heartbeat (`HEARTBEAT_URL`) | **HIGH** (watcher removed, audit-log revoked) / **MEDIUM** (degraded health) |
+
+Every alert is persisted in a local SQLite outbox (`/data/watcher.db`) with independent per-destination retry workers, exponential backoff (5s to 5m, 24h retention), and strict output escaping so untrusted Discord names never trigger mentions, links, or markup injection.
+
+---
+
+## Quick start: Zero-YAML + `/setup` (Railway / PaaS)
+
+The fastest way to deploy is **Zero-YAML mode**: provide only environment variables, mount a persistent `/data` volume, and manage servers, bots, channels, and non-secret alert options interactively in Discord with `/setup`.
+
+### 1. Create the Discord bot
+
+1. Open the [Discord Developer Portal](https://discord.com/developers/applications) and create an application + bot user.
+2. Under **Bot → Privileged Gateway Intents**, enable **Presence Intent** *only if* you want bot-offline detection (`WATCH_OFFLINE=true`, enabled by default). Leave **Server Members Intent** and **Message Content Intent** **OFF**.
+3. Invite the bot to your server using the minimum permission integer `66688` (`View Audit Log` + `View Channel` + `Read Message History`) with both `bot` and `applications.commands` scopes:
+   ```text
+   https://discord.com/oauth2/authorize?client_id=<YOUR_APP_ID>&permissions=66688&scope=bot%20applications.commands
+   ```
+   You can also generate this exact URL from the CLI with `community-watcher permissions`.
+
+### 2. Deploy on Railway (or any container host)
+
+1. Deploy this repository (uses the included `Dockerfile`).
+2. Attach a persistent Volume mounted at `/data`.
+3. Set environment variables:
+
+| Variable | Required | Description |
+|---|---|---|
+| `DISCORD_TOKEN` | **Yes** | Your Discord bot token |
+| `DATA_DIR` | Recommended | Set to `/data` (matches the mounted volume) |
+| `RAILWAY_RUN_UID` | On Railway | Set to `0` if Railway mounts `/data` owned by `root` (otherwise SQLite cannot write as UID `10001`) |
+| `WATCH_SERVERS` | Optional | Comma-separated allowlist of trusted server IDs. Required if you host the bot for servers you do not personally own. When unset, only servers owned by the Discord application owner or an accepted non-read-only team member are trusted. |
+| `SLACK_WEBHOOK_URL` | Optional | Slack incoming webhook `https://...` URL |
+| `TELEGRAM_BOT_TOKEN` | Optional | Telegram Bot API token (pair with `TELEGRAM_CHAT_ID` or `/setup alerts telegram_chat_id:...`) |
+| `TELEGRAM_CHAT_ID` | Optional | Numeric Telegram chat/group ID (discoverable via `community-watcher telegram-chats`) |
+| `DISCORD_ALERT_WEBHOOK` | Optional | Incoming webhook URL in a separate alert server (`https://discord.com/api/webhooks/<id>/<token>`) |
+| `DISCORD_DM_USERS` | Optional | Comma-separated Discord user IDs for DM alerts (if no alert destinations exist on first connect, the server owner is seeded automatically) |
+| `HEARTBEAT_URL` | Optional | External dead-man's-switch `https://...` ping URL (Healthchecks.io, Better Stack, etc.); pings stop automatically if every alert destination is failing |
+
+> **Single-tenant note:** `community-watcher` runs as a single-tenant instance. In Zero-YAML mode, `/setup modules` and `/setup alerts` control instance-wide settings—only add servers to `WATCH_SERVERS` whose owners are trusted with instance-wide alert destinations and module switches.
+
+### 3. Finish setup in Discord with `/setup`
+
+In any host-trusted server, the **server owner** can run:
+
+- `/setup status` — View active modules, watched bots, watched channels, alert destinations, and audit-log catch-up health (with quick buttons to auto-detect bots or send `[TEST]` alerts).
+- `/setup bot-detect` — Scan the server for installed preset security bots and add them automatically.
+- `/setup bot-add` / `/setup bot-remove` — Add or remove preset or custom bots.
+- `/setup channels` — Toggle automatic read-only/announcement detection, set `member_role`, or force-include/exclude channels.
+- `/setup modules` — Toggle `bot_watch`, `offline`, `offline_after_minutes` (4–60), `bot_added`, `channel_watch`, or disable monitoring for a backup DM-only server (`this_server: false`).
+- `/setup alerts` — Configure non-secret alert options (`dm_add`, `dm_remove`, `telegram_chat_id`, `webhook_mention_role`, `slack_mention`, `telegram_mention`, `min_severity`). Secrets stay strictly in host environment variables.
+- `/setup test-alerts` — Queue marked `[TEST]` sample alerts (no mentions/pings; rate-limited to once per 60 seconds).
+
+---
+
+## Classic setup: YAML + Docker Compose (VPS / self-hosted)
+
+If you prefer declarative, read-only configuration checked into a private ops repo (in YAML mode, `/setup status` and `/setup test-alerts` remain available read-only for configured servers):
+
+1. **Check required intents and invite URL:**
+   ```bash
+   community-watcher permissions
+   ```
+2. **Generate a draft `config.yaml` from your live servers:**
+   ```bash
+   export DISCORD_TOKEN="..."
+   community-watcher discover > config.yaml
+   ```
+   Or copy [`config.example.yaml`](config.example.yaml) and edit it.
+3. **Create `.env` (never commit it):**
+   ```env
+   DISCORD_TOKEN=...
+   SLACK_WEBHOOK_URL=https://hooks.slack.com/services/...
+   TELEGRAM_BOT_TOKEN=...
+   DISCORD_ALERT_WEBHOOK=https://discord.com/api/webhooks/.../...
+   HEARTBEAT_URL=https://hc-ping.com/...
+   ```
+   (For Telegram, you can find your group chat ID with `community-watcher telegram-chats`.)
+4. **Validate config and permissions:**
+   ```bash
+   community-watcher check --offline --config config.yaml
+   community-watcher check --config config.yaml
+   ```
+5. **Send test alerts to verify every destination:**
+   ```bash
+   community-watcher test-alerts --config config.yaml
+   ```
+6. **Start with hardened Docker Compose (read-only rootfs, `cap_drop: ALL`, `no-new-privileges`, non-root UID `10001`):**
+   ```bash
+   docker compose up -d
+   ```
+
+You can also pass inline non-secret YAML via `CONFIG_YAML` or a custom path via `CONFIG_PATH`.
+
+---
+
+## Permissions & intents per module
+
+`community-watcher` requests only the permissions and intents required by the modules you enable:
+
+| Enabled modules | Server permissions | Permissions integer | Gateway intents |
+|---|---|---:|---|
+| `bot_watch` (removals only) | `View Audit Log` | `128` | `Guilds`, `Guild Moderation` |
+| `bot_watch` (with `offline: true`) | `View Audit Log` | `128` | `Guilds`, `Guild Moderation`, `Guild Presences` *(privileged)* |
+| `bot_added` | `View Audit Log` | `128` | `Guilds`, `Guild Moderation` |
+| `channel_watch` | `View Channel`, `Read Message History` | `66560` | `Guilds`, `Guild Messages` |
+| **All modules enabled (default)** | `View Audit Log`, `View Channel`, `Read Message History` | **`66688`** | `Guilds`, `Guild Moderation`, `Guild Presences` *(privileged)*, `Guild Messages` |
+
+**Never requested:** `Message Content Intent`, `Server Members Intent`, `Administrator`, any `Manage *` permission, or `Send Messages` in watched servers. The bot never reads message content, embeds, or attachments.
+
+---
+
+## Bundled security bot presets
+
+A solid starting security stack for most Discord communities (from [the design spec](docs/specs/2026-12-07-community-watcher-design.md)):
+
+- **Anti-nuke / anti-raid:** `wick` (or `security`)
+- **Verification / alt-account defense:** `captcha-bot` (or `double-counter`)
+- **Impersonation / anti-scam:** `hashbot`
+- **Server backups:** `xenon`
+- **Plus** whichever moderation bot you already use (`carl-bot`, `dyno`, `sapphire`, etc.)
+
+All 18 bundled presets in [`src/community_watcher/presets.yaml`](src/community_watcher/presets.yaml) carry official source URLs and verification dates, and are checked monthly against Discord's application RPC endpoint by `.github/workflows/presets.yml`:
+
+| Preset key | Name | Category |
+|---|---|---|
+| `wick` / `wick-premium` | Wick / Wick Premium | Anti-nuke, anti-raid |
+| `good-knight` | Good Knight | Anti-nuke, anti-raid, verification |
+| `hashbot` / `hashbot-vision` / `dm-disabler` | Hashbot / Hashbot Vision / DM Disabler | Impersonation, anti-scam, DM protection |
+| `beemo` | Beemo | Anti-raid |
+| `captcha-bot` | Captcha.bot | Verification |
+| `double-counter` | Double Counter | Alt-account detection, VPN blocking |
+| `security` / `security-premium` | Security / Security Premium | Anti-nuke, anti-raid, verification |
+| `daxeon` | Daxeon | Anti-phishing, anti-scam |
+| `xenon` | Xenon | Server backups |
+| `sapphire` | Sapphire | Moderation, automod, logging |
+| `carl-bot` | Carl-bot | Moderation, automod, logging |
+| `dyno` / `dyno-premium` | Dyno / Dyno Premium | Moderation, automod, logging |
+| `bleed` | Bleed | Anti-nuke (multipurpose) |
+
+---
+
+## Storage & retention
+
+State is stored in a single-writer WAL-mode SQLite database (`$DATA_DIR/watcher.db`, default `/data/watcher.db`). No message content, member usernames, or secrets are ever persisted:
+
+| Table | Contents | Retention |
+|---|---|---|
+| `usual_senders` | `(channel_id, sender_key, last_seen)` IDs only | Pruned **183 days** after last post |
+| `channels` | Watched channel watermarks | Pruned **30 days** after a channel is no longer watched |
+| `outbox` | Rendered outbound alert payloads awaiting delivery | Expired & deleted after **24 hours** |
+| `incidents` | Active / clearing incident records | Deleted once closed |
+| `audit_cursor` | Last processed audit-log entry ID per server | Deleted when a server leaves configuration |
+| `meta` | Schema version, fatal-alert dedup timestamps, and non-secret `/setup` preferences | Updated in place |
+
+---
+
+## Security
+
+See [`SECURITY-POLICY.md`](SECURITY-POLICY.md) for the full security invariants (secret isolation, trusted-server `/setup` boundary, output escaping & link confinement, outbound HTTP limits, container hardening, and vulnerability reporting) and [`security-audit/2026-12-15-audit-summary.md`](security-audit/2026-12-15-audit-summary.md) for the latest audit summary.
+
+---
+
 ## Development
 
-Runtime dependencies are pinned with SHA-256 hashes in `requirements.lock`, generated with `pip-compile --generate-hashes --output-file=requirements.lock pyproject.toml`.
+Runtime dependencies are pinned with SHA-256 hashes in [`requirements.lock`](requirements.lock) (`pip-compile --generate-hashes --output-file=requirements.lock pyproject.toml`), and the PEP 517 build backend is hash-pinned in [`requirements-build.lock`](requirements-build.lock) for offline-isolated Docker builds (`--no-build-isolation --no-deps`).
 
 ```bash
 python -m venv .venv
-pip install -e .[dev]
+pip install -e ".[dev]"
 ruff check .
 ruff format --check .
 pyright
 pytest -q
 ```
+
+To verify all bundled preset bot IDs against Discord's RPC endpoint locally:
+
+```bash
+python scripts/check_presets.py
+```
+
+## License
+
+Apache-2.0 — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
