@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 
 import yaml
 
+from community_watcher.mentions import validate_slack_mention, validate_telegram_mention
 from community_watcher.presets import SNOWFLAKE_RE, BotPreset, load_presets, preset_by_user_id
 
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -640,7 +641,16 @@ def _parse_alerts(raw: object, env: Mapping[str, str]) -> tuple[AlertDestination
                 env, entry.get("webhook_env"), f"{prefix}.webhook_env"
             )
             _validate_https_url(webhook_url.get_secret_value(), f"{prefix}.webhook_env")
-            mention = _parse_optional_string(entry.get("mention"), f"{prefix}.mention")
+            mention_raw = entry.get("mention")
+            mention: str | None = None
+            if mention_raw is not None:
+                mention_text = _parse_optional_string(mention_raw, f"{prefix}.mention")
+                if mention_text is None:
+                    raise ConfigError(f"{prefix}.mention: must be a non-empty string or null")
+                try:
+                    mention = validate_slack_mention(mention_text)
+                except ValueError as exc:
+                    raise ConfigError(f"{prefix}.mention: {exc}") from None
             destinations.append(
                 SlackAlertConfig(
                     name=name,
@@ -669,7 +679,16 @@ def _parse_alerts(raw: object, env: Mapping[str, str]) -> tuple[AlertDestination
                 chat_id = chat_raw
             else:
                 raise ConfigError(f"{prefix}.chat_id: must be a non-zero numeric Telegram chat ID")
-            mention = _parse_optional_string(entry.get("mention"), f"{prefix}.mention")
+            mention_raw = entry.get("mention")
+            mention: str | None = None
+            if mention_raw is not None:
+                mention_text = _parse_optional_string(mention_raw, f"{prefix}.mention")
+                if mention_text is None:
+                    raise ConfigError(f"{prefix}.mention: must be a non-empty string or null")
+                try:
+                    mention = validate_telegram_mention(mention_text)
+                except ValueError as exc:
+                    raise ConfigError(f"{prefix}.mention: {exc}") from None
             destinations.append(
                 TelegramAlertConfig(
                     name=name,

@@ -28,8 +28,10 @@ jobs:
           python-version: "3.12"
           cache: pip
 
-      - name: Install package
-        run: python -m pip install --upgrade pip && python -m pip install -e .
+      - name: Install pinned runtime and build dependencies
+        run: |
+          python -m pip install --require-hashes -r requirements.lock -r requirements-build.lock
+          python -m pip install --no-build-isolation --no-deps -e .
 
       - name: Check preset bot IDs against Discord RPC and sources
         id: drift

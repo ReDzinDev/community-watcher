@@ -347,3 +347,26 @@ def test_incidents_state_guard_outbox_lifecycle_and_meta_roundtrip(tmp_path: Pat
 
     with pytest.raises(StoreError, match="closed"):
         store.get_meta("schema_version")
+
+
+def test_purge_removed_servers_deletes_orphaned_first_start_meta_rows(tmp_path: Path) -> None:
+    now = dt.datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
+    with Store(tmp_path / "meta_purge.db") as store:
+        store.set_audit_cursor("111", "555", now)
+        store.set_audit_cursor("222", "666", now)
+        store.set_meta("audit_first_start:111", "2026-12-01T00:00:00.000000Z")
+        store.set_meta("audit_first_start:222", "2026-12-01T00:00:00.000000Z")
+        store.set_meta("audit_first_start:333", "2026-12-01T00:00:00.000000Z")
+        store.set_meta("setup:global", "{}")
+
+        assert store.purge_removed_servers({"111"}) == 1
+        assert store.get_audit_cursor("111") == "555"
+        assert store.get_audit_cursor("222") is None
+        assert store.get_meta("audit_first_start:111") == "2026-12-01T00:00:00.000000Z"
+        assert store.get_meta("audit_first_start:222") is None
+        assert store.get_meta("audit_first_start:333") is None
+        assert store.get_meta("setup:global") == "{}"
+
+        assert store.purge_removed_servers(set()) == 1
+        assert store.get_meta("audit_first_start:111") is None
+        assert store.get_meta("setup:global") == "{}"

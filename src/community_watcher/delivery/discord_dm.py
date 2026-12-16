@@ -90,10 +90,16 @@ class DiscordDmSender:
         content = str(data.get("content", ""))
         active_users = set(self._config.users)
         raw_users = data.get("users")
+        had_recipients = False
         if not isinstance(raw_users, list):
             users = list(self._config.users)
         else:
-            users = [str(u) for u in cast(list[object], raw_users) if str(u) in active_users]
+            queued_users = [str(u) for u in cast(list[object], raw_users)]
+            had_recipients = bool(queued_users)
+            users = [u for u in queued_users if u in active_users]
+        if not users and had_recipients:
+            logger.error("delivery destination=%s error=NoActiveRecipients", self.name)
+            return Refused(error_type="NoActiveRecipients")
 
         allowed_mentions: dict[str, list[str]] = {"parse": [], "roles": [], "users": []}
 

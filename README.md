@@ -48,6 +48,16 @@ The fastest way to deploy is **Zero-YAML mode**: provide only environment variab
 | `TELEGRAM_CHAT_ID` | Optional | Numeric Telegram chat/group ID (discoverable via `community-watcher telegram-chats`) |
 | `DISCORD_ALERT_WEBHOOK` | Optional | Incoming webhook URL in a separate alert server (`https://discord.com/api/webhooks/<id>/<token>`) |
 | `DISCORD_DM_USERS` | Optional | Comma-separated Discord user IDs for DM alerts (if no alert destinations exist on first connect, the server owner is seeded automatically) |
+| `WATCH_BOTS` | Optional | Comma-separated preset keys or bot user IDs pre-populated for newly enrolled servers. Unset or `auto` (default) auto-detects installed preset bots. |
+| `WATCH_BOT_WATCH` | Optional | Enable `bot_watch` (default `true`); can be overridden per instance with `/setup modules` |
+| `WATCH_OFFLINE` | Optional | Enable watched-bot offline alerts (default `true`, requires Guild Presences intent) |
+| `WATCH_OFFLINE_AFTER` | Optional | Offline confirmation window such as `10m` or `600s` (minimum `4m`; default `10m`) |
+| `WATCH_BOT_ADDED` | Optional | Enable `bot_added` (default `true`) |
+| `WATCH_CHANNEL_WATCH` | Optional | Enable `channel_watch` (default `true`) |
+| `SLACK_MENTION` | Optional | Strict Slack mention tokens for real HIGH alerts (e.g. `<!here>`, `<!channel>`, `<@U12345ABC>`); arbitrary markup is rejected |
+| `TELEGRAM_MENTION` | Optional | Strict `@username` mention handles for real HIGH alerts (e.g. `@oncall_ops`); arbitrary markup is rejected |
+| `DISCORD_WEBHOOK_MENTION_ROLE` | Optional | 15–21 digit Discord role ID to ping on real HIGH alerts via the alert webhook |
+| `SLACK_MIN_SEVERITY`, `TELEGRAM_MIN_SEVERITY`, `DISCORD_WEBHOOK_MIN_SEVERITY`, `DISCORD_DM_MIN_SEVERITY` | Optional | Per-destination minimum alert severity (`low`, `medium`, or `high`; default `low`), collectively `*_MIN_SEVERITY` |
 | `HEARTBEAT_URL` | Optional | External dead-man's-switch `https://...` ping URL (Healthchecks.io, Better Stack, etc.); pings stop automatically if every alert destination is failing |
 
 > **Single-tenant note:** `community-watcher` runs as a single-tenant instance. In Zero-YAML mode, `/setup modules` and `/setup alerts` control instance-wide settings—only add servers to `WATCH_SERVERS` whose owners are trusted with instance-wide alert destinations and module switches.
@@ -104,6 +114,40 @@ If you prefer declarative, read-only configuration checked into a private ops re
    ```
 
 You can also pass inline non-secret YAML via `CONFIG_YAML` or a custom path via `CONFIG_PATH`.
+
+### Prebuilt GHCR image (signed releases)
+
+The release workflow publishes multi-arch images on signed `v*` tags, for example
+`ghcr.io/redzindev/community-watcher:0.1.0`. To pull and run the published image instead
+of building locally, replace `build: .` in `docker-compose.yml` with the image reference,
+or save the following as `docker-compose.ghcr.yml`:
+
+```yaml
+services:
+  community-watcher:
+    image: ghcr.io/redzindev/community-watcher:0.1.0
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    env_file: .env
+    environment:
+      DATA_DIR: /data
+      CONFIG_PATH: /app/config.yaml
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - cw-data:/data
+
+volumes:
+  cw-data: {}
+```
+
+```bash
+docker pull ghcr.io/redzindev/community-watcher:0.1.0
+docker compose -f docker-compose.ghcr.yml up -d
+```
 
 ---
 
@@ -166,6 +210,14 @@ State is stored in a single-writer WAL-mode SQLite database (`$DATA_DIR/watcher.
 | `audit_cursor` | Last processed audit-log entry ID per server | Deleted when a server leaves configuration |
 | `meta` | Schema version, fatal-alert dedup timestamps, and non-secret `/setup` preferences | Updated in place |
 
+**Known audit-cursor limitation:** live audit-log events advance the stored cursor for a
+server. A known limitation (tracked by the `xfailed` tests in `tests/test_audit_sim.py`) is
+that an older entry whose live event is still in flight when the watcher restarts, is never
+delivered live, or was written while View Audit Log was missing between two polls can end up
+behind the cursor without being handled. Catch-up covers reconnects, restarts, backlogs after
+the stored cursor, permission loss observed by a poll, and server remove/rejoin gaps; it cannot
+see entries that were never delivered and are already behind the cursor.
+
 ---
 
 ## Security
@@ -176,11 +228,12 @@ See [`SECURITY-POLICY.md`](SECURITY-POLICY.md) for the full security invariants 
 
 ## Development
 
-Runtime dependencies are pinned with SHA-256 hashes in [`requirements.lock`](requirements.lock) (`pip-compile --generate-hashes --output-file=requirements.lock pyproject.toml`), and the PEP 517 build backend is hash-pinned in [`requirements-build.lock`](requirements-build.lock) for offline-isolated Docker builds (`--no-build-isolation --no-deps`).
+Runtime dependencies are pinned with SHA-256 hashes in [`requirements.lock`](requirements.lock) (`pip-compile --generate-hashes --output-file=requirements.lock pyproject.toml`), the PEP 517 build backend is hash-pinned in [`requirements-build.lock`](requirements-build.lock) for offline-isolated Docker builds (`--no-build-isolation --no-deps`), and exact development/lint/type-check tools are pinned with SHA-256 hashes in [`requirements-dev.lock`](requirements-dev.lock) (`requirements-dev.in`). CI, the release gate, and the presets workflow install all three lockfiles with `--require-hashes`.
 
 ```bash
 python -m venv .venv
-pip install -e ".[dev]"
+pip install --require-hashes -r requirements.lock -r requirements-build.lock -r requirements-dev.lock
+pip install --no-build-isolation --no-deps -e .
 ruff check .
 ruff format --check .
 pyright

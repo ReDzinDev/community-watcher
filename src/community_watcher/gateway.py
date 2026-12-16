@@ -96,6 +96,10 @@ _REMOVAL_ACTIONS = ("kick", "ban", "integration_delete")
 _FIRST_START_META_PREFIX = "audit_first_start:"
 
 
+class _PollConfigChanged(Exception):
+    """Internal signal that /setup hot-reloaded config during an in-flight poll."""
+
+
 class PresenceState(Enum):
     """Simplified presence status for watched bots."""
 
@@ -452,10 +456,14 @@ class WatcherRuntime:
         self._poll_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._poll_wake = asyncio.Event()
+        self._config_generation = 0
 
     @property
     def tracker(self) -> IncidentTracker:
         return self._tracker
+
+    def _config_is_current(self, generation: int) -> bool:
+        return self._config_generation == generation
 
     def set_backend(self, backend: DiscordBackend) -> None:
         """Swap the underlying Discord backend (e.g. after a fresh client retry)."""
@@ -465,6 +473,7 @@ class WatcherRuntime:
         """Hot-reload monitoring config without dropping active incidents for kept targets."""
         prev_servers = dict(self._servers_by_id)
         was_audit = self._config.modules.bot_watch.enabled or self._config.modules.bot_added
+        self._config_generation += 1
 
         self._config = new_config
         self._servers_by_id = {s.id: s for s in new_config.servers}
@@ -480,6 +489,17 @@ class WatcherRuntime:
                     continue
                 if not new_config.modules.channel_watch or ch_row.server_id not in active_servers:
                     self._store.mark_channel_unwatched(ch_row.channel_id, utc_now)
+
+        removed_servers = set(prev_servers) - active_servers
+        for sid in removed_servers:
+            self._catchup_pending.discard(sid)
+            self._catchup_marks.pop(sid, None)
+            self._catchup_failing_since.pop(sid, None)
+            self._catchup_failing_alerted.discard(sid)
+            self._catchup_failures.pop(sid, None)
+            self._catchup_entry_failures.pop(sid, None)
+            self._deferred_audit_cursor.pop(sid, None)
+            self._failed_audit_ids.pop(sid, None)
 
         if not new_config.modules.channel_watch:
             self._readable_channel_ids.clear()
@@ -789,8 +809,15 @@ class WatcherRuntime:
         except Exception:
             return None
 
-    async def _emit_incident_posts(self, posts: Sequence[IncidentPost]) -> None:
+    async def _emit_incident_posts(
+        self,
+        posts: Sequence[IncidentPost],
+        *,
+        generation: int | None = None,
+    ) -> None:
         if not posts:
+            return
+        if generation is not None and not self._config_is_current(generation):
             return
         needs_discord_status = any(
             not post.resolved
@@ -803,11 +830,15 @@ class WatcherRuntime:
         status_cache: dict[str, str | None] = {}
 
         for post in posts:
+            if generation is not None and not self._config_is_current(generation):
+                return
             alert = await self._render_incident_post(
                 post,
                 discord_status=discord_status,
                 status_cache=status_cache,
             )
+            if generation is not None and not self._config_is_current(generation):
+                return
             logger.info(
                 "alert_enqueued kind=%s resolved=%s severity=%s items=%d",
                 post.kind.value,
@@ -1009,8 +1040,15 @@ class WatcherRuntime:
             return _format_removal_detail(resolved)
         return "not found in the audit log"
 
-    async def _emit_unusual_sender_alerts(self, findings: Sequence[UnusualSenderFinding]) -> None:
+    async def _emit_unusual_sender_alerts(
+        self,
+        findings: Sequence[UnusualSenderFinding],
+        *,
+        generation: int | None = None,
+    ) -> None:
         for finding in findings:
+            if generation is not None and not self._config_is_current(generation):
+                return
             msg = finding.message
             srv_name = self._server_label(msg.server_id)
             ch_name = self._channel_label(msg.server_id, msg.channel_id)
@@ -1065,6 +1103,8 @@ class WatcherRuntime:
                         f"account created {created.strftime('%Y-%m-%d %H:%M UTC')})"
                     )
 
+            if generation is not None and not self._config_is_current(generation):
+                return
             lines.append(UNUSUAL_SENDER_NOTE)
             msg_url = (
                 f"https://discord.com/channels/{msg.server_id}/{msg.channel_id}/{msg.message_id}"
@@ -1092,14 +1132,25 @@ class WatcherRuntime:
         settle: bool,
         catchup: bool,
     ) -> None:
+        if not self._config.modules.bot_added or server_id not in self._servers_by_id:
+            return
         if settle and self._settle_delay_seconds > 0:
             await asyncio.sleep(self._settle_delay_seconds)
+        if not self._config.modules.bot_added or server_id not in self._servers_by_id:
+            return
 
         resolved_entry = await self._resolve_actor_name(server_id, entry)
         guild = self._backend.get_guild(server_id)
         perm_bits: int | None = None
         bot_display = resolved_entry.target_name or f"Bot {resolved_entry.target_id}"
         outcome = await self._safe_fetch_member(server_id, resolved_entry.target_id)
+        if not self._config.modules.bot_added or server_id not in self._servers_by_id:
+            return
+        srv_now = self._servers_by_id[server_id]
+        if resolved_entry.target_id == self._backend.watcher_user_id or any(
+            b.user_id == resolved_entry.target_id for b in srv_now.bots
+        ):
+            return
         if outcome.status is MemberLookupStatus.FOUND and outcome.member is not None:
             bot_display = f"{outcome.member.display_name} (@{outcome.member.username})"
             if guild is not None and guild.everyone_role_id in guild.role_permissions:
@@ -1225,6 +1276,10 @@ class WatcherRuntime:
         try:
             if enrich is not None:
                 entry = await enrich(entry)
+            if server_id not in self._servers_by_id:
+                self._seen_audit_ids.pop(entry.entry_id, None)
+                return
+            srv = self._servers_by_id[server_id]
             now = self._mono_clock()
             utc_now = self._utc_clock()
 
@@ -1232,6 +1287,15 @@ class WatcherRuntime:
                 matched_bot = _match_watched_bot_for_audit(entry, srv.bots)
                 if matched_bot is not None:
                     resolved_entry = await self._resolve_actor_name(server_id, entry)
+                    srv_after = self._servers_by_id.get(server_id)
+                    if srv_after is None:
+                        self._seen_audit_ids.pop(entry.entry_id, None)
+                        return
+                    if not self._config.modules.bot_watch.enabled or (
+                        _match_watched_bot_for_audit(entry, srv_after.bots) is None
+                    ):
+                        completed = True
+                        return
                     detail = _format_removal_detail(resolved_entry, catchup=catchup)
                     key = (server_id, matched_bot.user_id)
                     self._live_bot_removed_gen[key] = self._live_bot_removed_gen.get(key, 0) + 1
@@ -1261,6 +1325,9 @@ class WatcherRuntime:
                     settle=not catchup,
                     catchup=catchup,
                 )
+                if server_id not in self._servers_by_id:
+                    self._seen_audit_ids.pop(entry.entry_id, None)
+                    return
                 completed = True
                 return
 
@@ -1270,7 +1337,10 @@ class WatcherRuntime:
             inflight.discard(eid)
             if not inflight:
                 self._inflight_audit_ids.pop(server_id, None)
-            if completed:
+            if server_id not in self._servers_by_id:
+                self._seen_audit_ids.pop(entry.entry_id, None)
+                self._forget_failed_audit_id(server_id, eid)
+            elif completed:
                 self._forget_failed_audit_id(server_id, eid)
                 self._advance_audit_cursor(
                     server_id,
@@ -1338,6 +1408,11 @@ class WatcherRuntime:
             return
 
         async with self._audit_lock_for(server_id):
+            generation = self._config_generation
+            if not self._config_is_current(generation) or not (
+                self._config.modules.bot_watch.enabled or self._config.modules.bot_added
+            ):
+                return
             self._catchup_active.add(server_id)
             catchup_ok = False
             try:
@@ -1356,6 +1431,10 @@ class WatcherRuntime:
                     newest = await self._backend.fetch_audit_logs(
                         server_id, limit=AUDIT_FIRST_CURSOR_READ_LIMIT
                     )
+                    if not self._config_is_current(generation):
+                        if server_id in self._servers_by_id:
+                            self._catchup_pending.add(server_id)
+                        return
                     # An empty log: the server's ID is older than any entry it will ever have.
                     seed = max((int(e.entry_id) for e in newest), default=int(server_id))
                 # Read page after page (oldest first) until a short page: a live entry
@@ -1372,18 +1451,30 @@ class WatcherRuntime:
                             after_time=lookback_from,
                             limit=AUDIT_CATCHUP_LIMIT,
                         )
+                    if not self._config_is_current(generation):
+                        if server_id in self._servers_by_id:
+                            self._catchup_pending.add(server_id)
+                        return
 
                     ordered = sorted(entries, key=lambda e: int(e.entry_id))
                     cursor_int = int(cursor) if cursor is not None else -1
                     for entry in ordered:
                         if int(entry.entry_id) <= cursor_int:
                             continue
+                        if not self._config_is_current(generation):
+                            if server_id in self._servers_by_id:
+                                self._catchup_pending.add(server_id)
+                            return
                         retrying.discard(int(entry.entry_id))
                         try:
                             await self.handle_audit_log_entry(server_id, entry, catchup=True)
                         except Exception:
                             if not self._give_up_on_audit_entry(server_id, entry):
                                 raise
+                        if not self._config_is_current(generation):
+                            if server_id in self._servers_by_id:
+                                self._catchup_pending.add(server_id)
+                            return
                     if (
                         len(entries) < AUDIT_CATCHUP_LIMIT
                         or int(ordered[-1].entry_id) <= cursor_int
@@ -1415,8 +1506,16 @@ class WatcherRuntime:
                     # read may have had no live event. Stay pending and read again.
                     self._catchup_pending.add(server_id)
                     return
+                if not self._config_is_current(generation):
+                    if server_id in self._servers_by_id:
+                        self._catchup_pending.add(server_id)
+                    return
                 catchup_ok = True
             except Exception as exc:
+                if not self._config_is_current(generation):
+                    if server_id in self._servers_by_id:
+                        self._catchup_pending.add(server_id)
+                    return
                 # Keep the cursor before the failed entry and retry next poll; other servers
                 # and the heartbeat go on. Warn once per outage, retries at debug.
                 failures = self._catchup_failures.get(server_id, 0) + 1
@@ -1432,7 +1531,9 @@ class WatcherRuntime:
                 self._note_catchup_result(server_id, ok=False)
             finally:
                 self._catchup_active.discard(server_id)
-                if catchup_ok:
+                if server_id not in self._servers_by_id:
+                    self._catchup_pending.discard(server_id)
+                elif catchup_ok:
                     self._catchup_pending.discard(server_id)
                     self._flush_deferred_audit_cursor(server_id)
                     failures = self._catchup_failures.pop(server_id, 0)
@@ -1474,12 +1575,19 @@ class WatcherRuntime:
         readable_ids = self._readable_channel_ids.get(msg.server_id)
         if not readable_ids or msg.channel_id not in readable_ids:
             return
+        generation = self._config_generation
         findings = await self._channel_watcher.handle_live_message(msg, now=self._utc_clock())
-        await self._emit_unusual_sender_alerts(findings)
+        await self._emit_unusual_sender_alerts(findings, generation=generation)
 
     async def _poll_server(
-        self, srv: ServerConfig, *, utc_now: dt.datetime
-    ) -> ServerPollObservation:
+        self,
+        srv: ServerConfig,
+        *,
+        utc_now: dt.datetime,
+        generation: int,
+    ) -> ServerPollObservation | None:
+        if not self._config_is_current(generation):
+            return None
         wr_gen_start = self._live_watcher_removed_gen.get(srv.id, 0)
         bot_gen_start = {
             bot.user_id: self._live_bot_removed_gen.get((srv.id, bot.user_id), 0)
@@ -1506,12 +1614,16 @@ class WatcherRuntime:
         try:
             self_member = await self._backend.fetch_self_member(srv.id)
         except Exception as exc:
+            if not self._config_is_current(generation):
+                return None
             self._readable_channel_ids.pop(srv.id, None)
             logger.warning("self_member_fetch server=%s error=%s", srv.id, type(exc).__name__)
             return ServerPollObservation(
                 server_id=srv.id,
                 cant_check_reason="Failed to fetch watcher member over REST",
             )
+        if not self._config_is_current(generation):
+            return None
 
         need_audit = self._config.modules.bot_watch.enabled or self._config.modules.bot_added
         has_audit = watcher_has_audit_log(
@@ -1527,6 +1639,8 @@ class WatcherRuntime:
             self.mark_catchup_pending((srv.id,))
         if need_audit and has_audit and srv.id in self._catchup_pending:
             await self.run_audit_catchup(srv.id)
+            if not self._config_is_current(generation):
+                return None
 
         bots_online: list[str] = []
         bots_offline: list[str] = []
@@ -1540,12 +1654,16 @@ class WatcherRuntime:
                 try:
                     presences = await self._backend.query_members_with_presences(srv.id, bot_ids)
                 except Exception as exc:
+                    if not self._config_is_current(generation):
+                        return None
                     self._readable_channel_ids.pop(srv.id, None)
                     logger.warning("gateway_query server=%s error=%s", srv.id, type(exc).__name__)
                     return ServerPollObservation(
                         server_id=srv.id,
                         cant_check_reason="Gateway member lookup failed",
                     )
+                if not self._config_is_current(generation):
+                    return None
 
             for bot in srv.bots:
                 if presences is not None and bot.user_id in presences:
@@ -1556,6 +1674,8 @@ class WatcherRuntime:
                     continue
 
                 outcome = await self._safe_fetch_member(srv.id, bot.user_id)
+                if not self._config_is_current(generation):
+                    return None
                 if outcome.status is MemberLookupStatus.FOUND:
                     if presences is None:
                         bots_online.append(bot.user_id)
@@ -1568,6 +1688,8 @@ class WatcherRuntime:
                             if has_audit
                             else "View Audit Log permission missing"
                         )
+                        if not self._config_is_current(generation):
+                            return None
                         removal_details.append((bot.user_id, detail))
                 else:
                     self._readable_channel_ids.pop(srv.id, None)
@@ -1598,6 +1720,22 @@ class WatcherRuntime:
             active_ch_ids = {c.channel_id for c in watched_res.watched}
             self._channel_watcher.reconcile_watched_channels(srv.id, active_ch_ids, now=utc_now)
 
+            async def _fetch_first(cid: str) -> Sequence[ChannelMessage]:
+                messages = await self._backend.fetch_channel_history_first_read(
+                    srv.id, cid, now=utc_now
+                )
+                if not self._config_is_current(generation):
+                    raise _PollConfigChanged
+                return messages
+
+            async def _fetch_sweep(cid: str, wm: str) -> Sequence[ChannelMessage]:
+                messages = await self._backend.fetch_channel_messages_after(
+                    srv.id, cid, after_id=wm
+                )
+                if not self._config_is_current(generation):
+                    raise _PollConfigChanged
+                return messages
+
             for bad_id in watched_res.invalid_included:
                 channels_unwatchable.append(bad_id)
                 channel_errors.append(
@@ -1623,13 +1761,11 @@ class WatcherRuntime:
                     if self._store.get_channel(ch.channel_id) is None:
                         outcome_fr = await self._channel_watcher.handle_first_read(
                             ch,
-                            lambda cid=ch.channel_id: (
-                                self._backend.fetch_channel_history_first_read(
-                                    srv.id, cid, now=utc_now
-                                )
-                            ),
+                            lambda cid=ch.channel_id: _fetch_first(cid),
                             now=utc_now,
                         )
+                        if not self._config_is_current(generation):
+                            return None
                         if outcome_fr.failed_empty_read:
                             channels_unwatchable.append(ch.channel_id)
                             channel_errors.append(
@@ -1639,19 +1775,29 @@ class WatcherRuntime:
                                 )
                             )
                             continue
-                        await self._emit_unusual_sender_alerts(outcome_fr.findings)
+                        await self._emit_unusual_sender_alerts(
+                            outcome_fr.findings, generation=generation
+                        )
                     else:
                         sweep_findings = await self._channel_watcher.handle_sweep(
                             ch,
-                            lambda wm, cid=ch.channel_id: (
-                                self._backend.fetch_channel_messages_after(srv.id, cid, after_id=wm)
-                            ),
+                            lambda wm, cid=ch.channel_id: _fetch_sweep(cid, wm),
                             now=utc_now,
                         )
-                        await self._emit_unusual_sender_alerts(sweep_findings)
+                        if not self._config_is_current(generation):
+                            return None
+                        await self._emit_unusual_sender_alerts(
+                            sweep_findings, generation=generation
+                        )
+                    if not self._config_is_current(generation):
+                        return None
                     readable_now.add(ch.channel_id)
                     channels_ok.append(ch.channel_id)
+                except _PollConfigChanged:
+                    return None
                 except Exception as exc:
+                    if not self._config_is_current(generation):
+                        return None
                     logger.warning(
                         "channel_read server=%s channel=%s error=%s",
                         srv.id,
@@ -1673,6 +1819,9 @@ class WatcherRuntime:
                     and rec.key.target_id not in still_tracked_ids
                 ):
                     channels_ok.append(rec.key.target_id)
+
+        if not self._config_is_current(generation):
+            return None
 
         # Guard against a live removal firing while this poll was mid-flight (stale snapshot).
         if self._live_watcher_removed_gen.get(srv.id, 0) != wr_gen_start:
@@ -1702,17 +1851,29 @@ class WatcherRuntime:
 
     async def run_poll(self) -> list[IncidentPost]:
         """Run one full poll across configured servers, emit alerts, and purge expired rows."""
+        generation = self._config_generation
         utc_now = self._utc_clock()
+        servers = self._config.servers
         server_obs: list[ServerPollObservation] = []
-        for srv in self._config.servers:
-            server_obs.append(await self._poll_server(srv, utc_now=utc_now))
+        for srv in servers:
+            if not self._config_is_current(generation):
+                logger.info("poll_aborted reason=config_changed")
+                return []
+            obs = await self._poll_server(srv, utc_now=utc_now, generation=generation)
+            if obs is None or not self._config_is_current(generation):
+                logger.info("poll_aborted reason=config_changed")
+                return []
+            server_obs.append(obs)
+        if not self._config_is_current(generation):
+            logger.info("poll_aborted reason=config_changed")
+            return []
 
         posts = self._tracker.process_poll(
             PollObservation(servers=tuple(server_obs)),
             now=self._mono_clock(),
             utc_now=utc_now,
         )
-        await self._emit_incident_posts(posts)
+        await self._emit_incident_posts(posts, generation=generation)
         self._store.purge_expired(utc_now)
         if self._on_poll_complete is not None:
             await self._on_poll_complete()
@@ -2186,19 +2347,20 @@ class _SetupGroup(app_commands.Group):
             )
             return
         summary = " ".join(summaries)
-        await self._client.apply_setup_change(
-            guild=guild,
-            actor_id=str(interaction.user.id),
-            new_config=new_cfg,
-            summary=summary,
-        )
         needed_intents = build_intents(new_cfg.modules).value
         if needed_intents & ~self._client.intents.value:
             summary += (
                 "\nNote: enabling this module requires a watcher restart/redeploy so "
                 "Discord subscribes to the newly required gateway intent."
             )
-        await interaction.response.send_message(
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await self._client.apply_setup_change(
+            guild=guild,
+            actor_id=str(interaction.user.id),
+            new_config=new_cfg,
+            summary=summary,
+        )
+        await interaction.followup.send(
             summary[:1950],
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -2273,13 +2435,14 @@ class _SetupGroup(app_commands.Group):
             )
             return
 
+        await interaction.response.defer(ephemeral=True, thinking=True)
         await self._client.apply_setup_change(
             guild=guild,
             actor_id=str(interaction.user.id),
             new_config=new_cfg,
             summary=summary,
         )
-        await interaction.response.send_message(
+        await interaction.followup.send(
             summary[:1950],
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -2318,13 +2481,14 @@ class _SetupGroup(app_commands.Group):
             return
         guild, ctrl = ctx
         new_cfg, summary = ctrl.remove_bot(str(guild.id), ref=bot)
+        await interaction.response.defer(ephemeral=True, thinking=True)
         await self._client.apply_setup_change(
             guild=guild,
             actor_id=str(interaction.user.id),
             new_config=new_cfg,
             summary=summary,
         )
-        await interaction.response.send_message(
+        await interaction.followup.send(
             summary[:1950],
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -2452,13 +2616,14 @@ class _SetupGroup(app_commands.Group):
             )
             return
 
+        await interaction.response.defer(ephemeral=True, thinking=True)
         await self._client.apply_setup_change(
             guild=guild,
             actor_id=str(interaction.user.id),
             new_config=new_cfg,
             summary=summary,
         )
-        await interaction.response.send_message(
+        await interaction.followup.send(
             summary[:1950],
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -2559,13 +2724,14 @@ class _SetupGroup(app_commands.Group):
             return
 
         combined = " ".join(summaries)
+        await interaction.response.defer(ephemeral=True, thinking=True)
         await self._client.apply_setup_change(
             guild=guild,
             actor_id=str(interaction.user.id),
             new_config=new_cfg,
             summary=combined,
         )
-        await interaction.response.send_message(
+        await interaction.followup.send(
             combined[:1950],
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),

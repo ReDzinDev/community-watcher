@@ -321,6 +321,19 @@ def build_test_alert_samples() -> tuple[Alert, ...]:
     )
 
 
+def enqueue_test_alert_batch(
+    delivery: DeliveryManager,
+    samples: Sequence[Alert],
+) -> tuple[int, int]:
+    """Queue `[TEST]` samples and return (sample count, destinations actually enqueued)."""
+    destination_count = 0
+    for idx, sample in enumerate(samples):
+        enqueued = delivery.enqueue(sample)
+        if idx == 0:
+            destination_count = enqueued
+    return len(samples), destination_count
+
+
 def render_discovered_config(
     report: DiscoveryReport,
     *,
@@ -1242,12 +1255,7 @@ async def _cmd_run(
                 client.update_config(new_cfg)
 
         def _enqueue_setup_test_alerts() -> tuple[int, int]:
-            samples = build_test_alert_samples()
-            if not config.alerts:
-                return len(samples), 0
-            for sample in samples:
-                active_delivery.enqueue(sample)
-            return len(samples), len(config.alerts)
+            return enqueue_test_alert_batch(active_delivery, build_test_alert_samples())
 
         async def _on_ready(ready_client: Any) -> None:
             nonlocal startup_notice_sent, gateway_retry_attempt

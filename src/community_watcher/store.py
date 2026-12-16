@@ -625,14 +625,22 @@ class Store:
             )
 
     def purge_removed_servers(self, active_server_ids: set[str]) -> int:
+        prefix = "audit_first_start:"
         with self.transaction() as conn:
             if not active_server_ids:
                 cur = conn.execute("DELETE FROM audit_cursor")
+                conn.execute("DELETE FROM meta WHERE key LIKE ?", (prefix + "%",))
                 return cur.rowcount
             placeholders = ",".join("?" for _ in active_server_ids)
             cur = conn.execute(
                 f"DELETE FROM audit_cursor WHERE server_id NOT IN ({placeholders})",  # noqa: S608
                 tuple(sorted(active_server_ids)),
+            )
+            kept_meta_keys = sorted(prefix + sid for sid in active_server_ids)
+            meta_placeholders = ",".join("?" for _ in kept_meta_keys)
+            conn.execute(
+                f"DELETE FROM meta WHERE key LIKE ? AND key NOT IN ({meta_placeholders})",  # noqa: S608
+                (prefix + "%", *kept_meta_keys),
             )
             return cur.rowcount
 

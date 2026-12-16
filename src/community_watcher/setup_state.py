@@ -5,7 +5,6 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
-import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import cast
@@ -34,6 +33,7 @@ from community_watcher.config import (
     TelegramAlertConfig,
     WatchedBotConfig,
 )
+from community_watcher.mentions import validate_slack_mention, validate_telegram_mention
 from community_watcher.presets import SNOWFLAKE_RE, load_presets, preset_by_user_id
 from community_watcher.store import Store
 
@@ -48,11 +48,6 @@ ZERO_YAML_SECRET_ENV_KEYS: tuple[str, ...] = (
     "DISCORD_ALERT_WEBHOOK",
     "HEARTBEAT_URL",
 )
-_SLACK_MENTION_TOKEN_RE = re.compile(
-    r"^(?:<!(?:here|channel|everyone)>|<@[UW][A-Z0-9]{1,32}>|<!subteam\^S[A-Z0-9]{1,32}>)\Z"
-)
-_TELEGRAM_MENTION_TOKEN_RE = re.compile(r"^@[A-Za-z0-9_]{3,32}\Z")
-_MAX_MENTION_TOKENS = 10
 
 
 def zero_yaml_env_secrets(env: Mapping[str, str]) -> tuple[str, ...]:
@@ -67,47 +62,6 @@ def zero_yaml_env_secrets(env: Mapping[str, str]) -> tuple[str, ...]:
             if item and item not in values:
                 values.append(item)
     return tuple(values)
-
-
-def _has_ctrl(value: str) -> bool:
-    return any(
-        ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F or ch in "\ufeff\u0085\u2028\u2029" for ch in value
-    )
-
-
-def _validate_slack_mention(raw: str) -> str:
-    """Validate Slack mention tokens (only <!here>, <!channel>, <!everyone>, <@U...>, subteams)."""
-    if _has_ctrl(raw):
-        raise ValueError(
-            "slack_mention must contain only Slack mention tokens "
-            "(e.g. <!here>, <!channel>, <@U12345>)"
-        )
-    tokens = raw.strip().split()
-    if not tokens or len(tokens) > _MAX_MENTION_TOKENS:
-        raise ValueError(
-            "slack_mention must contain 1 to 10 Slack mention tokens "
-            "(e.g. <!here>, <!channel>, <@U12345>)"
-        )
-    for tok in tokens:
-        if not _SLACK_MENTION_TOKEN_RE.fullmatch(tok):
-            raise ValueError(
-                "slack_mention must contain only Slack mention tokens "
-                "(e.g. <!here>, <!channel>, <@U12345>, <!subteam^S12345>)"
-            )
-    return " ".join(tokens)
-
-
-def _validate_telegram_mention(raw: str) -> str:
-    """Validate Telegram mention tokens (only space-separated @username handles)."""
-    if _has_ctrl(raw):
-        raise ValueError("telegram_mention must contain only @username handles")
-    tokens = raw.strip().split()
-    if not tokens or len(tokens) > _MAX_MENTION_TOKENS:
-        raise ValueError("telegram_mention must contain 1 to 10 @username handles")
-    for tok in tokens:
-        if not _TELEGRAM_MENTION_TOKEN_RE.fullmatch(tok):
-            raise ValueError("telegram_mention must contain only valid @username handles")
-    return " ".join(tokens)
 
 
 def is_server_owner(actor_id: str, guild_owner_id: str | None) -> bool:
@@ -333,7 +287,7 @@ class SetupGlobalState:
         slack_mention: str | None = None
         if raw_slack_mention is not None:
             try:
-                slack_mention = _validate_slack_mention(raw_slack_mention)
+                slack_mention = validate_slack_mention(raw_slack_mention)
             except ValueError:
                 slack_mention = None
 
@@ -341,7 +295,7 @@ class SetupGlobalState:
         tg_mention: str | None = None
         if raw_tg_mention is not None:
             try:
-                tg_mention = _validate_telegram_mention(raw_tg_mention)
+                tg_mention = validate_telegram_mention(raw_tg_mention)
             except ValueError:
                 tg_mention = None
 
@@ -658,7 +612,7 @@ def load_zero_yaml_config(
             raw_env_sm = resolved_env.get("SLACK_MENTION", "").strip(_STRIP_CHARS)
             if raw_env_sm:
                 try:
-                    slack_mention = _validate_slack_mention(raw_env_sm)
+                    slack_mention = validate_slack_mention(raw_env_sm)
                 except ValueError as exc:
                     raise ConfigError(f"SLACK_MENTION: {exc}") from None
             else:
@@ -686,7 +640,7 @@ def load_zero_yaml_config(
             raw_env_tm = resolved_env.get("TELEGRAM_MENTION", "").strip(_STRIP_CHARS)
             if raw_env_tm:
                 try:
-                    tg_mention = _validate_telegram_mention(raw_env_tm)
+                    tg_mention = validate_telegram_mention(raw_env_tm)
                 except ValueError as exc:
                     raise ConfigError(f"TELEGRAM_MENTION: {exc}") from None
             else:
@@ -1131,7 +1085,7 @@ class SetupController:
                 next_slack_mention_override = True
                 changes.append("slack_mention=cleared")
             else:
-                next_slack_mention = _validate_slack_mention(cleaned_sm)
+                next_slack_mention = validate_slack_mention(cleaned_sm)
                 next_slack_mention_override = True
                 changes.append(f"slack_mention=`{next_slack_mention}`")
 
@@ -1144,7 +1098,7 @@ class SetupController:
                 next_tg_mention_override = True
                 changes.append("telegram_mention=cleared")
             else:
-                next_tg_mention = _validate_telegram_mention(cleaned_tm)
+                next_tg_mention = validate_telegram_mention(cleaned_tm)
                 next_tg_mention_override = True
                 changes.append(f"telegram_mention=`{next_tg_mention}`")
 

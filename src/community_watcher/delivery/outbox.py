@@ -254,11 +254,7 @@ class DeliveryManager:
             if self._started:
                 for st in to_start:
                     if not st.sender.is_enabled:
-                        st.failing = True
-                        st.ever_failed = True
-                        logger.error(
-                            "delivery destination=%s error=StartupDisabled", st.config.name
-                        )
+                        self._mark_startup_disabled(st)
                     else:
                         st.task = asyncio.create_task(
                             self._worker_loop(st), name=f"delivery-{st.config.name}"
@@ -319,6 +315,25 @@ class DeliveryManager:
             )
         )
 
+    def _mark_startup_disabled(self, st: _DestinationState) -> None:
+        name = st.config.name
+        st.failing = True
+        st.ever_failed = True
+        reason = st.sender.startup_disabled_reason or f"{name} destination not started"
+        logger.error("delivery destination=%s error=StartupDisabled", name)
+        self.enqueue(
+            Alert(
+                severity=Severity.MEDIUM,
+                title=reason,
+                lines=(f"Destination {name} is disabled until its configuration is fixed.",),
+                bypass_min_severity=True,
+                exclude_destination=name,
+            )
+        )
+
+    def _is_current_state(self, st: _DestinationState) -> bool:
+        return self._states.get(st.config.name) is st
+
     def _notify_cant_deliver(self, dest_name: str) -> None:
         st = self._states.get(dest_name)
         if st is None:
@@ -363,21 +378,7 @@ class DeliveryManager:
 
         for name, st in self._states.items():
             if not st.sender.is_enabled:
-                st.failing = True
-                st.ever_failed = True
-                reason = st.sender.startup_disabled_reason or f"{name} destination not started"
-                logger.error("delivery destination=%s error=StartupDisabled", name)
-                self.enqueue(
-                    Alert(
-                        severity=Severity.MEDIUM,
-                        title=reason,
-                        lines=(
-                            f"Destination {name} is disabled until its configuration is fixed.",
-                        ),
-                        bypass_min_severity=True,
-                        exclude_destination=name,
-                    )
-                )
+                self._mark_startup_disabled(st)
                 continue
             st.task = asyncio.create_task(self._worker_loop(st), name=f"delivery-{name}")
 
@@ -471,19 +472,22 @@ class DeliveryManager:
                     st.busy = False
 
                 now_after = self._clock()
+                is_current = self._is_current_state(st)
                 if isinstance(outcome, Delivered):
                     self._store.delete_outbox(row.id)
-                    self._notify_recovered(dest_name)
+                    if is_current:
+                        self._notify_recovered(dest_name)
                 elif isinstance(outcome, (DeliveredWithRefusal, Refused)):
                     self._store.delete_outbox(row.id)
-                    self._notify_cant_deliver(dest_name)
+                    if is_current:
+                        self._notify_cant_deliver(dest_name)
                 elif isinstance(outcome, RateLimited):
                     self._store.reschedule_outbox(
                         row.id,
                         next_attempt_at=now_after + dt.timedelta(seconds=outcome.retry_after),
                         attempts=row.attempts + 1,
                     )
-                    if now_after - row.created_at >= self._stall_after:
+                    if is_current and now_after - row.created_at >= self._stall_after:
                         self._notify_cant_deliver(dest_name)
                 elif isinstance(outcome, TransientError):
                     delay = compute_backoff_seconds(row.attempts)
@@ -492,10 +496,10 @@ class DeliveryManager:
                         next_attempt_at=now_after + dt.timedelta(seconds=delay),
                         attempts=row.attempts + 1,
                     )
-                    if now_after - row.created_at >= self._stall_after:
+                    if is_current and now_after - row.created_at >= self._stall_after:
                         self._notify_cant_deliver(dest_name)
                 else:
-                    if outcome.refused_any:
+                    if is_current and outcome.refused_any:
                         self._notify_cant_deliver(dest_name)
                     delay = (
                         outcome.outcome.retry_after
@@ -508,16 +512,17 @@ class DeliveryManager:
                         attempts=row.attempts + 1,
                         payload_json=outcome.remaining_payload_json,
                     )
-                    if now_after - row.created_at >= self._stall_after:
+                    if is_current and now_after - row.created_at >= self._stall_after:
                         self._notify_cant_deliver(dest_name)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 st.busy = False
                 logger.error("delivery destination=%s error=%s", dest_name, type(exc).__name__)
-                st.ever_failed = True
-                try:
-                    self._notify_cant_deliver(dest_name)
-                except Exception:
-                    st.failing = True
+                if self._is_current_state(st):
+                    st.ever_failed = True
+                    try:
+                        self._notify_cant_deliver(dest_name)
+                    except Exception:
+                        st.failing = True
                 await self._sleep_interruptible(st, BACKOFF_INITIAL_SECONDS)
