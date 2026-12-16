@@ -210,6 +210,26 @@ def test_release_workflow_pins_actions_verifies_signed_tags_and_scopes_permissio
     assert any(u.startswith("actions/attest-build-provenance@") for u in uses_seen)
 
 
+def test_dockerfile_avoids_unpinned_external_syntax_frontend_pull() -> None:
+    text = DOCKERFILE.read_text(encoding="utf-8")
+    assert not any(line.strip().lower().startswith("# syntax=") for line in text.splitlines()), (
+        "Dockerfile must use the built-in frontend, not an external unpinned syntax image"
+    )
+
+
+def test_requirements_lock_includes_python_313_audioop_conditional() -> None:
+    text = (REPO_ROOT / "requirements.lock").read_text(encoding="utf-8")
+    marker = 'audioop-lts==0.3.1 ; python_version >= "3.13" \\'
+    assert marker in text
+    block = text.split(marker, 1)[1].split("    # via discord-py", 1)[0]
+    assert block.count("--hash=sha256:") >= 17
+
+
+def test_release_workflow_avoids_dependency_caching_for_cache_poisoning_safety() -> None:
+    text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+    assert "cache:" not in text, "release.yml must not use dependency caches zizmor flags"
+
+
 def test_workflows_install_hash_pinned_runtime_and_dev_tools() -> None:
     for path in (CI_WORKFLOW, PRESETS_WORKFLOW, RELEASE_WORKFLOW):
         text = path.read_text(encoding="utf-8")

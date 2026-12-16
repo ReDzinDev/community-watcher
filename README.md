@@ -228,7 +228,7 @@ See [`SECURITY-POLICY.md`](SECURITY-POLICY.md) for the full security invariants 
 
 ## Development
 
-Runtime dependencies are pinned with SHA-256 hashes in [`requirements.lock`](requirements.lock) (`pip-compile --generate-hashes --output-file=requirements.lock pyproject.toml`), the PEP 517 build backend is hash-pinned in [`requirements-build.lock`](requirements-build.lock) for offline-isolated Docker builds (`--no-build-isolation --no-deps`), and exact development/lint/type-check tools are pinned with SHA-256 hashes in [`requirements-dev.lock`](requirements-dev.lock) (`requirements-dev.in`). CI, the release gate, and the presets workflow install all three lockfiles with `--require-hashes`.
+Runtime dependencies are pinned with SHA-256 hashes in [`requirements.lock`](requirements.lock) (`pip-compile --generate-hashes --output-file=requirements.lock pyproject.toml`, preserving the Python 3.13+ conditional `audioop-lts` entry required by `discord.py`), the PEP 517 build backend is hash-pinned in [`requirements-build.lock`](requirements-build.lock) for offline-isolated Docker builds (`--no-build-isolation --no-deps`), and exact development/lint/type-check tools are pinned with SHA-256 hashes in [`requirements-dev.lock`](requirements-dev.lock) (`requirements-dev.in`). CI, the release gate, and the presets workflow install all three lockfiles with `--require-hashes`.
 
 ```bash
 python -m venv .venv

@@ -21,6 +21,7 @@ All notable changes to this project will be documented in this file.
 - `/setup test-alerts` (command and status button) sends at most one batch of samples every 60 seconds.
 
 ### Fixed
+- CI portability fixes: `requirements.lock` now pins the Python 3.13+ conditional `audioop-lts` dependency required by `discord.py` 2.7.1 so `--require-hashes` installs work on Python 3.13; the `Dockerfile` no longer pulls the unpinned `# syntax=docker/dockerfile:1` frontend image; and the release gate workflow no longer caches pip dependencies (satisfying zizmor's cache-poisoning audit).
 - A `/setup` hot reload that disables a server or module while a poll is in flight now discards the stale poll instead of emitting `WATCHER_REMOVED`/channel alerts or leaving non-expiring `channels`/`usual_senders` rows; stale audit catch-up runs also abort cleanly and stale live handlers do not alert for removed servers or bots.
 - `/setup` write commands (`modules`, `bot-add`, `bot-remove`, `channels`, `alerts`) defer their ephemeral acknowledgement before awaiting hot reload/old delivery worker shutdown, so Discord's 3-second deadline is not breached.
 - A destination disabled at `/setup` hot reload (e.g. an invalid Telegram token after setting `telegram_chat_id`) now enqueues the same disabled notice as startup; `/setup test-alerts` reports destinations actually enqueued and only starts its 60-second cooldown when at least one destination was enqueued.
