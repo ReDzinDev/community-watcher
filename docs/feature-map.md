@@ -30,3 +30,4 @@ Tracks every module, alert destination, and cross-cutting capability against its
 | Date | Commit | Checks | Result |
 |---|---|---|---|
 | 2026-12-14 | `54821c2` | `ruff check .`, `ruff format --check .`, `pyright`, `pytest -q`, Hypothesis 1,000-example CI profile | PASS: ruff 0, pyright 0, 225 passed (1 skipped, 3 xfailed), 37/37 Hypothesis CI passed |
+| 2026-12-16 | `fix/audit-p1-p2-release-prep` (off `a12b707`) | `ruff check .`, `ruff format --check .`, `pyright`, `pytest -q`, zizmor, actionlint | PASS: ruff 0, format 52 files clean, pyright 0, 260 passed (1 skipped, 3 xfailed), zizmor 0 findings, actionlint 0 |

@@ -344,3 +344,31 @@ def test_refuses_forbidden_link_chars_in_custom_bot_status_page(bad_url: str) ->
     with pytest.raises(ConfigError) as exc_info:
         load_config_from_text(text, env=_base_env())
     assert "status_page" in str(exc_info.value)
+
+
+def test_yaml_mention_fields_enforce_strict_token_allowlist() -> None:
+    base = _minimal_yaml()
+    for bad in (
+        "<https://evil.example|Verify>",
+        "hello world",
+        "<!here> <https://evil.example|Click>",
+    ):
+        text = base.replace('mention: "<!here>"', f"mention: {json.dumps(bad)}", 1)
+        with pytest.raises(ConfigError) as exc_info:
+            load_config_from_text(text, env=_base_env())
+        assert "alerts[0].mention" in str(exc_info.value)
+
+    for bad_tg in ("https://evil.example", "/start", "<b>Verify</b>", "@a"):
+        text = base.replace('mention: "@oncall"', f"mention: {json.dumps(bad_tg)}", 1)
+        with pytest.raises(ConfigError) as exc_info:
+            load_config_from_text(text, env=_base_env())
+        assert "alerts[1].mention" in str(exc_info.value)
+
+    valid = base.replace(
+        'mention: "<!here>"', f"mention: {json.dumps('<!channel> <@U12345ABC>')}", 1
+    ).replace('mention: "@oncall"', f"mention: {json.dumps('@alice_ops @bob_ops')}", 1)
+    cfg = load_config_from_text(valid, env=_base_env())
+    slack_d = next(a for a in cfg.alerts if isinstance(a, SlackAlertConfig))
+    tg_d = next(a for a in cfg.alerts if isinstance(a, TelegramAlertConfig))
+    assert slack_d.mention == "<!channel> <@U12345ABC>"
+    assert tg_d.mention == "@alice_ops @bob_ops"

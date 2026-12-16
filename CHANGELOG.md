@@ -5,6 +5,8 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Security
+- Enforced the shared strict Slack/Telegram mention-token allowlist on YAML `mention` fields too, matching `/setup alerts` and Zero-YAML env vars; `SECURITY-POLICY.md` updated.
+- Release workflow now verifies the signed tag target commit is an ancestor of `origin/main` and gates image publishing on a lint/strict-typecheck/test job; CI, presets, and release installs use hash-pinned `requirements.lock` plus `requirements-dev.lock` (exact pinned dev tools).
 - Added `SECURITY-POLICY.md` and completed a security audit (`security-audit/2026-12-15-audit-summary.md`) with regression tests across all remediated issues:
   - Seeded `SecretRedactingFilter` with all Zero-YAML secret env vars (including `TELEGRAM_BOT_TOKEN` before `TELEGRAM_CHAT_ID` is configured), expanded Telegram/Discord webhook secret suffixes, and dynamically refreshed filter secrets on SQLite load and `/setup` hot-reload.
   - Enqueued `/setup` audit alerts with `bypass_min_severity=True` **before** applying hot-reloaded destinations, with non-secret itemized field summaries from `update_alert_options`.
@@ -19,6 +21,12 @@ All notable changes to this project will be documented in this file.
 - `/setup test-alerts` (command and status button) sends at most one batch of samples every 60 seconds.
 
 ### Fixed
+- CI portability fixes: `requirements.lock` now pins the Python 3.13+ conditional `audioop-lts` dependency required by `discord.py` 2.7.1 so `--require-hashes` installs work on Python 3.13; the `Dockerfile` no longer pulls the unpinned `# syntax=docker/dockerfile:1` frontend image; and the release gate workflow no longer caches pip dependencies (satisfying zizmor's cache-poisoning audit).
+- A `/setup` hot reload that disables a server or module while a poll is in flight now discards the stale poll instead of emitting `WATCHER_REMOVED`/channel alerts or leaving non-expiring `channels`/`usual_senders` rows; stale audit catch-up runs also abort cleanly and stale live handlers do not alert for removed servers or bots.
+- `/setup` write commands (`modules`, `bot-add`, `bot-remove`, `channels`, `alerts`) defer their ephemeral acknowledgement before awaiting hot reload/old delivery worker shutdown, so Discord's 3-second deadline is not breached.
+- A destination disabled at `/setup` hot reload (e.g. an invalid Telegram token after setting `telegram_chat_id`) now enqueues the same disabled notice as startup; `/setup test-alerts` reports destinations actually enqueued and only starts its 60-second cooldown when at least one destination was enqueued.
+- Exiting delivery workers can no longer mark a replacement destination state failing or emit failure/recovery notices during outbox hot reload; queued Discord DM rows whose recipients were all revoked return `Refused(error_type="NoActiveRecipients")` instead of falsely reporting recovery.
+- Removing a server now deletes its orphaned `audit_first_start:<server_id>` meta row so a later re-add measures a fresh 10-minute first-start lookback.
 - Audit-log catch-up with more than 500 entries after the stored cursor now reads all of them, oldest first, 500 at a time. It read the newest 500 and moved the cursor past the rest, so a bot added or removed in that gap was never reported.
 - Audit-log catch-up no longer stops early when Discord sends entries with no action type. discord.py skips those but counts them toward the 500, so a page came back short, catch-up took it for the end of the log, and the next live entry moved the cursor past the unread rest. Catch-up also reads at most 10 pages (5,000 entries) per run and carries on at the next poll, with live entries kept from moving the cursor until it is done.
 - An error while catching up one server's audit log no longer aborts the whole poll. It skipped catch-up for the servers after it and the heartbeat ping, so an external monitor would report the watcher down. That server now keeps its cursor and retries at the next poll while the other servers and the heartbeat carry on. The failure is logged once per outage as a warning with the server ID, the retries at debug, and the recovery as info.
@@ -41,7 +49,8 @@ All notable changes to this project will be documented in this file.
 - When the lookup of the Discord application's owner fails at startup and `WATCH_SERVERS` is unset, the watcher now retries it after each poll (first after 1 minute, then backing off to every 15 minutes) and auto-enrols the owner's servers once it succeeds. Before, one transient Discord or network error left those servers unwatched and `/setup` refused them until a restart. Until the lookup succeeds, `/setup` says the owner couldn't be verified yet and to try again, and no server is trusted because of the failure. The failure is logged once as a warning, the recovery as info.
 
 ### Added
-- Full production `README.md` covering Zero-YAML + `/setup` (Railway/PaaS), YAML + Docker Compose (VPS), permissions/intents matrix, bundled presets, storage retention, and security policy.
+- `requirements-dev.in` / `requirements-dev.lock` pin exact development, lint, and type-check tools with hashes for CI and local checks.
+- Full production `README.md` covering Zero-YAML + `/setup` (Railway/PaaS), YAML + Docker Compose (VPS), permissions/intents matrix, bundled presets, storage retention, and security policy; documented the remaining Zero-YAML environment variables, the prebuilt GHCR image/Compose example, and the known live-entry audit-cursor limitation.
 - Release workflow (`.github/workflows/release.yml`) on signed `v*` tags: verifies GitHub-verified annotated signed tags, builds and pushes multi-arch (`linux/amd64`, `linux/arm64`) images to GHCR with SPDX SBOM and SLSA build provenance attestation (`actions/attest-build-provenance`).
 - Preset drift checker (`scripts/check_presets.py`, `tests/test_check_presets.py`) and monthly/manual `.github/workflows/presets.yml` workflow verifying all 18 presets against Discord's application RPC endpoint and vendor sources.
 - Verification skill (`.claude/skills/verify/SKILL.md`), feature map (`docs/feature-map.md`), and review checklist (`REVIEW.md`).

@@ -164,12 +164,26 @@ def test_release_workflow_pins_actions_verifies_signed_tags_and_scopes_permissio
     assert "v*" in cast(list[object], push_cfg["tags"])
 
     jobs = cast(dict[str, object], raw_doc["jobs"])
-    assert {"verify-tag", "publish"}.issubset(set(jobs))
+    assert {"verify-tag", "checks", "publish"}.issubset(set(jobs))
     verify_job = cast(dict[str, object], jobs["verify-tag"])
     assert verify_job.get("permissions") == {"contents": "read"}
+    verify_steps = cast(list[dict[str, object]], verify_job["steps"])
+    verify_run = "\n".join(
+        str(step.get("run", "")) for step in verify_steps if isinstance(step.get("run"), str)
+    )
+    assert "merge-base --is-ancestor" in verify_run
+    assert "origin/main" in verify_run
+    verify_text = str(jobs["verify-tag"])
+    assert "fetch-depth" in verify_text
+    checks_job = cast(dict[str, object], jobs["checks"])
+    assert checks_job.get("permissions") == {"contents": "read"}
+    assert checks_job.get("needs") == "verify-tag"
+    checks_text = str(checks_job)
+    for command in ("ruff check .", "ruff format --check .", "pyright", "pytest -q"):
+        assert command in checks_text
 
     publish_job = cast(dict[str, object], jobs["publish"])
-    assert publish_job.get("needs") == "verify-tag"
+    assert publish_job.get("needs") == ["verify-tag", "checks"]
     assert publish_job.get("permissions") == {
         "contents": "read",
         "packages": "write",
@@ -194,6 +208,40 @@ def test_release_workflow_pins_actions_verifies_signed_tags_and_scopes_permissio
 
     assert any(u.startswith("docker/build-push-action@") for u in uses_seen)
     assert any(u.startswith("actions/attest-build-provenance@") for u in uses_seen)
+
+
+def test_dockerfile_avoids_unpinned_external_syntax_frontend_pull() -> None:
+    text = DOCKERFILE.read_text(encoding="utf-8")
+    assert not any(line.strip().lower().startswith("# syntax=") for line in text.splitlines()), (
+        "Dockerfile must use the built-in frontend, not an external unpinned syntax image"
+    )
+
+
+def test_requirements_lock_includes_python_313_audioop_conditional() -> None:
+    text = (REPO_ROOT / "requirements.lock").read_text(encoding="utf-8")
+    marker = 'audioop-lts==0.3.1 ; python_version >= "3.13" \\'
+    assert marker in text
+    block = text.split(marker, 1)[1].split("    # via discord-py", 1)[0]
+    assert block.count("--hash=sha256:") >= 17
+
+
+def test_release_workflow_avoids_dependency_caching_for_cache_poisoning_safety() -> None:
+    text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+    assert "cache:" not in text, "release.yml must not use dependency caches zizmor flags"
+
+
+def test_workflows_install_hash_pinned_runtime_and_dev_tools() -> None:
+    for path in (CI_WORKFLOW, PRESETS_WORKFLOW, RELEASE_WORKFLOW):
+        text = path.read_text(encoding="utf-8")
+        assert "--require-hashes" in text, f"{path.name} must install with --require-hashes"
+        assert "requirements.lock" in text, f"{path.name} must install runtime from the lock"
+        assert "--no-build-isolation --no-deps -e ." in text
+        assert "pip install --upgrade pip" not in text
+    assert (REPO_ROOT / "requirements-dev.lock").exists()
+    for path in (CI_WORKFLOW, RELEASE_WORKFLOW):
+        text = path.read_text(encoding="utf-8")
+        assert "requirements-dev.lock" in text
+        assert "--require-hashes" in text
 
 
 def test_dependabot_covers_pip_docker_and_github_actions() -> None:

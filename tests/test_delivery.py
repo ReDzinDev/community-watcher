@@ -833,6 +833,214 @@ def test_outbox_worker_survives_sqlite_error_and_marks_destination_failing(
     asyncio.run(_run())
 
 
+def test_hot_reload_disabled_destination_enqueues_notice_once(tmp_path: Path) -> None:
+    async def _run() -> None:
+        delivered: list[str] = []
+
+        class _RecordingSender:
+            name = "slack"
+            is_enabled = True
+            startup_disabled_reason = None
+
+            async def send(self, payload_json: str, *, session: aiohttp.ClientSession) -> Any:
+                from community_watcher.delivery.base import Delivered
+
+                delivered.append(payload_json)
+                return Delivered()
+
+        class _DisabledSender:
+            name = "disabled"
+            is_enabled = False
+            startup_disabled_reason = "Telegram destination not started: invalid token"
+
+            async def send(self, payload_json: str, *, session: aiohttp.ClientSession) -> Any:
+                raise AssertionError("disabled sender must never be called")
+
+        slack_cfg = SlackAlertConfig(
+            name="slack",
+            webhook_env="SLACK",
+            webhook_url=SecretStr("https://hooks.slack.com/services/T1/B1/tok"),
+        )
+        disabled_cfg = SlackAlertConfig(
+            name="disabled",
+            webhook_env="SLACK2",
+            webhook_url=SecretStr("https://hooks.slack.com/services/T1/B1/tok2"),
+        )
+        with Store(tmp_path / "hotdisabled.db") as store:
+            mgr = DeliveryManager(
+                store=store,
+                destinations=(slack_cfg,),
+                senders={"slack": _RecordingSender()},
+            )
+            await mgr.start()
+            try:
+                mgr.enqueue(Alert(severity=Severity.HIGH, title="Warmup", lines=("ok",)))
+                await mgr.wait_until_drained(timeout=2.0)
+                delivered.clear()
+
+                await mgr.update_destinations(
+                    (slack_cfg, disabled_cfg),
+                    allowed_status_urls=(),
+                    senders={"slack": _RecordingSender(), "disabled": _DisabledSender()},
+                )
+                await mgr.wait_until_drained(timeout=2.0)
+                assert mgr.is_destination_failing("disabled") is True
+                assert store.list_outbox("disabled") == []
+                assert len(delivered) == 1
+                assert "Telegram destination not started" in delivered[0]
+                assert "disabled" in delivered[0]
+            finally:
+                await mgr.stop()
+
+    asyncio.run(_run())
+
+
+def test_test_alert_batch_counts_only_destinations_actually_enqueued(tmp_path: Path) -> None:
+    from community_watcher import cli
+
+    class _DisabledSender:
+        name = "disabled"
+        is_enabled = False
+        startup_disabled_reason = None
+
+        async def send(self, payload_json: str, *, session: aiohttp.ClientSession) -> Any:
+            raise AssertionError("disabled sender must never be called")
+
+    slack_cfg = SlackAlertConfig(
+        name="slack",
+        webhook_env="SLACK",
+        webhook_url=SecretStr("https://hooks.slack.com/services/T1/B1/tok"),
+    )
+    disabled_cfg = SlackAlertConfig(
+        name="disabled",
+        webhook_env="SLACK2",
+        webhook_url=SecretStr("https://hooks.slack.com/services/T1/B1/tok2"),
+    )
+    with Store(tmp_path / "batchcount.db") as store:
+        mgr = DeliveryManager(
+            store=store,
+            destinations=(slack_cfg, disabled_cfg),
+            senders={"slack": SlackSender(slack_cfg), "disabled": _DisabledSender()},
+        )
+        samples = cli.build_test_alert_samples()
+        count, dest_count = cli.enqueue_test_alert_batch(mgr, samples)
+        assert count == len(samples)
+        assert dest_count == 1
+        assert len(store.list_outbox("slack")) == len(samples)
+        assert store.list_outbox("disabled") == []
+
+
+def test_old_worker_outcome_cannot_mark_replacement_destination_failing(tmp_path: Path) -> None:
+    async def _run() -> None:
+        in_send = asyncio.Event()
+        release_send = asyncio.Event()
+        old_calls = 0
+        other_payloads: list[str] = []
+
+        class _BlockingRefusedSender:
+            name = "slack"
+            is_enabled = True
+            startup_disabled_reason = None
+
+            async def send(self, payload_json: str, *, session: aiohttp.ClientSession) -> Any:
+                nonlocal old_calls
+                old_calls += 1
+                in_send.set()
+                await release_send.wait()
+                return Refused(error_type="HttpRefused", status=403)
+
+        class _NewSender:
+            name = "slack"
+            is_enabled = True
+            startup_disabled_reason = None
+
+            async def send(self, payload_json: str, *, session: aiohttp.ClientSession) -> Any:
+                from community_watcher.delivery.base import Delivered
+
+                return Delivered()
+
+        class _OtherSender:
+            name = "other"
+            is_enabled = True
+            startup_disabled_reason = None
+
+            async def send(self, payload_json: str, *, session: aiohttp.ClientSession) -> Any:
+                from community_watcher.delivery.base import Delivered
+
+                other_payloads.append(payload_json)
+                return Delivered()
+
+        cfg_v1 = SlackAlertConfig(
+            name="slack",
+            webhook_env="SLACK",
+            webhook_url=SecretStr("https://hooks.slack.com/services/T1/B1/tok"),
+            min_severity=Severity.LOW,
+        )
+        cfg_v2 = SlackAlertConfig(
+            name="slack",
+            webhook_env="SLACK",
+            webhook_url=SecretStr("https://hooks.slack.com/services/T1/B1/tok"),
+            min_severity=Severity.HIGH,
+        )
+        other_cfg = SlackAlertConfig(
+            name="other",
+            webhook_env="SLACK2",
+            webhook_url=SecretStr("https://hooks.slack.com/services/T1/B1/other"),
+        )
+        with Store(tmp_path / "staleworker.db") as store:
+            mgr = DeliveryManager(
+                store=store,
+                destinations=(cfg_v1, other_cfg),
+                senders={"slack": _BlockingRefusedSender(), "other": _OtherSender()},
+            )
+            await mgr.start()
+            try:
+                mgr.enqueue(Alert(severity=Severity.HIGH, title="OldFails", lines=("1",)))
+                await asyncio.wait_for(in_send.wait(), timeout=2.0)
+                reload_task = asyncio.create_task(
+                    mgr.update_destinations(
+                        (cfg_v2, other_cfg),
+                        allowed_status_urls=(),
+                        senders={"slack": _NewSender(), "other": _OtherSender()},
+                    )
+                )
+                await asyncio.sleep(0)
+                release_send.set()
+                await reload_task
+                await mgr.wait_until_drained(timeout=2.0)
+                assert old_calls == 1
+                assert mgr.is_destination_failing("slack") is False
+                assert not any("Can't deliver to slack" in p for p in other_payloads)
+            finally:
+                await mgr.stop()
+
+    asyncio.run(_run())
+
+
+def test_discord_dm_queued_row_with_all_recipients_revoked_is_refused(tmp_path: Path) -> None:
+    async def _run() -> None:
+        calls = 0
+
+        async def _transport(
+            uid: str, content: str, allowed_mentions: dict[str, list[str]]
+        ) -> None:
+            nonlocal calls
+            calls += 1
+
+        cfg = DiscordDmAlertConfig(name="dm", users=("222222222222222222",))
+        sender = DiscordDmSender(cfg, transport=_transport)
+        async with aiohttp.ClientSession() as session:
+            out = await sender.send(
+                '{"content":"hi","users":["111111111111111111"]}',
+                session=session,
+            )
+        assert isinstance(out, Refused)
+        assert out.error_type == "NoActiveRecipients"
+        assert calls == 0
+
+    asyncio.run(_run())
+
+
 def test_sanitize_telegram_description_scrubs_control_chars_and_line_separators() -> None:
     tok = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef1234"
     desc = sanitize_telegram_description(

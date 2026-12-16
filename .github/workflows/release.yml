@@ -18,6 +18,12 @@ jobs:
     permissions:
       contents: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Verify annotated signed tag via GitHub API
         env:
           GH_TOKEN: ${{ github.token }}
@@ -39,11 +45,53 @@ jobs:
             echo "Release tag ${TAG_NAME} signature is not verified by GitHub (reason=${reason})." >&2
             exit 1
           fi
-          echo "Verified signed release tag ${TAG_NAME} (${obj_sha})."
+          target_type="$(printf '%s' "$tag_json" | jq -r '.object.type')"
+          target_sha="$(printf '%s' "$tag_json" | jq -r '.object.sha')"
+          if [ "$target_type" != "commit" ] || [ -z "$target_sha" ] || [ "$target_sha" = "null" ]; then
+            echo "Release tag ${TAG_NAME} must point to a commit." >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$target_sha" origin/main; then
+            echo "Release tag ${TAG_NAME} target ${target_sha} is not an ancestor of origin/main." >&2
+            exit 1
+          fi
+          echo "Verified signed release tag ${TAG_NAME} (${obj_sha}) targets ${target_sha} on origin/main."
+
+  checks:
+    name: Lint, typecheck, and tests
+    needs: verify-tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned runtime, build, and dev dependencies
+        run: |
+          python -m pip install --require-hashes -r requirements.lock -r requirements-build.lock -r requirements-dev.lock
+          python -m pip install --no-build-isolation --no-deps -e .
+
+      - name: Ruff lint
+        run: ruff check .
+
+      - name: Ruff format check
+        run: ruff format --check .
+
+      - name: Pyright strict typecheck
+        run: pyright --pythonpath "$(which python)"
+
+      - name: Run unit, fake-gateway, and property tests
+        run: pytest -q
 
   publish:
     name: Build, push, and attest multi-arch GHCR image
-    needs: verify-tag
+    needs: [verify-tag, checks]
     runs-on: ubuntu-latest
     permissions:
       contents: read

@@ -28,8 +28,10 @@ jobs:
           python-version: "3.12"
           cache: pip
 
-      - name: Install dev dependencies
-        run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
+      - name: Install pinned runtime, build, and dev dependencies
+        run: |
+          python -m pip install --require-hashes -r requirements.lock -r requirements-build.lock -r requirements-dev.lock
+          python -m pip install --no-build-isolation --no-deps -e .
 
       - name: Ruff lint
         run: ruff check .
@@ -59,8 +61,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
-      - name: Install package and test dependencies
-        run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
+      - name: Install pinned runtime, build, and dev dependencies
+        run: |
+          python -m pip install --require-hashes -r requirements.lock -r requirements-build.lock -r requirements-dev.lock
+          python -m pip install --no-build-isolation --no-deps -e .
 
       - name: Run unit, fake-gateway, and property tests
         run: pytest -q

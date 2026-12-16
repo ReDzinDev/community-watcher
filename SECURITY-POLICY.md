@@ -30,7 +30,7 @@ This document records the security policy enforced by `community-watcher`, deriv
 5. **Output escaping and mention/link confinement.**
    - All user-controlled text (usernames, display names, server names, channel names, webhook names, role names, and `/setup` guild/bot names) is escaped for each destination format at render time (Slack mrkdwn, Telegram HTML, Discord markdown), with Unicode NFC normalization and combining-mark-safe domain dot defanging.
    - Mentions are permitted only on real `HIGH` alerts (never on `MEDIUM`, `LOW`, `[RESOLVED]`, or `[TEST]`); Discord webhooks restrict `allowed_mentions` strictly to the configured `mention_role` or `mention_users`, and Discord DMs / `/setup` replies always set `allowed_mentions` to none.
-   - `slack_mention` and `telegram_mention` (via `/setup alerts` or Zero-YAML env vars) accept only strict mention tokens (`<!here>`, `<!channel>`, `<!everyone>`, `<@U...>`, `<!subteam^S...>`, or `@username`), rejecting arbitrary markup or links.
+   - `mention` fields in YAML config and `slack_mention`/`telegram_mention` (via `/setup alerts`, SQLite state, or Zero-YAML env vars) accept only strict mention tokens (`<!here>`, `<!channel>`, `<!everyone>`, `<@U...>`, `<!subteam^S...>`, or `@username`), rejecting arbitrary markup or links.
    - Outbound links in alerts are restricted strictly to `https://discord.com/channels/...` message links and configured/allowlisted `https://` status pages.
 
 6. **Entry surfaces and trusted-server `/setup` boundary** *(updated per maintainer-approved Zero-YAML deviation)*:
@@ -39,19 +39,20 @@ This document records the security policy enforced by `community-watcher`, deriv
    - `/setup`, command syncing, and Zero-YAML auto-enrollment execute **only** in host-trusted servers: servers listed in `WATCH_SERVERS`, or (when `WATCH_SERVERS` is unset) servers owned by the Discord application owner or an accepted non-read-only team member (`TeamMemberRole.read_only` excluded). Team memberships refresh periodically and guild ownership transfers revoke trust automatically. In YAML mode, `/setup status` and `/setup test-alerts` are read-only and restricted to configured `servers:`.
    - Every `/setup` command, button (`interaction_check` re-verifying live `guild.owner_id` and trust), and autocomplete enforces strict `guild.owner_id == interaction.user.id` and trusted-server authorization.
    - `community-watcher` is a single-tenant instance: in Zero-YAML mode, `/setup modules` and `/setup alerts` are instance-global, so `WATCH_SERVERS` should only list servers whose owners are trusted to manage the instance's alert destinations and module settings.
-   - `/setup` accepts and displays only non-secret settings; all responses are ephemeral with mentions disabled; every mutation is logged and emits an un-suppressible (`bypass_min_severity=True`) quiet `LOW` audit alert enqueued **before** hot-reloading destinations; `/setup test-alerts` is rate-limited to at most 1 batch per 60 seconds.
+   - `/setup` accepts and displays only non-secret settings; all responses are ephemeral with mentions disabled; every mutation is logged and emits an un-suppressible (`bypass_min_severity=True`) quiet `LOW` audit alert enqueued **before** hot-reloading destinations; write commands defer their ephemeral acknowledgement before awaiting hot-reload/worker shutdown; `/setup test-alerts` reports only destinations actually enqueued and is rate-limited to at most 1 batch per 60 seconds when at least one destination is enqueued.
 
 7. **Restricted outbound HTTP.**
    - Outbound HTTP requests go only to Discord, configured alert destinations, the optional `HEARTBEAT_URL`, and configured/Discord status pages.
    - All external URLs require `https://` without embedded credentials, control characters, or whitespace; requests use a 10 s timeout, a 1 MB response cap, `allow_redirects=False`, and `aiohttp.DummyCookieJar()`.
 
 8. **Alert-delivery failure visibility.**
-   - Refused or stalled (≥15 min) alert deliveries trigger a `MEDIUM` alert to all other configured destinations (bypassing `min_severity`) and a recovery alert when delivery resumes.
+   - Refused or stalled (≥15 min) alert deliveries trigger a `MEDIUM` alert to all other configured destinations (bypassing `min_severity`) and a recovery alert when delivery resumes. Disabled destinations (e.g. an invalid Telegram token added at startup or by `/setup` hot reload) enqueue the same disabled notice. A queued DM row whose recipients were all revoked returns `Refused(error_type="NoActiveRecipients")` instead of a false recovery.
    - When every destination is failing, external heartbeat pings stop so the dead-man's switch alerts independently.
 
 9. **Container, dependency, and CI supply-chain hardening.**
    - The container uses a digest-pinned multi-stage `python:3.12-slim` base image, installs runtime dependencies with `pip --require-hashes` from `requirements.lock` and PEP 517 build tools with `--require-hashes` from `requirements-build.lock` (`--no-build-isolation --no-deps`), drops privileges to non-root `USER 10001:10001`, and supports a read-only root filesystem writing only to `/data`. *(Hosts that mount `/data` owned by `root`—such as Railway Volumes—may opt into `RAILWAY_RUN_UID=0` at runtime without changing the image.)*
-   - GitHub Actions workflows pin every action to a 40-character commit SHA with minimal per-job `permissions:` and `persist-credentials: false`, audited by `gitleaks`, `zizmor`, and `actionlint`.
+   - GitHub Actions workflows pin every action to a 40-character commit SHA with minimal per-job `permissions:` and `persist-credentials: false`, install runtime dependencies from `requirements.lock`, dev/lint/type-check tools from `requirements-dev.lock` with `--require-hashes`, and audit with `gitleaks`, `zizmor`, and `actionlint`.
+   - Release tags must be GitHub-verified annotated signed tags whose target commit is an ancestor of `origin/main`; a lint, strict typecheck, and test job gates `publish` before multi-arch GHCR images with SBOM and build provenance attestation are pushed.
 
 10. **Preset provenance.**
     - Every preset bot ID in `src/community_watcher/presets.yaml` carries source URLs and a verification date; unit tests fail if any entry omits them, and scheduled CI checks for upstream drift.

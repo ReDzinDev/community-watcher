@@ -1865,8 +1865,9 @@ def test_setup_slash_commands_enforce_server_owner_and_hot_reload_without_leakin
                 min_severity="medium",
                 destination="slack",
             )
-            assert alert_inter.response.messages[0]["ephemeral"] is True
-            assert alert_inter.response.messages[0]["allowed_mentions"].to_dict() == {"parse": []}
+            assert alert_inter.response.deferred is True
+            assert alert_inter.followup.messages[0]["ephemeral"] is True
+            assert alert_inter.followup.messages[0]["allowed_mentions"].to_dict() == {"parse": []}
 
             test_inter = _FakeInteraction(user_id=owner_id, guild=fake_guild)
             await grp.test_alerts.callback(grp, test_inter)
@@ -3626,5 +3627,255 @@ def test_setup_status_filters_catchup_failing_to_current_guild(tmp_path: Path) -
                 assert "Audit-log catch-up: ok" in resp.msgs[0]
             finally:
                 await client.close()
+
+    asyncio.run(_run())
+
+
+def test_poll_discarded_on_hot_reload_disables_server_no_watcher_removed_alert(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        srv2 = "111111111111111112"
+
+        class _BlockingSelfBackend(FakeDiscordBackend):
+            def __init__(self) -> None:
+                super().__init__()
+                self.self_started = asyncio.Event()
+                self.self_release = asyncio.Event()
+                self.block_server = SERVER_ID
+
+            async def fetch_self_member(self, server_id: str) -> SelfMemberSnapshot:
+                if server_id == self.block_server:
+                    self.self_started.set()
+                    await self.self_release.wait()
+                return await super().fetch_self_member(server_id)
+
+        backend = _BlockingSelfBackend()
+        backend.guilds[SERVER_ID] = _make_guild()
+        # srv2 is absent from the backend -> an unguarded poll would report WATCHER_REMOVED!
+        cfg1 = replace(
+            _make_config(channel_watch=False, offline=False),
+            servers=(
+                ServerConfig(id=SERVER_ID, bots=(), channels=ChannelWatchConfig(auto=True)),
+                ServerConfig(id=srv2, bots=(), channels=ChannelWatchConfig(auto=True)),
+            ),
+        )
+        cfg2 = replace(
+            cfg1,
+            servers=(ServerConfig(id=SERVER_ID, bots=(), channels=ChannelWatchConfig(auto=True)),),
+        )
+        emitted: list[Alert] = []
+        with Store(tmp_path / "poll_disable.db") as store:
+            rt = WatcherRuntime(
+                config=cfg1,
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            poll_task = asyncio.create_task(rt.run_poll())
+            await asyncio.wait_for(backend.self_started.wait(), timeout=2.0)
+            # /setup disables srv2 while the poll is awaiting Discord REST for SERVER_ID.
+            rt.update_config(cfg2)
+            backend.self_release.set()
+            posts = await asyncio.wait_for(poll_task, timeout=2.0)
+            assert posts == []
+            assert emitted == []
+            assert rt.tracker.active_records() == ()
+
+    asyncio.run(_run())
+
+
+def test_poll_hot_reload_channel_watch_off_mid_first_read_leaves_no_rows_or_alerts(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        ch_id = "500000000000000001"
+
+        class _BlockingHistoryBackend(FakeDiscordBackend):
+            def __init__(self) -> None:
+                super().__init__()
+                self.history_started = asyncio.Event()
+                self.history_release = asyncio.Event()
+
+            async def fetch_channel_history_first_read(
+                self, server_id: str, channel_id: str, *, now: dt.datetime
+            ) -> list[ChannelMessage]:
+                self.history_started.set()
+                await self.history_release.wait()
+                return await super().fetch_channel_history_first_read(
+                    server_id, channel_id, now=now
+                )
+
+        backend = _BlockingHistoryBackend()
+        guild = _make_guild(include_wick=True, wick_online=True)
+        guild.channels = [
+            ChannelSnapshot(
+                channel_id=ch_id,
+                server_id=SERVER_ID,
+                name="announcements",
+                kind=ChannelKind.ANNOUNCEMENT,
+                overwrites=(
+                    PermissionOverwrite(SERVER_ID, "role", allow=VIEW_CHANNEL_BIT, deny=0),
+                ),
+                last_message_id="100000000000000001",
+            )
+        ]
+        guild.channel_history[ch_id] = [
+            ChannelMessage(
+                message_id="100000000000000001",
+                channel_id=ch_id,
+                server_id=SERVER_ID,
+                created_at=clock.utc - dt.timedelta(hours=1),
+                kind=MessageKind.DEFAULT,
+                author_id="700000000000000001",
+            )
+        ]
+        backend.guilds[SERVER_ID] = guild
+        cfg1 = _make_config(bot_watch=False, bot_added=False, channel_watch=True)
+        cfg2 = _make_config(bot_watch=False, bot_added=False, channel_watch=False)
+        emitted: list[Alert] = []
+        with Store(tmp_path / "poll_channel_disable.db") as store:
+            rt = WatcherRuntime(
+                config=cfg1,
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            poll_task = asyncio.create_task(rt.run_poll())
+            await asyncio.wait_for(backend.history_started.wait(), timeout=2.0)
+            rt.update_config(cfg2)
+            backend.history_release.set()
+            posts = await asyncio.wait_for(poll_task, timeout=2.0)
+            assert posts == []
+            assert emitted == []
+            assert store.get_channel(ch_id) is None
+            assert store.list_channels() == []
+            assert rt.tracker.active_records() == ()
+
+    asyncio.run(_run())
+
+
+def test_setup_write_commands_defer_before_awaiting_hot_reload(tmp_path: Path) -> None:
+    from community_watcher.setup_state import SetupController
+
+    class _Resp:
+        def __init__(self) -> None:
+            self.deferred = False
+            self.messages: list[dict[str, Any]] = []
+
+        def is_done(self) -> bool:
+            return self.deferred or bool(self.messages)
+
+        async def send_message(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+        async def defer(self, **kwargs: Any) -> None:
+            self.deferred = True
+
+    class _Followup:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, Any]] = []
+
+        async def send(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+    class _Interaction:
+        def __init__(self) -> None:
+            self.user = SimpleNamespace(id=int(OPERATOR_ID))
+            self.guild = SimpleNamespace(
+                id=int(SERVER_ID), name="Owner Server", owner_id=int(OPERATOR_ID)
+            )
+            self.response = _Resp()
+            self.followup = _Followup()
+
+    async def _run() -> None:
+        with Store(tmp_path / "defer.db") as store:
+            ctrl = SetupController(
+                store=store,
+                env={
+                    "DISCORD_TOKEN": "FAKE_DEFER_TOKEN",
+                    "SLACK_WEBHOOK_URL": "https://hooks.slack.com/services/T1/B1/Secret",
+                },
+            )
+            started = asyncio.Event()
+            gate = asyncio.Event()
+
+            async def _on_updated(_cfg: AppConfig) -> None:
+                started.set()
+                await gate.wait()
+
+            client = DiscordPyClient(
+                config=ctrl.current_config(),
+                setup_controller=ctrl,
+                on_config_updated=_on_updated,
+                enqueue_audit_alert=lambda _alert: None,
+            )
+            client.operator_ids = frozenset({OPERATOR_ID})
+            grp = cast(Any, client.tree.get_command("setup"))
+            calls: list[tuple[Any, dict[str, Any]]] = [
+                (grp.modules, {"bot_watch": True}),
+                (grp.bot_add, {"preset": "wick"}),
+                (grp.bot_remove, {"bot": "wick"}),
+                (grp.channels, {"auto": True}),
+                (grp.alerts, {"slack_mention": "<!here>"}),
+            ]
+            try:
+                for command, kwargs in calls:
+                    started.clear()
+                    gate.clear()
+                    inter = _Interaction()
+                    task = asyncio.create_task(command.callback(grp, inter, **kwargs))
+                    await asyncio.wait_for(started.wait(), timeout=2.0)
+                    # The interaction is already deferred before _on_updated blocks.
+                    assert inter.response.deferred is True
+                    assert inter.followup.messages == []
+                    gate.set()
+                    await asyncio.wait_for(task, timeout=2.0)
+                    assert len(inter.followup.messages) == 1
+                    assert inter.followup.messages[0]["ephemeral"] is True
+                    assert inter.followup.messages[0]["allowed_mentions"].to_dict() == {"parse": []}
+            finally:
+                await client.close()
+
+    asyncio.run(_run())
+
+
+def test_setup_test_alerts_cooldown_only_when_destinations_actually_enqueued() -> None:
+    async def _run() -> None:
+        calls = 0
+        sample_count = 5
+
+        def _callback() -> tuple[int, int]:
+            nonlocal calls
+            calls += 1
+            # First two triggers enqueue to zero active destinations; third enqueues to 2.
+            return sample_count, 0 if calls <= 2 else 2
+
+        client = DiscordPyClient(config=_make_config(), enqueue_test_alerts=_callback)
+        try:
+            first = client.trigger_setup_test_alerts()
+            second = client.trigger_setup_test_alerts()
+            assert "No alert destinations are active" in first
+            assert "No alert destinations are active" in second
+            assert calls == 2  # zero-enqueue attempts do NOT start the 60 s cooldown
+
+            third = client.trigger_setup_test_alerts()
+            assert calls == 3
+            assert "Queued 5" in third
+            assert "2 destination(s)" in third
+
+            fourth = client.trigger_setup_test_alerts()
+            assert calls == 3  # now within cooldown
+            assert "Try again in" in fourth
+        finally:
+            await client.close()
 
     asyncio.run(_run())
