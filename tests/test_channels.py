@@ -757,7 +757,23 @@ def test_channel_watcher_process_new_messages_rolls_back_watermark_and_senders(
             now=t0,
         )
 
-        def _boom(*_args: object, **_kwargs: object) -> None:
+        original_upsert_channel = store.upsert_channel
+
+        def _boom(
+            channel_id: str,
+            server_id: str,
+            watermark: str,
+            *,
+            first_watched_at: dt.datetime,
+            unwatched_since: dt.datetime | None = None,
+        ) -> None:
+            original_upsert_channel(
+                channel_id,
+                server_id,
+                watermark,
+                first_watched_at=first_watched_at,
+                unwatched_since=unwatched_since,
+            )
             raise RuntimeError("simulated crash")
 
         monkeypatch.setattr(store, "upsert_channel", _boom)

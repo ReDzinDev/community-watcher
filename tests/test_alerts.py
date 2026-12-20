@@ -387,6 +387,8 @@ def test_links_reject_traversal_and_delimiter_injection_and_escape_pipes_and_amp
     assert "<!here>" not in slack_out
     assert "evil.com" not in slack_out
     assert "invite/scam" not in slack_out
+    assert "StatusTraversal" not in slack_out
+    assert "../evil" not in slack_out
 
     dc_out = render_discord_webhook(alert, wh_cfg, allowed_status_urls={status_with_amp})
     assert f"[Jump\\|Now](<{VALID_MSG_URL}>)" in dc_out.content
@@ -394,6 +396,8 @@ def test_links_reject_traversal_and_delimiter_injection_and_escape_pipes_and_amp
     assert "evil.com" not in dc_out.content
     assert "invite/scam" not in dc_out.content
     assert "SlackInject" not in dc_out.content
+    assert "StatusTraversal" not in dc_out.content
+    assert "../evil" not in dc_out.content
 
     dm_out = render_discord_dm(alert, dm_cfg, allowed_status_urls={status_with_amp})
     assert f"[Jump\\|Now](<{VALID_MSG_URL}>)" in dm_out.content
@@ -402,6 +406,8 @@ def test_links_reject_traversal_and_delimiter_injection_and_escape_pipes_and_amp
     assert "evil.com" not in dm_out.content
     assert "invite/scam" not in dm_out.content
     assert "SlackInject" not in dm_out.content
+    assert "StatusTraversal" not in dm_out.content
+    assert "../evil" not in dm_out.content
 
     tg_out = render_telegram_html(alert, tg_cfg, allowed_status_urls={status_with_amp})
     assert f'<a href="{VALID_MSG_URL}">Jump|Now</a>' in tg_out
@@ -409,6 +415,8 @@ def test_links_reject_traversal_and_delimiter_injection_and_escape_pipes_and_amp
     assert "evil.com" not in tg_out
     assert "invite/scam" not in tg_out
     assert "SlackInject" not in tg_out
+    assert "StatusTraversal" not in tg_out
+    assert "../evil" not in tg_out
 
     tg_plain = render_telegram_plain(alert, tg_cfg, allowed_status_urls={status_with_amp})
     assert f"Jump|Now: {VALID_MSG_URL}" in tg_plain
@@ -416,6 +424,8 @@ def test_links_reject_traversal_and_delimiter_injection_and_escape_pipes_and_amp
     assert "evil.com" not in tg_plain
     assert "invite/scam" not in tg_plain
     assert "SlackInject" not in tg_plain
+    assert "StatusTraversal" not in tg_plain
+    assert "../evil" not in tg_plain
 
 
 def test_telegram_punctuation_commands_and_combining_mark_domains_are_defanged() -> None:

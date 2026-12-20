@@ -3949,7 +3949,9 @@ def test_fetch_statuspage_summary_validates_url_bounds_response_and_sanitizes() 
         url, kwargs = calls[0]
         assert url == "https://status.example.com/api/v2/status.json"
         assert kwargs.get("allow_redirects") is False
-        assert isinstance(kwargs.get("timeout"), aiohttp.ClientTimeout)
+        timeout = kwargs.get("timeout")
+        assert isinstance(timeout, aiohttp.ClientTimeout)
+        assert timeout.total == gateway.HTTP_TIMEOUT_SECONDS
 
         long_desc = "x" * 300
         trunc = await gateway.fetch_statuspage_summary(
@@ -4034,7 +4036,6 @@ def test_bom_crlf_secrets_never_reach_logs_replies_rendered_payloads_or_any_sqli
     }
     env = {
         **raw_by_key,
-        "TELEGRAM_CHAT_ID": "-1001234567890",
         "WATCH_SERVERS": SERVER_ID,
     }
     secret_variants = {
@@ -4102,8 +4103,13 @@ def test_bom_crlf_secrets_never_reach_logs_replies_rendered_payloads_or_any_sqli
                     )
                 )
                 cfg = ctrl.current_config()
+                env_only_telegram = zero_yaml_env_secrets(env)
+                assert raw_telegram in env_only_telegram
+                assert raw_telegram.strip(" \t\r\n\ufeff") in env_only_telegram
+                assert raw_telegram not in cfg.secret_values()
+                assert raw_telegram.strip(" \t\r\n\ufeff") not in cfg.secret_values()
                 handler = configure_logging(
-                    secrets=(*cfg.secret_values(), *zero_yaml_env_secrets(env)),
+                    secrets=(*cfg.secret_values(), *env_only_telegram),
                     stream=stream,
                 )
                 try:
@@ -4145,9 +4151,10 @@ def test_bom_crlf_secrets_never_reach_logs_replies_rendered_payloads_or_any_sqli
                         assert "4 destination(s)" in reply
                         texts.append(reply)
                         logging_mod.getLogger("community_watcher.test").warning(
-                            "accidental %s %s",
+                            "accidental %s %s %s",
                             raw_discord,
                             raw_slack.strip(" \t\r\n\ufeff"),
+                            raw_telegram,
                         )
                     finally:
                         await client.close()
@@ -4281,6 +4288,22 @@ def test_inspect_for_discover_and_live_check_build_reports_from_rest(
         async def _empty_channels() -> list[Any]:
             return []
 
+        async def _discover_channels() -> list[Any]:
+            return [SimpleNamespace(id=777777777777777777, name="announcements")]
+
+        def _convert_discover_channels(
+            guild_id: str, raw_channels: Any
+        ) -> tuple[ChannelSnapshot, ...]:
+            assert len(raw_channels) == 1
+            return (
+                ChannelSnapshot(
+                    channel_id="777777777777777777",
+                    server_id=guild_id,
+                    name="announcements",
+                    kind=ChannelKind.ANNOUNCEMENT,
+                ),
+            )
+
         other_bot_id = "900000000000000002"
 
         async def _discover_member(uid: int) -> Any:
@@ -4301,16 +4324,24 @@ def test_inspect_for_discover_and_live_check_build_reports_from_rest(
                 owner_id=int(OPERATOR_ID),
                 roles=(
                     SimpleNamespace(
+                        id=SERVER_ID,
+                        tags=None,
+                        permissions=SimpleNamespace(value=VIEW_CHANNEL_BIT),
+                    ),
+                    SimpleNamespace(
                         id="300000000000000002",
                         tags=SimpleNamespace(bot_id=other_bot_id),
                         permissions=SimpleNamespace(value=0),
                     ),
                 ),
-                fetch_channels=_empty_channels,
+                fetch_channels=_discover_channels,
                 fetch_member=_discover_member,
             )
 
         discover_client.fetch_guild = _fetch_discover_guild
+        monkeypatch.setattr(
+            cast(Any, gateway), "_convert_channel_snapshots", _convert_discover_channels
+        )
 
         async def _login_discover(token: str) -> Any:
             assert token == "secret-token-value"
@@ -4327,7 +4358,7 @@ def test_inspect_for_discover_and_live_check_build_reports_from_rest(
         assert [(b.user_id, b.name) for b in report.guilds[0].other_bots] == [
             (other_bot_id, "OtherBot")
         ]
-        assert report.guilds[0].auto_channels == ()
+        assert report.guilds[0].auto_channels == (("777777777777777777", "announcements"),)
         assert discover_client.closed is True
 
         live_client = _FakeClient("live")
@@ -4458,8 +4489,9 @@ def test_rest_dm_transport_disables_mentions_and_reports_closed_client(
 
         monkeypatch.setattr(gateway, "_login_rest_client", _login)
         transport = gateway.RestDmTransport("secret-token-value")
+        permissive = {"parse": ["everyone"], "roles": ["222"], "users": ["333"]}
         async with transport as dm:
-            await dm.send_dm("333333333333333333", "hello", {"parse": []})
+            await dm.send_dm("333333333333333333", "hello", permissive)
         assert client.closed is True
         assert len(sent) == 1
         assert sent[0]["content"] == "hello"
