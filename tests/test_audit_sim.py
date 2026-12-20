@@ -241,10 +241,10 @@ def test_live_event_saves_the_cursor_past_an_entry_never_seen(tmp_path: Path, ga
 _servers = st.sampled_from(SERVER_IDS)
 _index = st.integers(min_value=0, max_value=10_000)
 _skews = (0, -3600, -30, 30, 300, 3600)
-# Positive first-start skew is a documented limitation (xfailed test below), so the
-# state machine only starts with host clocks that are on time or behind; later clock
-# jumps are still explored because the lookback is persisted at first start.
-_initial_skews = (0, 0, -3600, -30)
+# Positive first-start skew is a known limitation (strict xfail below); the state machine
+# excludes that narrowed window from its required check while still exercising the rest of
+# the cursor/restart/catch-up invariants.
+_initial_skews = (0, 0, -3600, -30, 30, 300, 3600)
 
 
 class AuditSimMachine(RuleBasedStateMachine):
@@ -288,7 +288,12 @@ class AuditSimMachine(RuleBasedStateMachine):
     def first_start(
         self, servers: int, skew: int, old: list[str], recent: list[str], connect: bool
     ) -> None:
-        world = AuditWorld(Path(self._tmpdir.name) / "sim.db", servers=servers, skew_seconds=skew)
+        world = AuditWorld(
+            Path(self._tmpdir.name) / "sim.db",
+            servers=servers,
+            skew_seconds=skew,
+            allow_skew_window=True,
+        )
         self.world = world
         for kind in old:
             world.add_entry(world.server_ids[0], kind, live=False)

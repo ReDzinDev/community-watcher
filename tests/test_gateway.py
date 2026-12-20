@@ -4223,8 +4223,7 @@ def test_login_rest_client_maps_token_auth_and_api_errors_safely(
                 await cast(Any, gateway)._login_rest_client("secret-token-value")
             assert "secret-token-value" not in str(exc_info.value)
             assert closed
-            if expected is gateway.DiscordAuthError:
-                assert type(exc_info.value) is gateway.DiscordAuthError
+            assert type(exc_info.value) is expected
 
         login_calls: list[tuple[object, str]] = []
 
@@ -4441,8 +4440,11 @@ def test_rest_dm_transport_disables_mentions_and_reports_closed_client(
                 sent.append({"content": content, "allowed_mentions": allowed_mentions})
 
         class _Client:
+            def __init__(self) -> None:
+                self.closed = False
+
             async def close(self) -> None:
-                return None
+                self.closed = True
 
             async def fetch_user(self, user_id: int) -> Any:
                 _ = user_id
@@ -4458,6 +4460,7 @@ def test_rest_dm_transport_disables_mentions_and_reports_closed_client(
         transport = gateway.RestDmTransport("secret-token-value")
         async with transport as dm:
             await dm.send_dm("333333333333333333", "hello", {"parse": []})
+        assert client.closed is True
         assert len(sent) == 1
         assert sent[0]["content"] == "hello"
         allowed = sent[0]["allowed_mentions"]
