@@ -760,7 +760,7 @@ def _yaml_line_column(text: str, position: int) -> tuple[int, int]:
         elif ch in "\n\x85\u2028\u2029":
             line += 1
             column = 1
-        elif not (i == 0 and ch == "\ufeff"):
+        elif ch != "\ufeff":
             column += 1
         i += 1
     return line, column

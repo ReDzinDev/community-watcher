@@ -73,6 +73,7 @@ from community_watcher.gateway import (
     inspect_for_discover,
     inspect_live_check,
     map_discord_fatal_error,
+    mask_config_for_intents,
     required_intent_names,
     required_permission_names,
     required_permissions_int,
@@ -1235,6 +1236,7 @@ async def _cmd_run(
 
         async def _apply_hot_config(new_cfg: AppConfig) -> None:
             nonlocal config
+            new_cfg = mask_config_for_intents(new_cfg, getattr(client, "intents", None))
             config = new_cfg
             _register_handler_secrets(handler, new_cfg.secret_values())
             new_allowed = {DISCORD_STATUS_URL} | {

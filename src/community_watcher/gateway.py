@@ -272,8 +272,10 @@ def build_invite_url(application_id: str, modules: ModulesConfig) -> str:
     )
 
 
-def _mask_config_for_intents(config: AppConfig, intents: discord.Intents) -> AppConfig:
+def mask_config_for_intents(config: AppConfig, intents: object) -> AppConfig:
     """Keep modules needing gateway intents this client lacks off until the next restart."""
+    if not isinstance(intents, discord.Intents):
+        return config
     modules = config.modules
     bot_watch = modules.bot_watch
     if bot_watch.offline_enabled and not intents.presences:
@@ -486,9 +488,7 @@ class WatcherRuntime:
 
     def update_config(self, new_config: AppConfig) -> None:
         """Hot-reload monitoring config without dropping active incidents for kept targets."""
-        backend_intents = getattr(self._backend, "intents", None)
-        if isinstance(backend_intents, discord.Intents):
-            new_config = _mask_config_for_intents(new_config, backend_intents)
+        new_config = mask_config_for_intents(new_config, getattr(self._backend, "intents", None))
         prev_servers = dict(self._servers_by_id)
         was_audit = self._config.modules.bot_watch.enabled or self._config.modules.bot_added
         self._config_generation += 1
@@ -2795,7 +2795,7 @@ class DiscordPyClient(discord.Client):
             max_messages=None,
             max_ratelimit_timeout=30.0,
         )
-        self._config = _mask_config_for_intents(config, self.intents)
+        self._config = mask_config_for_intents(config, self.intents)
         self._on_ready_callback = on_ready_callback
         self._setup_controller = setup_controller
         self._on_config_updated = on_config_updated
@@ -2878,7 +2878,7 @@ class DiscordPyClient(discord.Client):
                 changed = True
                 logger.info("guild_trust_revoked server=%s", sid)
         if changed:
-            latest_cfg = _mask_config_for_intents(latest_cfg, self.intents)
+            latest_cfg = mask_config_for_intents(latest_cfg, self.intents)
             self._config = latest_cfg
             if self._on_config_updated is not None:
                 await self._on_config_updated(latest_cfg)
@@ -2944,7 +2944,7 @@ class DiscordPyClient(discord.Client):
 
     def update_config(self, new_config: AppConfig) -> None:
         """Update cached config reference after a `/setup` change."""
-        self._config = _mask_config_for_intents(new_config, self.intents)
+        self._config = mask_config_for_intents(new_config, self.intents)
 
     async def _on_app_command_error(
         self,
@@ -2981,7 +2981,7 @@ class DiscordPyClient(discord.Client):
             logger.info("setup_updated server=%s actor=%s", guild.id, actor_id)
             if self._setup_controller is not None:
                 new_config = self._setup_controller.current_config()
-            new_config = _mask_config_for_intents(new_config, self.intents)
+            new_config = mask_config_for_intents(new_config, self.intents)
             # Enqueue BEFORE swapping destinations/min_severity so a change that disables
             # destinations or raises min_severity still alerts the pre-change destinations.
             if self._enqueue_audit_alert is not None:
@@ -3357,7 +3357,7 @@ class DiscordPyClient(discord.Client):
                     logger.info(
                         "guild_auto_enrolled server=%s presets=%d", guild.id, len(preset_keys)
                     )
-                    new_cfg = _mask_config_for_intents(new_cfg, self.intents)
+                    new_cfg = mask_config_for_intents(new_cfg, self.intents)
                     self._config = new_cfg
                     if self._on_config_updated is not None:
                         await self._on_config_updated(new_cfg)
@@ -3384,7 +3384,7 @@ class DiscordPyClient(discord.Client):
         self.tree.clear_commands(guild=after)
         if any(s.id == sid for s in self._config.servers):
             new_cfg, _ = self._setup_controller.set_server_enabled(sid, enabled=False)
-            new_cfg = _mask_config_for_intents(new_cfg, self.intents)
+            new_cfg = mask_config_for_intents(new_cfg, self.intents)
             self._config = new_cfg
             if self._on_config_updated is not None:
                 await self._on_config_updated(new_cfg)
