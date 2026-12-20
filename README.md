@@ -9,9 +9,9 @@ Self-hosted Discord security watcher with minimum permissions.
 | Module | What it detects | Default severity |
 |---|---|---|
 | `bot_watch` | Watched security bots removed (kicked, banned, or integration deleted), with audit-log attribution; optional sustained-offline alerting (`offline_after`, default `10m`) | **HIGH** (removed) / **MEDIUM** (offline) |
-| `bot_added` | Any new non-watched bot added to a server, graded by its effective permissions (dangerous permissions like Administrator / Manage Roles / Manage Webhooks / Ban / Kick vs. basic permissions) | **HIGH** (dangerous perms or unknown) / **MEDIUM** (basic) |
+| `bot_added` | Any new non-watched bot added to a server, graded by its effective permissions (Administrator or three or more manage-level permissions vs. one or two) | **HIGH** (Administrator, 3+ manage-level perms, or unknown) / **MEDIUM** (1–2 manage-level perms) / **LOW** (none) |
 | `channel_watch` | Messages in read-only or announcement channels from anyone who has not posted in that channel during the last 6 months (including webhooks, crossposts, and slash-command/interaction users) | **HIGH** |
-| Health & tamper visibility | Watcher removed from a server, `View Audit Log` revoked, unreadable watched channels, sustained audit-log catch-up failure (10m+), delivery refusal/stall (15m+), and optional dead-man's-switch heartbeat (`HEARTBEAT_URL`) | **HIGH** (watcher removed, audit-log revoked) / **MEDIUM** (degraded health) |
+| Health & tamper visibility | Watcher removed from a server, `View Audit Log` revoked, unreadable watched channels, sustained audit-log catch-up failure (10m+), delivery refusal/stall (15m+), and optional dead-man's-switch heartbeat (`HEARTBEAT_URL`) | **HIGH** (watcher removed) / **MEDIUM** (audit-log revoked, unreadable channels, degraded health) |
 
 Every alert is persisted in a local SQLite outbox (`/data/watcher.db`) with independent per-destination retry workers, exponential backoff (5s to 5m, 24h retention), and strict output escaping so untrusted Discord names never trigger mentions, links, or markup injection.
 
@@ -24,7 +24,7 @@ The fastest way to deploy is **Zero-YAML mode**: provide only environment variab
 ### 1. Create the Discord bot
 
 1. Open the [Discord Developer Portal](https://discord.com/developers/applications) and create an application + bot user.
-2. Under **Bot → Privileged Gateway Intents**, enable **Presence Intent** *only if* you want bot-offline detection (`WATCH_OFFLINE=true`, enabled by default). Leave **Server Members Intent** and **Message Content Intent** **OFF**.
+2. Under **Bot → Privileged Gateway Intents**, enable **Presence Intent** for bot-offline detection (`WATCH_OFFLINE=true`, enabled by default). If you leave it off, set `WATCH_OFFLINE=false` in the environment variables under Deploy (step 2). Leave **Server Members Intent** and **Message Content Intent** **OFF**.
 3. Invite the bot to your server using the minimum permission integer `66688` (`View Audit Log` + `View Channel` + `Read Message History`) with both `bot` and `applications.commands` scopes:
    ```text
    https://discord.com/oauth2/authorize?client_id=<YOUR_APP_ID>&permissions=66688&scope=bot%20applications.commands
@@ -199,7 +199,7 @@ All 18 bundled presets in [`src/community_watcher/presets.yaml`](src/community_w
 
 ## Storage & retention
 
-State is stored in a single-writer WAL-mode SQLite database (`$DATA_DIR/watcher.db`, default `/data/watcher.db`). No message content, member usernames, or secrets are ever persisted:
+State is stored in a single-writer WAL-mode SQLite database (`$DATA_DIR/watcher.db`; the container sets `DATA_DIR=/data`, while the CLI defaults to `./data/watcher.db`). No message content or secrets are ever persisted. Rendered alert text (which can quote member display names, usernames, and server/channel names) is stored in the outbox for up to 24 hours; open incident records keep their `detail` text (which can include an actor's display name) and `on_and_off` until they clear:
 
 | Table | Contents | Retention |
 |---|---|---|
@@ -217,6 +217,11 @@ delivered live, or was written while View Audit Log was missing between two poll
 behind the cursor without being handled. Catch-up covers reconnects, restarts, backlogs after
 the stored cursor, permission loss observed by a poll, and server remove/rejoin gaps; it cannot
 see entries that were never delivered and are already behind the cursor.
+
+**Known clock-skew limitation:** the 10-minute first-start audit lookback is computed from the
+host wall clock. If the host clock runs ahead of Discord when the watcher first starts watching
+a server (or when a server is newly enrolled), the lookback window shifts forward and entries
+inside it can be skipped. Keep the host clock synchronized (NTP).
 
 ---
 
