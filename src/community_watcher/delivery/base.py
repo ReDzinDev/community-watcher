@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, cast
 
 import aiohttp
+
+logger = logging.getLogger(__name__)
 
 HTTP_TIMEOUT_SECONDS = 10.0
 MAX_RESPONSE_BYTES = 1_048_576  # 1 MB response cap (security policy rule 7)
@@ -133,3 +137,71 @@ def parse_retry_after(
     if raw is None:
         return DEFAULT_RETRY_AFTER_SECONDS
     return max(MIN_RETRY_AFTER_SECONDS, min(raw, MAX_RETRY_AFTER_SECONDS))
+
+
+async def post_json(
+    session: aiohttp.ClientSession,
+    endpoint: str,
+    payload_json: str,
+    *,
+    destination: str,
+    timeout_seconds: float = HTTP_TIMEOUT_SECONDS,
+) -> DeliveryOutcome:
+    """POST JSON without redirects and classify the HTTP outcome for webhook senders."""
+    try:
+        body: object = json.loads(payload_json)
+    except json.JSONDecodeError:
+        logger.error("delivery destination=%s error=InvalidOutboxPayload", destination)
+        return Refused(error_type="InvalidOutboxPayload")
+
+    timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+    try:
+        async with session.post(
+            endpoint,
+            json=body,
+            timeout=timeout,
+            allow_redirects=False,
+        ) as resp:
+            raw = await read_capped(resp)
+            status = resp.status
+            if 200 <= status < 300:
+                return Delivered()
+            if 300 <= status < 400:
+                logger.error(
+                    "delivery destination=%s error=HttpRedirect status=%d",
+                    destination,
+                    status,
+                )
+                return Refused(error_type="HttpRedirect", status=status)
+            if status == 429:
+                retry_json: object = None
+                try:
+                    parsed: object = json.loads(raw.decode("utf-8", errors="replace"))
+                    if isinstance(parsed, dict):
+                        retry_json = cast(dict[str, object], parsed).get("retry_after")
+                except json.JSONDecodeError:
+                    retry_json = None
+                retry_after = parse_retry_after(resp.headers.get("Retry-After"), retry_json)
+                logger.warning(
+                    "delivery destination=%s error=RateLimited status=%d",
+                    destination,
+                    status,
+                )
+                return RateLimited(retry_after=retry_after)
+            if 400 <= status < 500:
+                logger.error(
+                    "delivery destination=%s error=HttpRefused status=%d",
+                    destination,
+                    status,
+                )
+                return Refused(error_type="HttpRefused", status=status)
+            logger.warning(
+                "delivery destination=%s error=HttpServerError status=%d",
+                destination,
+                status,
+            )
+            return TransientError(error_type="HttpServerError", status=status)
+    except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+        err_name = type(exc).__name__
+        logger.warning("delivery destination=%s error=%s", destination, err_name)
+        return TransientError(error_type=err_name)

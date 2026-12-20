@@ -73,7 +73,6 @@ def _make_config(
             bot_added=True,
             channel_watch=True,
         ),
-        custom_bots={},
         servers=(
             ServerConfig(
                 id=WATCHED_SERVER,
@@ -82,7 +81,6 @@ def _make_config(
             ),
         ),
         alerts=alerts,
-        heartbeat_url_env="HEARTBEAT_URL" if heartbeat_url is not None else None,
         heartbeat_url=heartbeat_url,
     )
 

@@ -17,7 +17,6 @@ from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO, cast
-from urllib.parse import urlparse
 
 import aiohttp
 import yaml
@@ -94,6 +93,7 @@ from community_watcher.setup_state import (
     zero_yaml_env_secrets,
 )
 from community_watcher.store import Store, StoreError
+from community_watcher.validation import has_control_or_space, is_valid_https_url
 
 logger = logging.getLogger(__name__)
 
@@ -201,13 +201,6 @@ def _scoped_secret_redaction(
         root.removeHandler(handler)
 
 
-def _has_forbidden_secret_chars(value: str) -> bool:
-    return any(
-        ch.isspace() or ch in "\ufeff\u0085\u2028\u2029" or ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F
-        for ch in value
-    )
-
-
 def _sanitize_single_line(text: str) -> str:
     cleaned = "".join(
         " "
@@ -220,23 +213,13 @@ def _sanitize_single_line(text: str) -> str:
 
 def _is_valid_https_url(url: str) -> bool:
     cleaned = url.strip(_STRIP_OUTER)
-    if not cleaned or any(
-        ch.isspace() or ch == "\ufeff" or ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in cleaned
-    ):
-        return False
-    try:
-        parsed = urlparse(cleaned)
-        port = parsed.port
-    except ValueError:
-        return False
-    return (
-        parsed.scheme == "https"
-        and bool(parsed.hostname)
-        and "\\" not in parsed.netloc
-        and parsed.username is None
-        and parsed.password is None
-        and (port is None or (1 <= port <= 65535))
-    )
+    return bool(cleaned) and is_valid_https_url(cleaned)
+
+
+def _allowed_status_urls(config: AppConfig) -> set[str]:
+    return {DISCORD_STATUS_URL} | {
+        bot.status_page for srv in config.servers for bot in srv.bots if bot.status_page is not None
+    }
 
 
 def _resolve_fatal_reason(exc: BaseException) -> str | None:
@@ -896,7 +879,7 @@ async def _cmd_discover(
         )
         return EX_CONFIG
     token = raw_token.strip(_STRIP_OUTER)
-    if _has_forbidden_secret_chars(token):
+    if has_control_or_space(token):
         print(
             f"Configuration error: {token_env}: contains internal whitespace or control characters",
             file=stderr,
@@ -977,9 +960,7 @@ async def _cmd_test_alerts(
 
     data_dir = _resolve_data_dir(args, env)
     samples = build_test_alert_samples()
-    allowed_urls = {DISCORD_STATUS_URL} | {
-        bot.status_page for srv in config.servers for bot in srv.bots if bot.status_page is not None
-    }
+    allowed_urls = _allowed_status_urls(config)
 
     senders = deps.sender_factory(config) if deps.sender_factory is not None else None
     needs_live_dm = senders is None and any(
@@ -1205,19 +1186,13 @@ async def _cmd_run(
 
     exit_code = 0
     try:
-        allowed_urls = {DISCORD_STATUS_URL} | {
-            bot.status_page
-            for srv in config.servers
-            for bot in srv.bots
-            if bot.status_page is not None
-        }
         senders = deps.sender_factory(config) if deps.sender_factory is not None else None
         utc_clock = deps.utc_clock or (lambda: dt.datetime.now(dt.UTC))
         active_delivery = DeliveryManager(
             store=store,
             destinations=config.alerts,
             senders=senders,
-            allowed_status_urls=allowed_urls,
+            allowed_status_urls=_allowed_status_urls(config),
             clock=utc_clock,
         )
         delivery = active_delivery
@@ -1237,16 +1212,10 @@ async def _cmd_run(
             nonlocal config
             config = new_cfg
             _register_handler_secrets(handler, new_cfg.secret_values())
-            new_allowed = {DISCORD_STATUS_URL} | {
-                bot.status_page
-                for srv in new_cfg.servers
-                for bot in srv.bots
-                if bot.status_page is not None
-            }
             new_senders = deps.sender_factory(new_cfg) if deps.sender_factory is not None else None
             await active_delivery.update_destinations(
                 new_cfg.alerts,
-                allowed_status_urls=new_allowed,
+                allowed_status_urls=_allowed_status_urls(new_cfg),
                 senders=new_senders,
             )
             if runtime is not None:
@@ -1418,6 +1387,15 @@ async def _cmd_run(
             nonlocal client, gateway_retry_attempt
             token_val = config.discord_token.get_secret_value()
             first = True
+
+            def _retry_delay() -> float:
+                if deps.gateway_retry_delay_seconds is not None:
+                    return deps.gateway_retry_delay_seconds
+                return min(
+                    GATEWAY_RETRY_INITIAL_SECONDS * (2 ** min(gateway_retry_attempt, 6)),
+                    GATEWAY_RETRY_MAX_SECONDS,
+                )
+
             while not shutdown_requested:
                 if not first:
                     client = _create_client()
@@ -1436,14 +1414,7 @@ async def _cmd_run(
                 except Exception as exc:
                     if _resolve_fatal_reason(exc) is not None:
                         raise
-                    delay = (
-                        deps.gateway_retry_delay_seconds
-                        if deps.gateway_retry_delay_seconds is not None
-                        else min(
-                            GATEWAY_RETRY_INITIAL_SECONDS * (2 ** min(gateway_retry_attempt, 6)),
-                            GATEWAY_RETRY_MAX_SECONDS,
-                        )
-                    )
+                    delay = _retry_delay()
                     gateway_retry_attempt += 1
                     logger.warning(
                         "gateway_start_retry attempt=%d error=%s backoff=%.1fs",
@@ -1455,14 +1426,7 @@ async def _cmd_run(
                         await client.close()
                     await asyncio.sleep(delay)
                     continue
-                delay = (
-                    deps.gateway_retry_delay_seconds
-                    if deps.gateway_retry_delay_seconds is not None
-                    else min(
-                        GATEWAY_RETRY_INITIAL_SECONDS * (2 ** min(gateway_retry_attempt, 6)),
-                        GATEWAY_RETRY_MAX_SECONDS,
-                    )
-                )
+                delay = _retry_delay()
                 gateway_retry_attempt += 1
                 with contextlib.suppress(Exception):
                     await client.close()

@@ -10,12 +10,17 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Literal, cast
-from urllib.parse import urlparse
 
 import yaml
 
-from community_watcher.mentions import validate_slack_mention, validate_telegram_mention
 from community_watcher.presets import SNOWFLAKE_RE, BotPreset, load_presets, preset_by_user_id
+from community_watcher.validation import (
+    URL_FORBIDDEN_CHARS,
+    has_control_or_space,
+    is_valid_https_url,
+    validate_slack_mention,
+    validate_telegram_mention,
+)
 
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 DURATION_RE = re.compile(r"^(?:(?P<h>[0-9]+)h)?(?:(?P<m>[0-9]+)m)?(?:(?P<s>[0-9]+)s)?\Z")
@@ -243,10 +248,8 @@ class AppConfig:
     discord_token_env: str
     discord_token: SecretStr
     modules: ModulesConfig
-    custom_bots: dict[str, CustomBotConfig]
     servers: tuple[ServerConfig, ...]
     alerts: tuple[AlertDestinationConfig, ...]
-    heartbeat_url_env: str | None = None
     heartbeat_url: SecretStr | None = None
 
     def secret_values(self) -> tuple[str, ...]:
@@ -289,39 +292,16 @@ def _require_snowflake(value: object, field: str) -> str:
     return value
 
 
-_URL_FORBIDDEN_CHARS = frozenset("<>|\"'()`{}\\")
-
-
-def _has_control_or_space(value: str) -> bool:
-    return any(
-        ch.isspace() or ch == "\ufeff" or ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in value
-    )
-
-
 def _validate_https_url(value: str, field: str, *, forbid_link_chars: bool = False) -> None:
     if (
         not value
-        or _has_control_or_space(value)
-        or (forbid_link_chars and any(ch in _URL_FORBIDDEN_CHARS for ch in value))
+        or has_control_or_space(value)
+        or (forbid_link_chars and any(ch in URL_FORBIDDEN_CHARS for ch in value))
     ):
         raise ConfigError(
             f"{field}: must be a valid https:// URL without whitespace or disallowed characters"
         )
-    try:
-        parsed = urlparse(value)
-        port = parsed.port
-    except ValueError:
-        raise ConfigError(
-            f"{field}: must be a valid https:// URL with a host and no credentials"
-        ) from None
-    if (
-        parsed.scheme != "https"
-        or not parsed.hostname
-        or "\\" in parsed.netloc
-        or parsed.username is not None
-        or parsed.password is not None
-        or (port is not None and not (1 <= port <= 65535))
-    ):
+    if not is_valid_https_url(value):
         raise ConfigError(f"{field}: must be a valid https:// URL with a host and no credentials")
 
 
@@ -340,7 +320,7 @@ def _resolve_env_secret(
     stripped = raw_val.strip(_STRIP_CHARS)
     if not stripped:
         raise ConfigError(f"{field}: environment variable {env_var_raw!r} is empty")
-    if not allow_internal_control and _has_control_or_space(stripped):
+    if not allow_internal_control and has_control_or_space(stripped):
         raise ConfigError(
             f"{field}: value in {env_var_raw!r} contains invalid whitespace/control chars"
         )
@@ -773,22 +753,17 @@ def load_config_from_text(
     alerts = _parse_alerts(root.get("alerts"), resolved_env)
 
     hb_env_raw = root.get("heartbeat_url_env")
-    heartbeat_url_env: str | None = None
     heartbeat_url: SecretStr | None = None
     if hb_env_raw is not None:
-        heartbeat_url_env, heartbeat_url = _resolve_env_secret(
-            resolved_env, hb_env_raw, "heartbeat_url_env"
-        )
+        _, heartbeat_url = _resolve_env_secret(resolved_env, hb_env_raw, "heartbeat_url_env")
         _validate_https_url(heartbeat_url.get_secret_value(), "heartbeat_url_env")
 
     return AppConfig(
         discord_token_env=discord_token_env,
         discord_token=discord_token,
         modules=modules,
-        custom_bots=custom_bots,
         servers=servers,
         alerts=alerts,
-        heartbeat_url_env=heartbeat_url_env,
         heartbeat_url=heartbeat_url,
     )
 

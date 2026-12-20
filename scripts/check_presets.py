@@ -101,6 +101,15 @@ async def _check_discord_rpc(
     url = f"{rpc_base.rstrip('/')}/applications/{app_id}/rpc"
     findings: list[DriftFinding] = []
 
+    def _finding(reason: str) -> DriftFinding:
+        return DriftFinding(
+            preset_key=preset.key,
+            expected_user_id=preset.user_id,
+            expected_application_id=app_id,
+            source=url,
+            reason=reason,
+        )
+
     status = 0
     headers: Mapping[str, str] = {}
     raw = b""
@@ -108,15 +117,7 @@ async def _check_discord_rpc(
         try:
             status, headers, raw = await _fetch_once(session, url)
         except (aiohttp.ClientError, TimeoutError, OSError) as exc:
-            findings.append(
-                DriftFinding(
-                    preset_key=preset.key,
-                    expected_user_id=preset.user_id,
-                    expected_application_id=app_id,
-                    source=url,
-                    reason=f"Discord RPC request failed ({type(exc).__name__})",
-                )
-            )
+            findings.append(_finding(f"Discord RPC request failed ({type(exc).__name__})"))
             return findings
         if status == 429 and attempt < MAX_RATE_LIMIT_RETRIES:
             wait = min(parse_retry_after(headers.get("Retry-After"), None), 15.0)
@@ -125,54 +126,24 @@ async def _check_discord_rpc(
         break
 
     if status != 200:
-        findings.append(
-            DriftFinding(
-                preset_key=preset.key,
-                expected_user_id=preset.user_id,
-                expected_application_id=app_id,
-                source=url,
-                reason=f"Discord RPC returned HTTP {status}",
-            )
-        )
+        findings.append(_finding(f"Discord RPC returned HTTP {status}"))
         return findings
 
     try:
         parsed: object = json.loads(raw.decode("utf-8", errors="replace"))
     except json.JSONDecodeError:
-        findings.append(
-            DriftFinding(
-                preset_key=preset.key,
-                expected_user_id=preset.user_id,
-                expected_application_id=app_id,
-                source=url,
-                reason="Discord RPC returned invalid JSON",
-            )
-        )
+        findings.append(_finding("Discord RPC returned invalid JSON"))
         return findings
 
     if not isinstance(parsed, dict):
-        findings.append(
-            DriftFinding(
-                preset_key=preset.key,
-                expected_user_id=preset.user_id,
-                expected_application_id=app_id,
-                source=url,
-                reason="Discord RPC payload is not a JSON object",
-            )
-        )
+        findings.append(_finding("Discord RPC payload is not a JSON object"))
         return findings
 
     data = cast(dict[str, object], parsed)
     rpc_app_id = data.get("id")
     if rpc_app_id != app_id:
         findings.append(
-            DriftFinding(
-                preset_key=preset.key,
-                expected_user_id=preset.user_id,
-                expected_application_id=app_id,
-                source=url,
-                reason=f"Discord RPC id mismatch: expected {app_id!r}, got {rpc_app_id!r}",
-            )
+            _finding(f"Discord RPC id mismatch: expected {app_id!r}, got {rpc_app_id!r}")
         )
 
     bot_obj = data.get("bot")
@@ -188,40 +159,20 @@ async def _check_discord_rpc(
 
     if rpc_bot_id != preset.user_id:
         findings.append(
-            DriftFinding(
-                preset_key=preset.key,
-                expected_user_id=preset.user_id,
-                expected_application_id=app_id,
-                source=url,
-                reason=(
-                    f"Discord RPC bot.id mismatch: expected {preset.user_id!r}, got {rpc_bot_id!r}"
-                ),
+            _finding(
+                f"Discord RPC bot.id mismatch: expected {preset.user_id!r}, got {rpc_bot_id!r}"
             )
         )
     if rpc_is_bot is not True:
-        findings.append(
-            DriftFinding(
-                preset_key=preset.key,
-                expected_user_id=preset.user_id,
-                expected_application_id=app_id,
-                source=url,
-                reason=f"Discord RPC bot.bot is not true (got {rpc_is_bot!r})",
-            )
-        )
+        findings.append(_finding(f"Discord RPC bot.bot is not true (got {rpc_is_bot!r})"))
 
     raw_name = data.get("name")
     rpc_name = raw_name if isinstance(raw_name, str) else None
     if not names_match(preset.name, rpc_name, rpc_bot_username):
         findings.append(
-            DriftFinding(
-                preset_key=preset.key,
-                expected_user_id=preset.user_id,
-                expected_application_id=app_id,
-                source=url,
-                reason=(
-                    f"Discord RPC name mismatch: expected {preset.name!r}, "
-                    f"got app={rpc_name!r}, bot={rpc_bot_username!r}"
-                ),
+            _finding(
+                f"Discord RPC name mismatch: expected {preset.name!r}, "
+                f"got app={rpc_name!r}, bot={rpc_bot_username!r}"
             )
         )
     return findings
