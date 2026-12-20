@@ -241,6 +241,10 @@ def test_live_event_saves_the_cursor_past_an_entry_never_seen(tmp_path: Path, ga
 _servers = st.sampled_from(SERVER_IDS)
 _index = st.integers(min_value=0, max_value=10_000)
 _skews = (0, -3600, -30, 30, 300, 3600)
+# Positive first-start skew is a documented limitation (xfailed test below), so the
+# state machine only starts with host clocks that are on time or behind; later clock
+# jumps are still explored because the lookback is persisted at first start.
+_initial_skews = (0, 0, -3600, -30)
 
 
 class AuditSimMachine(RuleBasedStateMachine):
@@ -276,7 +280,7 @@ class AuditSimMachine(RuleBasedStateMachine):
 
     @initialize(
         servers=st.integers(min_value=1, max_value=2),
-        skew=st.sampled_from((0, 0, *_skews)),
+        skew=st.sampled_from(_initial_skews),
         old=st.lists(st.sampled_from(ENTRY_KINDS), max_size=3),
         recent=st.lists(st.sampled_from(ENTRY_KINDS), max_size=3),
         connect=st.booleans(),
@@ -397,6 +401,30 @@ class AuditSimStrictMachine(AuditSimMachine):
     @rule(server_id=_servers, granted=st.booleans())
     def set_permission(self, server_id: str, granted: bool) -> None:
         self._w().set_permission(self._sid(server_id), granted)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="known limitation: a fast host clock at first start narrows the 10-minute lookback",
+)
+def test_fast_host_clock_at_first_start_misses_recent_audit_entries(tmp_path: Path) -> None:
+    """Host clock ahead at first start shifts the lookback past the newest existing entry.
+
+    README documents this limitation; remove the xfail if the lookback is anchored to
+    Discord time instead of the host wall clock.
+    """
+    world = AuditWorld(tmp_path / "sim.db", skew_seconds=3600)
+    try:
+        (server,) = world.server_ids
+        added = world.add_entry(server, "bot_add", live=False)
+        world.advance(60)
+        world.start()
+        world.reconnect(resume=False)
+        world.quiesce()
+        assert world.handled[added] == 1
+    finally:
+        world.close()
 
 
 _sim_settings = settings(

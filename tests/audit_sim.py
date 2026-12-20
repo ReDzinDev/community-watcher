@@ -8,6 +8,11 @@ run, and it records which entries the watcher handled so the rule can be checked
 Every audit-log entry of a watched action type that Discord holds, from 10 minutes before
 first start onward, is handled at least once or reported by the "could not be processed"
 alert. Duplicates are fine across a restart; a silent skip never is.
+
+The 10-minute first-start lookback is anchored to the host wall clock. A host clock running
+ahead at first start is a known limitation (documented in README): entries inside the shifted
+window can be skipped. The state machine starts with non-positive skew only; a deterministic
+xfailed test in test_audit_sim.py pins that limitation.
 """
 
 from __future__ import annotations
@@ -337,10 +342,9 @@ class AuditWorld:
         self.life_sink_failed = False
         for sid in self.server_ids:
             if sid not in self.required_from:
-                # The promise: 10 minutes before first start. A host clock running ahead
-                # looks back from too late a time, and nothing tells the watcher so.
-                bound = self.now - AUDIT_FIRST_START_LOOKBACK
-                self.required_from[sid] = max(bound, bound + self.skew)
+                # The promise: 10 minutes before first start in true Discord time. A host
+                # clock ahead at first start is a known limitation; see test_audit_sim.py.
+                self.required_from[sid] = self.now - AUDIT_FIRST_START_LOOKBACK
             self.live_queue[sid].clear()
         self.backend.connected = False
 

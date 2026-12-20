@@ -35,7 +35,7 @@ SLACK_WORKING_MARKUP_RE = re.compile(r"[*_~`|]")
 SLACK_LEADING_QUOTE_RE = re.compile(r"^&gt;")
 WORKING_URL_RE = re.compile(r"(?i)(?:https?://|ftp://|mailto:|www\.|\w[.\u3002\uff0e\uff61]\w{2,})")
 TG_MENTION_RE = re.compile(r"@[A-Za-z0-9_]")
-TG_COMMAND_RE = re.compile(r"(?:^|\s)/[A-Za-z0-9_]")
+TG_COMMAND_RE = re.compile(r"(?:^|[^\w/])/[A-Za-z0-9_]")
 DISCORD_UNESCAPED_MENTION_RE = re.compile(r"(?<!\\)<[@#]|@(?:everyone|here)")
 DISCORD_UNESCAPED_LINK_RE = re.compile(r"(?<!\\)\[.*?(?<!\\)\]\(.*?\)")
 DISCORD_UNESCAPED_MARKUP_RE = re.compile(r"(?<!\\)[*_~`|<>[\]()]")
@@ -44,6 +44,23 @@ DISCORD_ORDERED_LIST_RE = re.compile(r"^\s*[0-9]+\.\s")
 VALID_MSG_URL = (
     "https://discord.com/channels/111111111111111111/222222222222222222/333333333333333333"
 )
+
+
+def _assert_rendered_discord_safe(content: str, name: str) -> None:
+    escaped = escape_discord(name)
+    lines = content.splitlines()
+    assert len(lines) == 3
+    title = escaped.strip()
+    assert lines[0] == (f"**[MEDIUM] {title}**" if title else "**[MEDIUM]**")
+    assert lines[1] == escaped
+    assert lines[2] == f"[{escaped}](<{VALID_MSG_URL}>)"
+    title_part = lines[0][len("**[MEDIUM] ") : -2] if title else ""
+    for part in (title_part, lines[1], escaped):
+        assert not DISCORD_UNESCAPED_MENTION_RE.search(part)
+        assert not DISCORD_UNESCAPED_LINK_RE.search(part)
+        assert not DISCORD_UNESCAPED_MARKUP_RE.search(part)
+        assert not DISCORD_ORDERED_LIST_RE.search(part)
+        assert not WORKING_URL_RE.search(part)
 
 
 class _TagBalanceChecker(HTMLParser):
@@ -127,22 +144,60 @@ def test_hypothesis_no_generated_name_produces_mention_link_or_markup(name: str)
     dm_cfg = DiscordDmAlertConfig(name="d", users=("333333333333333333",))
 
     slack_rendered = render_slack(alert, slack_cfg)
-    assert len(slack_rendered.splitlines()) == 3
-    assert slack_rendered.splitlines()[2].startswith(f"<{VALID_MSG_URL}|")
-    assert slack_rendered.splitlines()[2].endswith(">")
+    slack_lines = slack_rendered.splitlines()
+    assert len(slack_lines) == 3
+    slack_title = escape_slack(name).strip()
+    assert slack_lines[0] == (f"*[MEDIUM] {slack_title}*" if slack_title else "*[MEDIUM]*")
+    assert slack_lines[1] == escape_slack(name)
+    assert slack_lines[2] == f"<{VALID_MSG_URL}|{escape_slack(name)}>"
+    for part in (slack_lines[0][1:-1], slack_lines[1], escape_slack(name)):
+        assert not SLACK_WORKING_LINK_OR_MENTION_RE.search(part)
+        assert not SLACK_WORKING_MARKUP_RE.search(part)
+        assert not SLACK_LEADING_QUOTE_RE.search(part)
+        assert not WORKING_URL_RE.search(part)
 
     tg_rendered = render_telegram_html(alert, tg_cfg)
     checker = _TagBalanceChecker()
     checker.feed(tg_rendered)
     assert checker.stack == []
+    tg_title = escape_telegram_html(name).strip()
+    tg_header = f"[MEDIUM] {tg_title}" if tg_title else "[MEDIUM]"
+    tg_escaped = escape_telegram_html(name)
+    assert tg_rendered == "\n".join(
+        [
+            f"<b>{tg_header}</b>",
+            tg_escaped,
+            f'<a href="{VALID_MSG_URL}">{tg_escaped}</a>',
+        ]
+    )
+    tg_visible = "".join(checker.visible_text)
+    assert not TG_MENTION_RE.search(tg_visible)
+    assert not TG_COMMAND_RE.search(tg_visible)
+    assert not WORKING_URL_RE.search(tg_visible)
+    for part in (tg_header, tg_escaped):
+        assert not TG_MENTION_RE.search(part)
+        assert not TG_COMMAND_RE.search(part)
+        assert not WORKING_URL_RE.search(part)
+
+    tg_plain = render_telegram_plain(alert, tg_cfg)
+    plain_title = escape_plain(name).strip()
+    plain_header = f"[MEDIUM] {plain_title}" if plain_title else "[MEDIUM]"
+    plain_escaped = escape_plain(name)
+    assert tg_plain == "\n".join([plain_header, plain_escaped, f"{plain_escaped}: {VALID_MSG_URL}"])
+    plain_without_url = tg_plain.replace(VALID_MSG_URL, "")
+    assert not TG_MENTION_RE.search(plain_without_url)
+    assert not TG_COMMAND_RE.search(plain_without_url)
+    assert not WORKING_URL_RE.search(plain_without_url)
 
     wh_rendered = render_discord_webhook(alert, wh_cfg)
     assert wh_rendered.allowed_mentions == {"parse": [], "roles": [], "users": []}
     assert len(wh_rendered.content) <= 2000
+    _assert_rendered_discord_safe(wh_rendered.content, name)
 
     dm_rendered = render_discord_dm(alert, dm_cfg)
     assert dm_rendered.allowed_mentions == {"parse": [], "roles": [], "users": []}
     assert len(dm_rendered.content) <= 2000
+    _assert_rendered_discord_safe(dm_rendered.content, name)
 
 
 def test_adversarial_names_idn_blockquotes_lists_and_commands_neutralized() -> None:
@@ -304,6 +359,13 @@ def test_links_reject_traversal_and_delimiter_injection_and_escape_pipes_and_amp
         webhook_url=SecretStr("https://discord.com/api/webhooks/123456789012345678/tok"),
         webhook_id="123456789012345678",
     )
+    tg_cfg = TelegramAlertConfig(
+        name="tg",
+        token_env="TG",
+        token=SecretStr("123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef1234"),
+        chat_id="-100123",
+    )
+    dm_cfg = DiscordDmAlertConfig(name="dm", users=("333333333333333333",))
     status_with_amp = "https://status.example.com/page?a=1&b=2"
     alert = Alert(
         severity=Severity.MEDIUM,
@@ -328,8 +390,32 @@ def test_links_reject_traversal_and_delimiter_injection_and_escape_pipes_and_amp
 
     dc_out = render_discord_webhook(alert, wh_cfg, allowed_status_urls={status_with_amp})
     assert f"[Jump\\|Now](<{VALID_MSG_URL}>)" in dc_out.content
+    assert "[Custom Status](<https://status.example.com/page?a=1&b=2>)" in dc_out.content
     assert "evil.com" not in dc_out.content
     assert "invite/scam" not in dc_out.content
+    assert "SlackInject" not in dc_out.content
+
+    dm_out = render_discord_dm(alert, dm_cfg, allowed_status_urls={status_with_amp})
+    assert f"[Jump\\|Now](<{VALID_MSG_URL}>)" in dm_out.content
+    assert "[Custom Status](<https://status.example.com/page?a=1&b=2>)" in dm_out.content
+    assert dm_out.allowed_mentions == {"parse": [], "roles": [], "users": []}
+    assert "evil.com" not in dm_out.content
+    assert "invite/scam" not in dm_out.content
+    assert "SlackInject" not in dm_out.content
+
+    tg_out = render_telegram_html(alert, tg_cfg, allowed_status_urls={status_with_amp})
+    assert f'<a href="{VALID_MSG_URL}">Jump|Now</a>' in tg_out
+    assert '<a href="https://status.example.com/page?a=1&amp;b=2">Custom Status</a>' in tg_out
+    assert "evil.com" not in tg_out
+    assert "invite/scam" not in tg_out
+    assert "SlackInject" not in tg_out
+
+    tg_plain = render_telegram_plain(alert, tg_cfg, allowed_status_urls={status_with_amp})
+    assert f"Jump|Now: {VALID_MSG_URL}" in tg_plain
+    assert "https://status.example.com/page?a=1&b=2" in tg_plain
+    assert "evil.com" not in tg_plain
+    assert "invite/scam" not in tg_plain
+    assert "SlackInject" not in tg_plain
 
 
 def test_telegram_punctuation_commands_and_combining_mark_domains_are_defanged() -> None:
