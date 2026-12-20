@@ -3566,7 +3566,12 @@ def test_high_incidents_precede_medium_status_fetches_and_status_pages_are_cache
             )
             assert [p.kind for p in ordered] == [IncidentKind.BOT_REMOVED, IncidentKind.BOT_OFFLINE]
 
-            await cast(Any, rt)._emit_incident_posts(ordered)
+            for item in offline_post.items:
+                cast(Any, rt)._tracker._active[item.key] = item
+            discord_status, status_cache = await cast(Any, rt)._prefetch_status_quotes()
+            cast(Any, rt)._emit_incident_posts(
+                ordered, discord_status=discord_status, status_cache=status_cache
+            )
             assert [a.severity for a in emitted] == [Severity.HIGH, Severity.MEDIUM]
             # Shared bot status page URL is fetched once across both servers!
             assert status_calls.count("https://status.wickbot.com") == 1
@@ -3879,3 +3884,188 @@ def test_setup_test_alerts_cooldown_only_when_destinations_actually_enqueued() -
             await client.close()
 
     asyncio.run(_run())
+
+
+def test_run_poll_rolls_back_incident_state_when_enqueue_fails_and_retries(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        backend.guilds[SERVER_ID] = _make_guild(include_wick=False)
+        cfg = _make_config(bot_watch=True, offline=True, bot_added=False, channel_watch=False)
+        emitted: list[Alert] = []
+        fail_first = True
+
+        def _enqueue(alert: Alert) -> None:
+            nonlocal fail_first
+            if fail_first:
+                fail_first = False
+                raise RuntimeError("outbox down")
+            emitted.append(alert)
+
+        with Store(tmp_path / "poll_rollback.db") as store:
+            rt = WatcherRuntime(
+                config=cfg,
+                store=store,
+                backend=backend,
+                enqueue_alert=_enqueue,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            with pytest.raises(RuntimeError, match="outbox down"):
+                await rt.run_poll()
+            assert store.list_incidents() == []
+            assert rt.tracker.active_records() == ()
+            assert rt.tracker.carried_over_incidents() == ()
+
+            posts = await rt.run_poll()
+            assert [p.kind for p in posts] == [IncidentKind.BOT_REMOVED]
+            assert len(emitted) == 1
+            assert "Wick" in emitted[0].title
+            rows = store.list_incidents()
+            assert [row.kind for row in rows] == ["bot_removed"]
+            assert rows[0].state == "open"
+
+    asyncio.run(_run())
+
+
+def test_live_removal_enqueue_failure_restores_tracker_memory_and_retries(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        backend.guilds[SERVER_ID] = _make_guild()
+        emitted: list[Alert] = []
+        fail_first = True
+
+        def _enqueue(alert: Alert) -> None:
+            nonlocal fail_first
+            if fail_first:
+                fail_first = False
+                raise RuntimeError("outbox down")
+            emitted.append(alert)
+
+        with Store(tmp_path / "live_rollback.db") as store:
+            rt = WatcherRuntime(
+                config=_make_config(),
+                store=store,
+                backend=backend,
+                enqueue_alert=_enqueue,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            with pytest.raises(RuntimeError, match="outbox down"):
+                await rt.handle_guild_remove(SERVER_ID)
+            assert store.list_incidents() == []
+            assert rt.tracker.active_records() == ()
+            assert rt.tracker.carried_over_incidents() == ()
+
+            await rt.handle_guild_remove(SERVER_ID)
+            assert len(emitted) == 1
+            assert "Watcher removed" in emitted[0].title
+            assert [row.kind for row in store.list_incidents()] == ["watcher_removed"]
+            assert len(rt.tracker.carried_over_incidents()) == 1
+
+    asyncio.run(_run())
+
+
+def test_unusual_sender_alert_survives_hot_reload_during_member_lookup(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        channel_id = "500000000000000001"
+        sender_id = "700000000000000001"
+        cfg = _make_config(bot_watch=False, offline=False, bot_added=False, channel_watch=True)
+
+        class _HotReloadBackend(FakeDiscordBackend):
+            def __init__(self) -> None:
+                super().__init__()
+                self.on_reload: Any = None
+
+            async def fetch_member(self, server_id: str, user_id: str) -> Any:
+                if user_id == sender_id and self.on_reload is not None:
+                    callback = self.on_reload
+                    self.on_reload = None
+                    callback()
+                return await super().fetch_member(server_id, user_id)
+
+        backend = _HotReloadBackend()
+        guild = _make_guild()
+        guild.channels = [
+            ChannelSnapshot(
+                channel_id=channel_id,
+                server_id=SERVER_ID,
+                name="announcements",
+                kind=ChannelKind.ANNOUNCEMENT,
+                overwrites=(
+                    PermissionOverwrite(SERVER_ID, "role", allow=VIEW_CHANNEL_BIT, deny=0),
+                ),
+            )
+        ]
+        guild.members[sender_id] = MemberDetails(
+            user_id=sender_id,
+            username="newbie",
+            display_name="Newbie",
+            is_bot=False,
+            role_ids=(SERVER_ID,),
+            role_names=(),
+            joined_at=clock.utc,
+        )
+        backend.guilds[SERVER_ID] = guild
+        emitted: list[Alert] = []
+        with Store(tmp_path / "hot_sender.db") as store:
+            rt = WatcherRuntime(
+                config=cfg,
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            store.upsert_channel(
+                channel_id,
+                SERVER_ID,
+                "100000000000000000",
+                first_watched_at=clock.utc,
+            )
+            cast(Any, rt)._readable_channel_ids[SERVER_ID] = {channel_id}
+            backend.on_reload = lambda: rt.update_config(cfg)
+            msg = ChannelMessage(
+                message_id="100000000000000001",
+                channel_id=channel_id,
+                server_id=SERVER_ID,
+                created_at=clock.utc,
+                kind=MessageKind.DEFAULT,
+                author_id=sender_id,
+            )
+            await rt.handle_live_message(msg)
+            assert len(emitted) == 1
+            assert "Unusual sender" in emitted[0].title
+
+    asyncio.run(_run())
+
+
+def test_audit_seen_eviction_keeps_inflight_entry_ids(tmp_path: Path) -> None:
+    with Store(tmp_path / "seen.db") as store:
+        rt = cast(
+            Any,
+            WatcherRuntime(
+                config=_make_config(),
+                store=store,
+                backend=FakeDiscordBackend(),
+                enqueue_alert=lambda _: None,
+            ),
+        )
+        rt._inflight_audit_ids[SERVER_ID] = {1}
+        assert rt._mark_audit_seen("1") is True
+        for entry_id in range(2, gateway.SEEN_AUDIT_IDS_MAX + 20):
+            assert rt._mark_audit_seen(str(entry_id)) is True
+        assert "1" in rt._seen_audit_ids
+        assert len(rt._seen_audit_ids) <= gateway.SEEN_AUDIT_IDS_MAX
+        assert rt._mark_audit_seen("1") is False

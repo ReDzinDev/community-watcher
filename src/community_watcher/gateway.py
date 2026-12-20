@@ -49,6 +49,7 @@ from community_watcher.core.incidents import (
     IncidentKey,
     IncidentKind,
     IncidentPost,
+    IncidentState,
     IncidentTracker,
     PollObservation,
     ServerPollObservation,
@@ -655,8 +656,15 @@ class WatcherRuntime:
             return False
         self._seen_audit_ids[entry_id] = None
         if len(self._seen_audit_ids) > SEEN_AUDIT_IDS_MAX:
-            oldest = next(iter(self._seen_audit_ids))
-            del self._seen_audit_ids[oldest]
+            inflight: set[int] = set()
+            for ids in self._inflight_audit_ids.values():
+                inflight.update(ids)
+            for old_id in self._seen_audit_ids:
+                if old_id == entry_id:
+                    break
+                if int(old_id) not in inflight:
+                    del self._seen_audit_ids[old_id]
+                    break
         return True
 
     def _is_incident_monitored(self, kind: IncidentKind, server_id: str, target_id: str) -> bool:
@@ -809,36 +817,43 @@ class WatcherRuntime:
         except Exception:
             return None
 
-    async def _emit_incident_posts(
+    async def _prefetch_status_quotes(self) -> tuple[str | None, dict[str, str | None]]:
+        """Fetch status text for held open MEDIUM incidents before committing their posts."""
+        open_unposted = [
+            rec
+            for rec in self._tracker.active_records()
+            if not rec.posted
+            and rec.state is IncidentState.OPEN
+            and rec.key.kind in {IncidentKind.BOT_OFFLINE, IncidentKind.CANT_CHECK_SERVER}
+        ]
+        if not open_unposted:
+            return None, {}
+        discord_status = await self._fetch_status_quote(DISCORD_STATUS_URL)
+        status_cache: dict[str, str | None] = {}
+        for rec in open_unposted:
+            if rec.key.kind is not IncidentKind.BOT_OFFLINE:
+                continue
+            bot = self._bot_config(rec.key.server_id, rec.key.target_id)
+            if bot is not None and bot.status_page and bot.status_page not in status_cache:
+                status_cache[bot.status_page] = await self._fetch_status_quote(bot.status_page)
+        return discord_status, status_cache
+
+    def _emit_incident_posts(
         self,
         posts: Sequence[IncidentPost],
         *,
-        generation: int | None = None,
+        discord_status: str | None = None,
+        status_cache: dict[str, str | None] | None = None,
     ) -> None:
         if not posts:
             return
-        if generation is not None and not self._config_is_current(generation):
-            return
-        needs_discord_status = any(
-            not post.resolved
-            and post.kind in {IncidentKind.BOT_OFFLINE, IncidentKind.CANT_CHECK_SERVER}
-            for post in posts
-        )
-        discord_status = (
-            await self._fetch_status_quote(DISCORD_STATUS_URL) if needs_discord_status else None
-        )
-        status_cache: dict[str, str | None] = {}
-
+        cache = status_cache if status_cache is not None else {}
         for post in posts:
-            if generation is not None and not self._config_is_current(generation):
-                return
-            alert = await self._render_incident_post(
+            alert = self._render_incident_post(
                 post,
                 discord_status=discord_status,
-                status_cache=status_cache,
+                status_cache=cache,
             )
-            if generation is not None and not self._config_is_current(generation):
-                return
             logger.info(
                 "alert_enqueued kind=%s resolved=%s severity=%s items=%d",
                 post.kind.value,
@@ -904,17 +919,17 @@ class WatcherRuntime:
             is_resolved=post.resolved,
         )
 
-    async def _render_incident_post(
+    def _render_incident_post(
         self,
         post: IncidentPost,
         *,
         discord_status: str | None,
-        status_cache: dict[str, str | None] | None = None,
+        status_cache: dict[str, str | None],
     ) -> Alert:
         lines: list[str] = []
         links: list[AlertLink] = []
         seen_links: set[str] = set()
-        cache = status_cache if status_cache is not None else {}
+        cache = status_cache
 
         def _add_link(label: str, url: str) -> None:
             if url not in seen_links:
@@ -977,9 +992,7 @@ class WatcherRuntime:
                     lines.append(f"{bot_label} ({item.key.target_id}) in {srv_label}: {state_txt}")
                     if bot is not None and bot.status_page:
                         _add_link(f"{bot.name} Status", bot.status_page)
-                        if bot.status_page not in cache:
-                            cache[bot.status_page] = await self._fetch_status_quote(bot.status_page)
-                        quote_txt = cache[bot.status_page]
+                        quote_txt = cache.get(bot.status_page)
                         if quote_txt:
                             lines.append(f"{bot.name} status: {quote_txt}")
             if not post.resolved and discord_status:
@@ -1043,12 +1056,8 @@ class WatcherRuntime:
     async def _emit_unusual_sender_alerts(
         self,
         findings: Sequence[UnusualSenderFinding],
-        *,
-        generation: int | None = None,
     ) -> None:
         for finding in findings:
-            if generation is not None and not self._config_is_current(generation):
-                return
             msg = finding.message
             srv_name = self._server_label(msg.server_id)
             ch_name = self._channel_label(msg.server_id, msg.channel_id)
@@ -1103,8 +1112,6 @@ class WatcherRuntime:
                         f"account created {created.strftime('%Y-%m-%d %H:%M UTC')})"
                     )
 
-            if generation is not None and not self._config_is_current(generation):
-                return
             lines.append(UNUSUAL_SENDER_NOTE)
             msg_url = (
                 f"https://discord.com/channels/{msg.server_id}/{msg.channel_id}/{msg.message_id}"
@@ -1299,15 +1306,14 @@ class WatcherRuntime:
                     detail = _format_removal_detail(resolved_entry, catchup=catchup)
                     key = (server_id, matched_bot.user_id)
                     self._live_bot_removed_gen[key] = self._live_bot_removed_gen.get(key, 0) + 1
-                    with self._store.transaction():
-                        posts = self._tracker.record_live_bot_removed(
-                            server_id=server_id,
-                            bot_id=matched_bot.user_id,
-                            detail=detail,
-                            now=now,
-                            utc_now=utc_now,
-                        )
-                        self._emit_sync_incident_posts(posts)
+                    self._tracker.record_live_bot_removed(
+                        server_id=server_id,
+                        bot_id=matched_bot.user_id,
+                        detail=detail,
+                        now=now,
+                        utc_now=utc_now,
+                        on_posts=self._emit_sync_incident_posts,
+                    )
                 completed = True
                 return
 
@@ -1556,13 +1562,12 @@ class WatcherRuntime:
         self._live_watcher_removed_gen[server_id] = (
             self._live_watcher_removed_gen.get(server_id, 0) + 1
         )
-        with self._store.transaction():
-            posts = self._tracker.record_live_watcher_removed(
-                server_id=server_id,
-                now=self._mono_clock(),
-                utc_now=self._utc_clock(),
-            )
-            self._emit_sync_incident_posts(posts)
+        self._tracker.record_live_watcher_removed(
+            server_id=server_id,
+            now=self._mono_clock(),
+            utc_now=self._utc_clock(),
+            on_posts=self._emit_sync_incident_posts,
+        )
 
     async def handle_guild_available(self, server_id: str) -> None:
         """Run audit catch-up when a previously unavailable watched server returns."""
@@ -1575,9 +1580,8 @@ class WatcherRuntime:
         readable_ids = self._readable_channel_ids.get(msg.server_id)
         if not readable_ids or msg.channel_id not in readable_ids:
             return
-        generation = self._config_generation
         findings = await self._channel_watcher.handle_live_message(msg, now=self._utc_clock())
-        await self._emit_unusual_sender_alerts(findings, generation=generation)
+        await self._emit_unusual_sender_alerts(findings)
 
     async def _poll_server(
         self,
@@ -1775,9 +1779,7 @@ class WatcherRuntime:
                                 )
                             )
                             continue
-                        await self._emit_unusual_sender_alerts(
-                            outcome_fr.findings, generation=generation
-                        )
+                        await self._emit_unusual_sender_alerts(outcome_fr.findings)
                     else:
                         sweep_findings = await self._channel_watcher.handle_sweep(
                             ch,
@@ -1786,9 +1788,7 @@ class WatcherRuntime:
                         )
                         if not self._config_is_current(generation):
                             return None
-                        await self._emit_unusual_sender_alerts(
-                            sweep_findings, generation=generation
-                        )
+                        await self._emit_unusual_sender_alerts(sweep_findings)
                     if not self._config_is_current(generation):
                         return None
                     readable_now.add(ch.channel_id)
@@ -1868,12 +1868,23 @@ class WatcherRuntime:
             logger.info("poll_aborted reason=config_changed")
             return []
 
+        discord_status, status_cache = await self._prefetch_status_quotes()
+        if not self._config_is_current(generation):
+            logger.info("poll_aborted reason=config_changed")
+            return []
+
+        def _commit_posts(posts: list[IncidentPost]) -> None:
+            self._emit_incident_posts(
+                posts, discord_status=discord_status, status_cache=status_cache
+            )
+
+        # State changes and outbox inserts commit together; a failed enqueue rolls both back.
         posts = self._tracker.process_poll(
             PollObservation(servers=tuple(server_obs)),
             now=self._mono_clock(),
             utc_now=utc_now,
+            on_posts=_commit_posts,
         )
-        await self._emit_incident_posts(posts, generation=generation)
         self._store.purge_expired(utc_now)
         if self._on_poll_complete is not None:
             await self._on_poll_complete()

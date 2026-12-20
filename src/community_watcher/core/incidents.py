@@ -479,6 +479,13 @@ class IncidentTracker:
         if self._store is not None:
             self._store.delete_incident(key.serialize())
 
+    def _drop_incident(self, key: IncidentKey) -> None:
+        """Discard an incident in every state without emitting a resolved post."""
+        self._active.pop(key, None)
+        self._remove_from_open_hold(key)
+        self._pop_from_resolved_hold(key)
+        self._delete_persisted(key)
+
     def _remove_from_open_hold(self, key: IncidentKey) -> None:
         bucket = self._open_hold.get(key.kind)
         if bucket is None:
@@ -602,6 +609,7 @@ class IncidentTracker:
         detail: str,
         now: float,
         utc_now: dt.datetime,
+        on_posts: Callable[[list[IncidentPost]], None] | None = None,
     ) -> list[IncidentPost]:
         """Handle a live audit-log removal event (posts HIGH immediately)."""
 
@@ -616,17 +624,11 @@ class IncidentTracker:
                 detail=detail or None,
                 immediate_posts=immediate,
             )
-            offline_key = IncidentKey(IncidentKind.BOT_OFFLINE, server_id, bot_id)
-            if offline_key in self._active:
-                self._apply_event(
-                    offline_key,
-                    IncidentEvent.SUPPRESSED,
-                    now=now,
-                    utc_now=utc_now,
-                    detail=None,
-                    immediate_posts=immediate,
-                )
-            return self._build_posts(immediate)
+            self._drop_incident(IncidentKey(IncidentKind.BOT_OFFLINE, server_id, bot_id))
+            posts = self._build_posts(immediate)
+            if on_posts is not None:
+                on_posts(posts)
+            return posts
 
         return self._run_atomic(_work)
 
@@ -636,6 +638,7 @@ class IncidentTracker:
         server_id: str,
         now: float,
         utc_now: dt.datetime,
+        on_posts: Callable[[list[IncidentPost]], None] | None = None,
     ) -> list[IncidentPost]:
         """Handle a live guild-remove event for the watcher itself (posts HIGH immediately)."""
 
@@ -660,7 +663,10 @@ class IncidentTracker:
                         detail=None,
                         immediate_posts=immediate,
                     )
-            return self._build_posts(immediate)
+            posts = self._build_posts(immediate)
+            if on_posts is not None:
+                on_posts(posts)
+            return posts
 
         return self._run_atomic(_work)
 
@@ -670,11 +676,17 @@ class IncidentTracker:
         *,
         now: float,
         utc_now: dt.datetime,
+        on_posts: Callable[[list[IncidentPost]], None] | None = None,
     ) -> list[IncidentPost]:
         """Process one full poll across all configured servers and flush ready posts."""
-        return self._run_atomic(
-            lambda: self._process_poll_inner(observation, now=now, utc_now=utc_now)
-        )
+
+        def _work() -> list[IncidentPost]:
+            posts = self._process_poll_inner(observation, now=now, utc_now=utc_now)
+            if on_posts is not None:
+                on_posts(posts)
+            return posts
+
+        return self._run_atomic(_work)
 
     def _process_poll_inner(
         self,
@@ -717,15 +729,6 @@ class IncidentTracker:
                         )
                 continue
 
-            self._apply_event(
-                wr_key,
-                IncidentEvent.ABSENT,
-                now=now,
-                utc_now=utc_now,
-                detail=None,
-                immediate_posts=immediate,
-            )
-
             if srv.cant_check_reason is not None:
                 self._apply_event(
                     cc_key,
@@ -749,6 +752,16 @@ class IncidentTracker:
                             immediate_posts=immediate,
                         )
                 continue
+
+            # Only a checkable server confirms the watcher is back; cant_check proves nothing.
+            self._apply_event(
+                wr_key,
+                IncidentEvent.ABSENT,
+                now=now,
+                utc_now=utc_now,
+                detail=None,
+                immediate_posts=immediate,
+            )
 
             self._apply_event(
                 cc_key,
@@ -782,14 +795,7 @@ class IncidentTracker:
                     detail=removal_details.get(bot_id) or None,
                     immediate_posts=immediate,
                 )
-                self._apply_event(
-                    IncidentKey(IncidentKind.BOT_OFFLINE, sid, bot_id),
-                    IncidentEvent.SUPPRESSED,
-                    now=now,
-                    utc_now=utc_now,
-                    detail=None,
-                    immediate_posts=immediate,
-                )
+                self._drop_incident(IncidentKey(IncidentKind.BOT_OFFLINE, sid, bot_id))
 
             for bot_id in sorted(offline_set):
                 self._apply_event(
@@ -869,18 +875,27 @@ class IncidentTracker:
 
         for kind in list(self._open_hold):
             bucket = self._open_hold[kind]
-            if not bucket.added_this_poll or (now - bucket.first_added_at >= MAX_HOLD_SECONDS):
+            if bucket.added_this_poll and (now - bucket.first_added_at < MAX_HOLD_SECONDS):
+                continue
+            for key, rec in list(bucket.items.items()):
+                current = self._active.get(key, rec)
+                if current.state is not IncidentState.OPEN:
+                    # The episode cleared before it was ever posted: discard it silently.
+                    bucket.items.pop(key, None)
+                    if current.state is IncidentState.CLEARING and not current.posted:
+                        self._active.pop(key, None)
+                    continue
+                bucket.items.pop(key, None)
+                prior_res = self._pop_from_resolved_hold(key)
+                if prior_res is not None:
+                    self._delete_persisted(key)
+                    out.setdefault((kind, True), []).append(prior_res)
+                posted_rec = replace(current, posted=True)
+                self._active[key] = posted_rec
+                self._persist_record(posted_rec)
+                out.setdefault((kind, False), []).append(posted_rec)
+            if not bucket.items:
                 del self._open_hold[kind]
-                for key, rec in bucket.items.items():
-                    prior_res = self._pop_from_resolved_hold(key)
-                    if prior_res is not None:
-                        self._delete_persisted(key)
-                        out.setdefault((kind, True), []).append(prior_res)
-                    current = self._active.get(key, rec)
-                    posted_rec = replace(current, posted=True)
-                    self._active[key] = posted_rec
-                    self._persist_record(posted_rec)
-                    out.setdefault((kind, False), []).append(posted_rec)
 
     @staticmethod
     def _build_posts(
