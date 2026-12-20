@@ -3522,6 +3522,8 @@ def test_high_incidents_precede_medium_status_fetches_and_status_pages_are_cache
                 IncidentRecord,
                 IncidentState,
                 IncidentTracker,
+                PollObservation,
+                ServerPollObservation,
             )
 
             offline_post = IncidentPost(
@@ -3566,9 +3568,22 @@ def test_high_incidents_precede_medium_status_fetches_and_status_pages_are_cache
             )
             assert [p.kind for p in ordered] == [IncidentKind.BOT_REMOVED, IncidentKind.BOT_OFFLINE]
 
+            tracker = cast(Any, rt)._tracker
             for item in offline_post.items:
-                cast(Any, rt)._tracker._active[item.key] = item
-            discord_status, status_cache = await cast(Any, rt)._prefetch_status_quotes()
+                tracker._active[item.key] = item
+                tracker._buffer_open(item, clock.mono)
+            bucket = tracker._open_hold[IncidentKind.BOT_OFFLINE]
+            bucket.added_this_poll = False
+            bucket.first_added_at = clock.mono - 500.0
+            observation = PollObservation(
+                servers=(
+                    ServerPollObservation(server_id=srv1_id, bots_offline=(WICK_ID,)),
+                    ServerPollObservation(server_id=srv2_id, bots_offline=(WICK_ID,)),
+                )
+            )
+            discord_status, status_cache = await cast(Any, rt)._prefetch_status_quotes(
+                observation, now=clock.mono
+            )
             cast(Any, rt)._emit_incident_posts(
                 ordered, discord_status=discord_status, status_cache=status_cache
             )
@@ -4069,3 +4084,258 @@ def test_audit_seen_eviction_keeps_inflight_entry_ids(tmp_path: Path) -> None:
         assert "1" in rt._seen_audit_ids
         assert len(rt._seen_audit_ids) <= gateway.SEEN_AUDIT_IDS_MAX
         assert rt._mark_audit_seen("1") is False
+
+
+def test_live_removal_during_status_prefetch_aborts_stale_poll_observation(
+    tmp_path: Path,
+) -> None:
+    from community_watcher.core.incidents import (
+        IncidentKey,
+        IncidentRecord,
+        IncidentState,
+    )
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        backend.guilds[SERVER_ID] = _make_guild(include_wick=True, wick_online=False)
+        cfg = _make_config(bot_watch=True, offline=True, bot_added=False, channel_watch=False)
+        emitted: list[Alert] = []
+        triggered = False
+        rt_box: dict[str, WatcherRuntime] = {}
+
+        async def _status(url: str) -> str | None:
+            nonlocal triggered
+            _ = url
+            if not triggered:
+                triggered = True
+                await rt_box["rt"].handle_guild_remove(SERVER_ID)
+            return None
+
+        with Store(tmp_path / "prefetch_live.db") as store:
+            rt = WatcherRuntime(
+                config=cfg,
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                status_fetcher=_status,
+                settle_delay_seconds=0.0,
+            )
+            rt_box["rt"] = rt
+            tracker = cast(Any, rt)._tracker
+            key = IncidentKey(IncidentKind.BOT_OFFLINE, SERVER_ID, WICK_ID)
+            rec = IncidentRecord(
+                key=key,
+                severity=Severity.MEDIUM,
+                state=IncidentState.OPEN,
+                first_seen=clock.mono - 300,
+                opened_at_utc=clock.utc - dt.timedelta(seconds=300),
+                posted=False,
+            )
+            tracker._active[key] = rec
+            tracker._buffer_open(rec, clock.mono - 300)
+            bucket = tracker._open_hold[IncidentKind.BOT_OFFLINE]
+            bucket.added_this_poll = False
+            bucket.first_added_at = clock.mono - 300
+
+            posts = await rt.run_poll()
+            assert triggered is True
+            assert posts == []
+            assert len(emitted) == 1
+            assert "Watcher removed" in emitted[0].title
+            assert emitted[0].severity is Severity.HIGH
+            assert emitted[0].is_resolved is False
+            wr = [
+                r for r in rt.tracker.active_records() if r.key.kind is IncidentKind.WATCHER_REMOVED
+            ]
+            assert len(wr) == 1
+            assert wr[0].state is IncidentState.OPEN
+            assert all("is back" not in alert.title for alert in emitted)
+
+    asyncio.run(_run())
+
+
+def test_status_prefetch_skipped_when_hold_will_not_flush_this_poll(
+    tmp_path: Path,
+) -> None:
+    from community_watcher.core.incidents import (
+        IncidentKey,
+        IncidentRecord,
+        IncidentState,
+    )
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        second_id = "536991182035746817"
+        bot1 = WatchedBotConfig(
+            user_id=WICK_ID, name="Wick", status_page="https://status.wickbot.com"
+        )
+        bot2 = WatchedBotConfig(
+            user_id=second_id, name="Second", status_page="https://status.second.example"
+        )
+        cfg = _make_config(
+            bot_watch=True,
+            offline=True,
+            bot_added=False,
+            channel_watch=False,
+            bots=(bot1, bot2),
+        )
+        backend = FakeDiscordBackend()
+        guild = _make_guild(include_wick=True, wick_online=False)
+        guild.members[second_id] = MemberDetails(
+            user_id=second_id,
+            username="second",
+            display_name="Second",
+            is_bot=True,
+            role_ids=(SERVER_ID,),
+            role_names=(),
+            joined_at=dt.datetime(2025, 1, 1, tzinfo=UTC),
+        )
+        guild.presences[second_id] = PresenceState.OFFLINE
+        backend.guilds[SERVER_ID] = guild
+        status_calls: list[str] = []
+
+        async def _status(url: str) -> str | None:
+            status_calls.append(url)
+            return "Operational"
+
+        with Store(tmp_path / "prefetch_skip.db") as store:
+            rt = WatcherRuntime(
+                config=cfg,
+                store=store,
+                backend=backend,
+                enqueue_alert=lambda _alert: None,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                status_fetcher=_status,
+                settle_delay_seconds=0.0,
+            )
+            tracker = cast(Any, rt)._tracker
+            a_key = IncidentKey(IncidentKind.BOT_OFFLINE, SERVER_ID, WICK_ID)
+            a_rec = IncidentRecord(
+                key=a_key,
+                severity=Severity.MEDIUM,
+                state=IncidentState.OPEN,
+                first_seen=clock.mono - 400,
+                opened_at_utc=clock.utc - dt.timedelta(seconds=400),
+                posted=False,
+            )
+            tracker._active[a_key] = a_rec
+            tracker._buffer_open(a_rec, clock.mono - 120)
+            tracker._open_hold[IncidentKind.BOT_OFFLINE].added_this_poll = False
+            b_key = IncidentKey(IncidentKind.BOT_OFFLINE, SERVER_ID, second_id)
+            tracker._active[b_key] = IncidentRecord(
+                key=b_key,
+                severity=Severity.MEDIUM,
+                state=IncidentState.PENDING,
+                first_seen=clock.mono - 300,
+            )
+
+            posts = await rt.run_poll()
+            assert status_calls == []
+            assert posts == []
+            active = {rec.key: rec.state for rec in rt.tracker.active_records()}
+            assert active[a_key] is IncidentState.OPEN
+            assert active[b_key] is IncidentState.OPEN
+
+    asyncio.run(_run())
+
+
+def test_max_hold_flush_prefetches_status_for_bot_opening_in_same_poll(
+    tmp_path: Path,
+) -> None:
+    from community_watcher.core.incidents import (
+        IncidentKey,
+        IncidentRecord,
+        IncidentState,
+    )
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        second_id = "536991182035746817"
+        bot1 = WatchedBotConfig(
+            user_id=WICK_ID, name="Wick", status_page="https://status.wickbot.com"
+        )
+        bot2 = WatchedBotConfig(
+            user_id=second_id, name="Second", status_page="https://status.second.example"
+        )
+        cfg = _make_config(
+            bot_watch=True,
+            offline=True,
+            bot_added=False,
+            channel_watch=False,
+            bots=(bot1, bot2),
+        )
+        backend = FakeDiscordBackend()
+        guild = _make_guild(include_wick=True, wick_online=False)
+        guild.members[second_id] = MemberDetails(
+            user_id=second_id,
+            username="second",
+            display_name="Second",
+            is_bot=True,
+            role_ids=(SERVER_ID,),
+            role_names=(),
+            joined_at=dt.datetime(2025, 1, 1, tzinfo=UTC),
+        )
+        guild.presences[second_id] = PresenceState.OFFLINE
+        backend.guilds[SERVER_ID] = guild
+        quotes = {
+            DISCORD_STATUS_URL: "Discord ok",
+            "https://status.wickbot.com": "Wick ok",
+            "https://status.second.example": "Second ok",
+        }
+        status_calls: list[str] = []
+
+        async def _status(url: str) -> str | None:
+            status_calls.append(url)
+            return quotes.get(url, "Operational")
+
+        emitted: list[Alert] = []
+        with Store(tmp_path / "prefetch_max_hold.db") as store:
+            rt = WatcherRuntime(
+                config=cfg,
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                status_fetcher=_status,
+                settle_delay_seconds=0.0,
+            )
+            tracker = cast(Any, rt)._tracker
+            a_key = IncidentKey(IncidentKind.BOT_OFFLINE, SERVER_ID, WICK_ID)
+            a_rec = IncidentRecord(
+                key=a_key,
+                severity=Severity.MEDIUM,
+                state=IncidentState.OPEN,
+                first_seen=clock.mono - 500,
+                opened_at_utc=clock.utc - dt.timedelta(seconds=500),
+                posted=False,
+            )
+            tracker._active[a_key] = a_rec
+            tracker._buffer_open(a_rec, clock.mono - 300)
+            tracker._open_hold[IncidentKind.BOT_OFFLINE].added_this_poll = False
+            b_key = IncidentKey(IncidentKind.BOT_OFFLINE, SERVER_ID, second_id)
+            tracker._active[b_key] = IncidentRecord(
+                key=b_key,
+                severity=Severity.MEDIUM,
+                state=IncidentState.PENDING,
+                first_seen=clock.mono - 300,
+            )
+
+            posts = await rt.run_poll()
+            assert len(posts) == 1
+            assert posts[0].kind is IncidentKind.BOT_OFFLINE
+            assert posts[0].resolved is False
+            assert {item.key.target_id for item in posts[0].items} == {WICK_ID, second_id}
+            assert status_calls.count(DISCORD_STATUS_URL) == 1
+            assert status_calls.count("https://status.wickbot.com") == 1
+            assert status_calls.count("https://status.second.example") == 1
+            assert len(emitted) == 1
+            rendered = "\n".join(emitted[0].lines)
+            assert "Wick status: Wick ok" in rendered
+            assert "Second status: Second ok" in rendered
+
+    asyncio.run(_run())

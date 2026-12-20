@@ -49,7 +49,6 @@ from community_watcher.core.incidents import (
     IncidentKey,
     IncidentKind,
     IncidentPost,
-    IncidentState,
     IncidentTracker,
     PollObservation,
     ServerPollObservation,
@@ -817,23 +816,17 @@ class WatcherRuntime:
         except Exception:
             return None
 
-    async def _prefetch_status_quotes(self) -> tuple[str | None, dict[str, str | None]]:
-        """Fetch status text for held open MEDIUM incidents before committing their posts."""
-        open_unposted = [
-            rec
-            for rec in self._tracker.active_records()
-            if not rec.posted
-            and rec.state is IncidentState.OPEN
-            and rec.key.kind in {IncidentKind.BOT_OFFLINE, IncidentKind.CANT_CHECK_SERVER}
-        ]
-        if not open_unposted:
+    async def _prefetch_status_quotes(
+        self, observation: PollObservation, *, now: float
+    ) -> tuple[str | None, dict[str, str | None]]:
+        """Fetch status text for open MEDIUM posts before the poll transaction commits."""
+        needs_discord, bot_keys = self._tracker.pending_quote_targets(observation, now=now)
+        if not needs_discord:
             return None, {}
         discord_status = await self._fetch_status_quote(DISCORD_STATUS_URL)
         status_cache: dict[str, str | None] = {}
-        for rec in open_unposted:
-            if rec.key.kind is not IncidentKind.BOT_OFFLINE:
-                continue
-            bot = self._bot_config(rec.key.server_id, rec.key.target_id)
+        for server_id, bot_id in bot_keys:
+            bot = self._bot_config(server_id, bot_id)
             if bot is not None and bot.status_page and bot.status_page not in status_cache:
                 status_cache[bot.status_page] = await self._fetch_status_quote(bot.status_page)
         return discord_status, status_cache
@@ -1855,6 +1848,7 @@ class WatcherRuntime:
         utc_now = self._utc_clock()
         servers = self._config.servers
         server_obs: list[ServerPollObservation] = []
+        observed_gens: list[tuple[str, int, dict[str, int]]] = []
         for srv in servers:
             if not self._config_is_current(generation):
                 logger.info("poll_aborted reason=config_changed")
@@ -1864,14 +1858,34 @@ class WatcherRuntime:
                 logger.info("poll_aborted reason=config_changed")
                 return []
             server_obs.append(obs)
+            observed_gens.append(
+                (
+                    srv.id,
+                    self._live_watcher_removed_gen.get(srv.id, 0),
+                    {
+                        bot.user_id: self._live_bot_removed_gen.get((srv.id, bot.user_id), 0)
+                        for bot in srv.bots
+                    },
+                )
+            )
         if not self._config_is_current(generation):
             logger.info("poll_aborted reason=config_changed")
             return []
 
-        discord_status, status_cache = await self._prefetch_status_quotes()
+        now = self._mono_clock()
+        observation = PollObservation(servers=tuple(server_obs))
+        discord_status, status_cache = await self._prefetch_status_quotes(observation, now=now)
         if not self._config_is_current(generation):
             logger.info("poll_aborted reason=config_changed")
             return []
+        for sid, wr_gen, bot_gens in observed_gens:
+            if self._live_watcher_removed_gen.get(sid, 0) != wr_gen or any(
+                self._live_bot_removed_gen.get((sid, bid), 0) != gen
+                for bid, gen in bot_gens.items()
+            ):
+                logger.info("poll_aborted reason=live_removal")
+                self.trigger_poll()
+                return []
 
         def _commit_posts(posts: list[IncidentPost]) -> None:
             self._emit_incident_posts(
@@ -1880,8 +1894,8 @@ class WatcherRuntime:
 
         # State changes and outbox inserts commit together; a failed enqueue rolls both back.
         posts = self._tracker.process_poll(
-            PollObservation(servers=tuple(server_obs)),
-            now=self._mono_clock(),
+            observation,
+            now=now,
             utc_now=utc_now,
             on_posts=_commit_posts,
         )

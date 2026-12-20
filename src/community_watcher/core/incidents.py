@@ -897,6 +897,69 @@ class IncidentTracker:
             if not bucket.items:
                 del self._open_hold[kind]
 
+    def pending_quote_targets(
+        self, observation: PollObservation, *, now: float
+    ) -> tuple[bool, tuple[tuple[str, str], ...]]:
+        """Return (needs_discord_status, bot keys) for open MEDIUM posts emitted this poll.
+
+        Mirrors the open-hold flush and observation rules without mutating state so status
+        text can be prefetched before the poll transaction commits.
+        """
+        obs_by_server = {srv.server_id: srv for srv in observation.servers}
+        offline_posts: list[tuple[str, str]] = []
+        needs_discord_status = False
+        for kind in (IncidentKind.BOT_OFFLINE, IncidentKind.CANT_CHECK_SERVER):
+            bucket = self._open_hold.get(kind)
+            if bucket is None:
+                continue
+            policy = timing_for_kind(kind, offline_after_seconds=self._offline_after_seconds)
+            open_keys: set[IncidentKey] = set()
+            for key in bucket.items:
+                srv = obs_by_server.get(key.server_id)
+                if srv is None or srv.watcher_removed:
+                    continue
+                if kind is IncidentKind.CANT_CHECK_SERVER:
+                    if srv.cant_check_reason is not None:
+                        open_keys.add(key)
+                    continue
+                if srv.cant_check_reason is not None:
+                    continue
+                removed = set(srv.bots_removed)
+                offline = set(srv.bots_offline) - removed
+                online = set(srv.bots_online) - removed - offline
+                if key.target_id not in online and key.target_id not in removed:
+                    open_keys.add(key)
+            new_opens = False
+            for key, rec in self._active.items():
+                if key.kind is not kind or rec.state is not IncidentState.PENDING:
+                    continue
+                if now - rec.first_seen < policy.open_after:
+                    continue
+                srv = obs_by_server.get(key.server_id)
+                if srv is None or srv.watcher_removed:
+                    continue
+                if kind is IncidentKind.CANT_CHECK_SERVER:
+                    if srv.cant_check_reason is None:
+                        continue
+                else:
+                    if srv.cant_check_reason is not None:
+                        continue
+                    offline = set(srv.bots_offline) - set(srv.bots_removed)
+                    if key.target_id not in offline:
+                        continue
+                new_opens = True
+                open_keys.add(key)
+            flush_due = (now - bucket.first_added_at) >= MAX_HOLD_SECONDS
+            if new_opens and not flush_due:
+                continue
+            if not open_keys:
+                continue
+            needs_discord_status = True
+            if kind is IncidentKind.BOT_OFFLINE:
+                for key in open_keys:
+                    offline_posts.append((key.server_id, key.target_id))
+        return needs_discord_status, tuple(dict.fromkeys(offline_posts))
+
     @staticmethod
     def _build_posts(
         grouped: dict[tuple[IncidentKind, bool], list[IncidentRecord]],
