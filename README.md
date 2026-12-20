@@ -24,7 +24,7 @@ The fastest way to deploy is **Zero-YAML mode**: provide only environment variab
 ### 1. Create the Discord bot
 
 1. Open the [Discord Developer Portal](https://discord.com/developers/applications) and create an application + bot user.
-2. Under **Bot → Privileged Gateway Intents**, enable **Presence Intent** for bot-offline detection (`WATCH_OFFLINE=true`, enabled by default). If you leave it off, set `WATCH_OFFLINE=false` in step 3. Leave **Server Members Intent** and **Message Content Intent** **OFF**.
+2. Under **Bot → Privileged Gateway Intents**, enable **Presence Intent** for bot-offline detection (`WATCH_OFFLINE=true`, enabled by default). If you leave it off, set `WATCH_OFFLINE=false` in the environment variables under Deploy (step 2). Leave **Server Members Intent** and **Message Content Intent** **OFF**.
 3. Invite the bot to your server using the minimum permission integer `66688` (`View Audit Log` + `View Channel` + `Read Message History`) with both `bot` and `applications.commands` scopes:
    ```text
    https://discord.com/oauth2/authorize?client_id=<YOUR_APP_ID>&permissions=66688&scope=bot%20applications.commands
@@ -199,7 +199,7 @@ All 18 bundled presets in [`src/community_watcher/presets.yaml`](src/community_w
 
 ## Storage & retention
 
-State is stored in a single-writer WAL-mode SQLite database (`$DATA_DIR/watcher.db`; the container sets `DATA_DIR=/data`, while the CLI defaults to `./data/watcher.db`). No message content or secrets are ever persisted; rendered alert text (which can quote member display names, usernames, and server/channel names in alerts) is stored in the outbox for up to 24 hours and in open incident records until they clear:
+State is stored in a single-writer WAL-mode SQLite database (`$DATA_DIR/watcher.db`; the container sets `DATA_DIR=/data`, while the CLI defaults to `./data/watcher.db`). No message content or secrets are ever persisted. Rendered alert text (which can quote member display names, usernames, and server/channel names) is stored in the outbox for up to 24 hours; open incident records keep their `detail` text (which can include an actor's display name) and `on_and_off` until they clear:
 
 | Table | Contents | Retention |
 |---|---|---|
@@ -221,8 +221,7 @@ see entries that were never delivered and are already behind the cursor.
 **Known clock-skew limitation:** the 10-minute first-start audit lookback is computed from the
 host wall clock. If the host clock runs ahead of Discord when the watcher first starts watching
 a server (or when a server is newly enrolled), the lookback window shifts forward and entries
-inside it can be skipped. Keep the host clock synchronized (NTP); this is pinned by a strict
-`xfail` test in `tests/test_audit_sim.py`.
+inside it can be skipped. Keep the host clock synchronized (NTP).
 
 ---
 
