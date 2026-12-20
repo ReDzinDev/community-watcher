@@ -10,9 +10,9 @@ first start onward, is handled at least once or reported by the "could not be pr
 alert. Duplicates are fine across a restart; a silent skip never is.
 
 The 10-minute first-start lookback is anchored to the host wall clock. A host clock running
-ahead at first start is a known limitation (documented in README): entries inside the shifted
-window can be skipped. The state machine starts with non-positive skew only; a deterministic
-xfailed test in test_audit_sim.py pins that limitation.
+ahead at first start is a known limitation: entries inside the shifted window can be skipped.
+The state machine starts with non-positive skew only; a deterministic xfailed test in
+test_audit_sim.py pins that limitation.
 """
 
 from __future__ import annotations

@@ -4011,9 +4011,12 @@ def test_bom_crlf_secrets_never_reach_logs_replies_rendered_payloads_or_any_sqli
     import logging as logging_mod
     import sqlite3
 
-    from community_watcher.cli import build_test_alert_samples, enqueue_test_alert_batch
-    from community_watcher.delivery.outbox import SecretRedactingFilter
-    from community_watcher.setup_state import SetupController
+    from community_watcher.cli import (
+        build_test_alert_samples,
+        configure_logging,
+        enqueue_test_alert_batch,
+    )
+    from community_watcher.setup_state import SetupController, zero_yaml_env_secrets
 
     raw_discord = "\ufeffMTIzNDU2Nzg5MDEyMzQ1Njc4.DiscordBomSecret123\r\n"
     raw_slack = "\ufeffhttps://hooks.slack.com/services/T1/B1/SlackBomSecret123\r\n"
@@ -4043,75 +4046,144 @@ def test_bom_crlf_secrets_never_reach_logs_replies_rendered_payloads_or_any_sqli
             assert secret not in text
         assert "BomSecret" not in text
 
-    db_path = tmp_path / "bom_secrets.db"
-    stream = io.StringIO()
-    handler = logging_mod.StreamHandler(stream)
-    handler.addFilter(SecretRedactingFilter(tuple(secret_variants)))
-    root_logger = logging_mod.getLogger()
-    root_logger.addHandler(handler)
-    try:
-        with Store(db_path) as store:
-            ctrl = SetupController(store=store, env=env)
-            texts: list[str] = []
-            cfg, enrolled = ctrl.auto_enroll_guild(
-                SERVER_ID,
-                owner_id=OPERATOR_ID,
-                operator_ids=frozenset({OPERATOR_ID}),
-                detected_presets=("wick",),
+    class _Resp:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, Any]] = []
+            self.deferred = False
+
+        def is_done(self) -> bool:
+            return self.deferred or bool(self.messages)
+
+        async def send_message(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+        async def defer(self, **kwargs: Any) -> None:
+            self.deferred = True
+
+    class _Followup:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, Any]] = []
+
+        async def send(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+    class _Inter:
+        def __init__(self) -> None:
+            self.user = SimpleNamespace(id=int(OPERATOR_ID))
+            self.guild = SimpleNamespace(
+                id=int(SERVER_ID), name="Owner Server", owner_id=int(OPERATOR_ID)
             )
-            assert enrolled is True
-            cfg, summary = ctrl.update_alert_options(
-                telegram_chat_id="-1009999999999",
-                discord_mention_role="222222222222222222",
-                slack_mention="<!here>",
-                min_severity="low",
-            )
-            texts.append(summary)
-            cfg, summary = ctrl.add_bot(
-                SERVER_ID, ref="444444444444444444", custom_name="Custom BOM Bot"
-            )
-            texts.append(summary)
-            texts.append(
-                ctrl.format_status_summary(
-                    SERVER_ID, guild_name="Owner Server", watched_channel_count=2
+            self.response = _Resp()
+            self.followup = _Followup()
+
+    async def _run() -> None:
+        db_path = tmp_path / "bom_secrets.db"
+        root_logger = logging_mod.getLogger()
+        old_level = root_logger.level
+        stream = io.StringIO()
+        try:
+            with Store(db_path) as store:
+                ctrl = SetupController(store=store, env=env)
+                texts: list[str] = []
+                cfg, enrolled = ctrl.auto_enroll_guild(
+                    SERVER_ID,
+                    owner_id=OPERATOR_ID,
+                    operator_ids=frozenset({OPERATOR_ID}),
+                    detected_presets=("wick",),
                 )
-            )
-            cfg = ctrl.current_config()
-            delivery = DeliveryManager(store=store, destinations=cfg.alerts)
-            sample_count, dest_count = enqueue_test_alert_batch(
-                delivery, build_test_alert_samples()
-            )
-            assert sample_count == 5
-            assert dest_count == len(cfg.alerts)
-            logging_mod.getLogger("community_watcher.test").warning(
-                "accidental %s %s",
-                raw_discord,
-                raw_slack.strip(" \t\r\n\ufeff"),
-            )
-            for text in texts:
-                _assert_clean(text)
-    finally:
-        root_logger.removeHandler(handler)
+                assert enrolled is True
+                cfg, summary = ctrl.add_bot(
+                    SERVER_ID, ref="444444444444444444", custom_name="Custom BOM Bot"
+                )
+                texts.append(summary)
+                texts.append(
+                    ctrl.format_status_summary(
+                        SERVER_ID, guild_name="Owner Server", watched_channel_count=2
+                    )
+                )
+                cfg = ctrl.current_config()
+                handler = configure_logging(
+                    secrets=(*cfg.secret_values(), *zero_yaml_env_secrets(env)),
+                    stream=stream,
+                )
+                try:
+                    manager = DeliveryManager(store=store, destinations=cfg.alerts)
 
-    log_text = stream.getvalue()
-    assert "[REDACTED]" in log_text
-    _assert_clean(log_text)
+                    async def _on_updated(new_cfg: AppConfig) -> None:
+                        await manager.update_destinations(
+                            new_cfg.alerts, allowed_status_urls={gateway.DISCORD_STATUS_URL}
+                        )
 
-    conn = sqlite3.connect(db_path)
-    try:
-        tables = [
-            str(row[0])
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-            )
-        ]
-        assert "outbox" in tables
-        for table in tables:
-            rows = conn.execute(f"SELECT * FROM {table}").fetchall()  # noqa: S608
-            for row in rows:
-                _assert_clean(repr(row))
-    finally:
-        conn.close()
+                    def _enqueue_tests() -> tuple[int, int]:
+                        return enqueue_test_alert_batch(manager, build_test_alert_samples())
+
+                    client = DiscordPyClient(
+                        config=cfg,
+                        setup_controller=ctrl,
+                        on_config_updated=_on_updated,
+                        enqueue_test_alerts=_enqueue_tests,
+                        enqueue_audit_alert=manager.enqueue,
+                    )
+                    try:
+                        grp = cast(Any, client.tree.get_command("setup"))
+                        alert_inter = _Inter()
+                        await grp.alerts.callback(
+                            grp,
+                            alert_inter,
+                            dm_add=SimpleNamespace(id=444444444444444444),
+                            telegram_chat_id="-1009999999999",
+                            slack_mention="<!here>",
+                        )
+                        assert alert_inter.response.deferred is True
+                        assert len(alert_inter.followup.messages) == 1
+                        texts.append(alert_inter.followup.messages[0]["content"])
+                        test_inter = _Inter()
+                        await grp.test_alerts.callback(grp, test_inter)
+                        assert len(test_inter.response.messages) == 1
+                        reply = test_inter.response.messages[0]["content"]
+                        assert "Queued 5" in reply
+                        assert "4 destination(s)" in reply
+                        texts.append(reply)
+                        logging_mod.getLogger("community_watcher.test").warning(
+                            "accidental %s %s",
+                            raw_discord,
+                            raw_slack.strip(" \t\r\n\ufeff"),
+                        )
+                    finally:
+                        await client.close()
+                finally:
+                    root_logger.removeHandler(handler)
+                    root_logger.setLevel(old_level)
+                for text in texts:
+                    _assert_clean(text)
+        finally:
+            root_logger.setLevel(old_level)
+
+        log_text = stream.getvalue()
+        assert "[REDACTED]" in log_text
+        _assert_clean(log_text)
+
+        conn = sqlite3.connect(db_path)
+        try:
+            tables = [
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                )
+            ]
+            assert "outbox" in tables
+            outbox_rows = 0
+            for table in tables:
+                rows = conn.execute(f"SELECT * FROM {table}").fetchall()  # noqa: S608
+                if table == "outbox":
+                    outbox_rows = len(rows)
+                for row in rows:
+                    _assert_clean(repr(row))
+            assert outbox_rows >= 20
+        finally:
+            conn.close()
+
+    asyncio.run(_run())
 
 
 def test_login_rest_client_maps_token_auth_and_api_errors_safely(
@@ -4154,6 +4226,20 @@ def test_login_rest_client_maps_token_auth_and_api_errors_safely(
             if expected is gateway.DiscordAuthError:
                 assert type(exc_info.value) is gateway.DiscordAuthError
 
+        login_calls: list[tuple[object, str]] = []
+
+        async def _login_ok(self: discord.Client, token: str) -> None:
+            login_calls.append((self, token))
+
+        monkeypatch.setattr(discord.Client, "login", _login_ok)
+        closed.clear()
+        ok_client = await cast(Any, gateway)._login_rest_client("secret-token-value")
+        assert isinstance(ok_client, discord.Client)
+        assert login_calls == [(ok_client, "secret-token-value")]
+        assert closed == []
+        await ok_client.close()
+        assert closed == [ok_client]
+
     asyncio.run(_run())
 
 
@@ -4186,20 +4272,26 @@ def test_inspect_for_discover_and_live_check_build_reports_from_rest(
                 _ = limit
 
                 async def _gen() -> Any:
-                    yield SimpleNamespace(id=int(SERVER_ID))
+                    yield SimpleNamespace(id=int(SERVER_ID), name="Server One")
 
                 return _gen()
 
             async def fetch_user(self, user_id: int) -> Any:
                 return SimpleNamespace(id=user_id, bot=True, name="Wick")
 
-        async def _not_found_member(_uid: int) -> Any:
+        async def _empty_channels() -> list[Any]:
+            return []
+
+        other_bot_id = "900000000000000002"
+
+        async def _discover_member(uid: int) -> Any:
+            if uid == int(WICK_ID):
+                return SimpleNamespace(id=uid, bot=True, name="wick", display_name="Wick")
+            if uid == int(other_bot_id):
+                return SimpleNamespace(id=uid, bot=True, name="OtherBot", display_name="OtherBot")
             raise discord.NotFound(
                 cast(Any, SimpleNamespace(status=404, reason="Not Found")), "not found"
             )
-
-        async def _empty_channels() -> list[Any]:
-            return []
 
         discover_client = _FakeClient("discover")
 
@@ -4208,9 +4300,15 @@ def test_inspect_for_discover_and_live_check_build_reports_from_rest(
                 id=guild_id,
                 name="Server One",
                 owner_id=int(OPERATOR_ID),
-                roles=(),
+                roles=(
+                    SimpleNamespace(
+                        id="300000000000000002",
+                        tags=SimpleNamespace(bot_id=other_bot_id),
+                        permissions=SimpleNamespace(value=0),
+                    ),
+                ),
                 fetch_channels=_empty_channels,
-                fetch_member=_not_found_member,
+                fetch_member=_discover_member,
             )
 
         discover_client.fetch_guild = _fetch_discover_guild
@@ -4226,8 +4324,10 @@ def test_inspect_for_discover_and_live_check_build_reports_from_rest(
         assert len(report.guilds) == 1
         assert report.guilds[0].guild_id == SERVER_ID
         assert report.guilds[0].name == "Server One"
-        assert report.guilds[0].preset_bots == ()
-        assert report.guilds[0].other_bots == ()
+        assert [b.preset_key for b in report.guilds[0].preset_bots] == ["wick"]
+        assert [(b.user_id, b.name) for b in report.guilds[0].other_bots] == [
+            (other_bot_id, "OtherBot")
+        ]
         assert report.guilds[0].auto_channels == ()
         assert discover_client.closed is True
 
@@ -4272,6 +4372,60 @@ def test_inspect_for_discover_and_live_check_build_reports_from_rest(
         assert live.watched_bots[0].is_bot is True
         assert live.watched_bots[0].username == "Wick"
         assert live_client.closed is True
+
+        live_client_no_audit = _FakeClient("live")
+
+        async def _fetch_no_audit_guild(guild_id: int) -> Any:
+            async def _fetch_member(uid: int) -> Any:
+                return SimpleNamespace(id=uid, _roles=(watcher_role,))
+
+            return SimpleNamespace(
+                id=guild_id,
+                name="Server One",
+                owner_id=int(OPERATOR_ID),
+                roles=(
+                    SimpleNamespace(
+                        id=SERVER_ID, permissions=SimpleNamespace(value=VIEW_CHANNEL_BIT)
+                    ),
+                    SimpleNamespace(
+                        id=watcher_role, permissions=SimpleNamespace(value=VIEW_CHANNEL_BIT)
+                    ),
+                ),
+                fetch_channels=_empty_channels,
+                fetch_member=_fetch_member,
+            )
+
+        live_client_no_audit.fetch_guild = _fetch_no_audit_guild
+
+        async def _login_no_audit(token: str) -> Any:
+            assert token == "fake-token"
+            return live_client_no_audit
+
+        monkeypatch.setattr(gateway, "_login_rest_client", _login_no_audit)
+        missing = await gateway.inspect_live_check(cfg)
+        assert missing.guilds[0].present is True
+        assert missing.guilds[0].has_audit_log is False
+        assert live_client_no_audit.closed is True
+
+        error_client = _FakeClient("live")
+
+        async def _fail_guild(guild_id: int) -> Any:
+            _ = guild_id
+            raise discord.HTTPException(
+                cast(Any, SimpleNamespace(status=403, reason="Forbidden")), "forbidden"
+            )
+
+        error_client.fetch_guild = _fail_guild
+
+        async def _login_error(token: str) -> Any:
+            assert token == "fake-token"
+            return error_client
+
+        monkeypatch.setattr(gateway, "_login_rest_client", _login_error)
+        failed = await gateway.inspect_live_check(cfg)
+        assert failed.guilds[0].present is False
+        assert "HTTP 403" in failed.guilds[0].error
+        assert error_client.closed is True
 
     asyncio.run(_run())
 

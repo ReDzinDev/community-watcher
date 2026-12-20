@@ -411,8 +411,7 @@ class AuditSimStrictMachine(AuditSimMachine):
 def test_fast_host_clock_at_first_start_misses_recent_audit_entries(tmp_path: Path) -> None:
     """Host clock ahead at first start shifts the lookback past the newest existing entry.
 
-    README documents this limitation; remove the xfail if the lookback is anchored to
-    Discord time instead of the host wall clock.
+    Remove the xfail if the lookback is anchored to Discord time instead of the host wall clock.
     """
     world = AuditWorld(tmp_path / "sim.db", skew_seconds=3600)
     try:
