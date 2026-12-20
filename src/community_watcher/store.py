@@ -345,12 +345,6 @@ class Store:
             except ValueError as exc:
                 raise StoreError("meta.schema_version is not a valid integer") from exc
 
-    def journal_mode(self) -> str:
-        with self._lock:
-            self._ensure_open()
-            row = self._conn.execute("PRAGMA journal_mode").fetchone()
-            return str(row[0]) if row is not None else ""
-
     def list_tables(self) -> set[str]:
         with self._lock:
             self._ensure_open()
@@ -661,26 +655,6 @@ class Store:
             if cur.lastrowid is None:
                 raise StoreError("SQLite INSERT into outbox did not return a row ID")
             return int(cur.lastrowid)
-
-    def list_outbox(self, destination: str) -> list[OutboxRow]:
-        with self._lock:
-            self._ensure_open()
-            rows = self._conn.execute(
-                "SELECT id, destination, payload_json, created_at, next_attempt_at, attempts "
-                "FROM outbox WHERE destination = ? ORDER BY id ASC",
-                (destination,),
-            ).fetchall()
-            return [
-                OutboxRow(
-                    id=int(r["id"]),
-                    destination=str(r["destination"]),
-                    payload_json=str(r["payload_json"]),
-                    created_at=parse_utc(str(r["created_at"])),
-                    next_attempt_at=parse_utc(str(r["next_attempt_at"])),
-                    attempts=int(r["attempts"]),
-                )
-                for r in rows
-            ]
 
     def peek_oldest_outbox(self, destination: str) -> OutboxRow | None:
         with self._lock:

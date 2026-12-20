@@ -21,7 +21,6 @@ def test_fresh_database_created_at_v1_in_wal_mode(tmp_path: Path) -> None:
     db_path = tmp_path / "data" / "watcher.db"
     with Store(db_path) as store:
         assert store.schema_version() == 1
-        assert store.journal_mode().lower() == "wal"
         tables = store.list_tables()
         assert {
             "incidents",
@@ -31,6 +30,13 @@ def test_fresh_database_created_at_v1_in_wal_mode(tmp_path: Path) -> None:
             "outbox",
             "meta",
         }.issubset(tables)
+
+    conn = sqlite3.connect(db_path)
+    try:
+        row = conn.execute("PRAGMA journal_mode").fetchone()
+    finally:
+        conn.close()
+    assert row is not None and str(row[0]).lower() == "wal"
 
     # Fresh database creation does not produce a backup file.
     assert not (tmp_path / "data" / "watcher.db.bak-1").exists()
@@ -211,8 +217,9 @@ def test_retention_purges_remove_exact_expired_rows(tmp_path: Path) -> None:
         assert store.get_usual_senders("100") == {"user:fresh"}
         assert store.get_usual_senders("300") == set()
 
-        remaining = store.list_outbox("slack")
-        assert [row.id for row in remaining] == [fresh_id]
+        remaining = store.peek_oldest_outbox("slack")
+        assert remaining is not None
+        assert remaining.id == fresh_id
         assert old_id != fresh_id
 
 
