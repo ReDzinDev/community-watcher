@@ -159,7 +159,6 @@ class AuditWorld:
                 bot_added=True,
                 channel_watch=False,
             ),
-            custom_bots={},
             servers=tuple(
                 ServerConfig(
                     id=sid,

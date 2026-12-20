@@ -63,6 +63,7 @@ from community_watcher.setup_state import (
     is_server_owner,
 )
 from community_watcher.store import Store, format_utc, parse_utc
+from community_watcher.validation import is_valid_https_url
 
 logger = logging.getLogger(__name__)
 
@@ -290,25 +291,9 @@ async def fetch_statuspage_summary(
     session: aiohttp.ClientSession,
 ) -> str | None:
     """Fetch Atlassian Statuspage `/api/v2/status.json` description safely (https, 10s, 1 MB)."""
-    if not status_url or any(
-        ch.isspace() or ch == "\ufeff" or ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F
-        for ch in status_url
-    ):
+    if not is_valid_https_url(status_url):
         return None
-    try:
-        parsed = urlparse(status_url)
-        port = parsed.port
-    except ValueError:
-        return None
-    if (
-        parsed.scheme != "https"
-        or not parsed.hostname
-        or "\\" in parsed.netloc
-        or parsed.username is not None
-        or parsed.password is not None
-        or (port is not None and not (1 <= port <= 65535))
-    ):
-        return None
+    parsed = urlparse(status_url)
     endpoint = f"{parsed.scheme}://{parsed.netloc}/api/v2/status.json"
     timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
     try:
@@ -2084,11 +2069,10 @@ async def _detect_guild_bots(
 class _SetupStatusView(discord.ui.View):
     """Owner-only quick action buttons attached to `/setup status`."""
 
-    def __init__(self, client: DiscordPyClient, *, guild_id: int, owner_id: str) -> None:
+    def __init__(self, client: DiscordPyClient, *, guild_id: int) -> None:
         super().__init__(timeout=300)
         self._client = client
         self._guild_id = guild_id
-        self._owner_id = owner_id
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         guild = interaction.guild
@@ -2257,8 +2241,7 @@ class _SetupGroup(app_commands.Group):
                 watched_channel_count=ch_count,
                 catchup_failing=catchup_failing,
             )
-            owner_id = str(guild.owner_id) if guild.owner_id is not None else ""
-            view = _SetupStatusView(self._client, guild_id=guild.id, owner_id=owner_id)
+            view = _SetupStatusView(self._client, guild_id=guild.id)
             await interaction.response.send_message(
                 text,
                 view=view,
@@ -2751,6 +2734,32 @@ class _SetupGroup(app_commands.Group):
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
+
+
+async def _send_discord_dm(client: discord.Client | None, *, user_id: str, content: str) -> None:
+    """Send a Discord DM with mentions disabled, translating failures to DmSendError."""
+    if client is None or client.user is None or client.is_closed():
+        raise DmSendError(status=0)
+    try:
+        user = await client.fetch_user(int(user_id))
+        await user.send(
+            content=content,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    except discord.RateLimited as exc:
+        raise DmSendError(status=429, retry_after=float(exc.retry_after)) from None
+    except discord.HTTPException as exc:
+        retry_after: float | None = None
+        raw_ra = getattr(exc, "retry_after", None)
+        if isinstance(raw_ra, (int, float)):
+            retry_after = float(raw_ra)
+        raise DmSendError(
+            status=exc.status,
+            error_code=exc.code,
+            retry_after=retry_after,
+        ) from None
+    except (aiohttp.ClientError, TimeoutError, OSError):
+        raise DmSendError(status=0) from None
 
 
 class DiscordPyClient(discord.Client):
@@ -3246,28 +3255,7 @@ class DiscordPyClient(discord.Client):
     ) -> None:
         """Send a Discord DM with mentions strictly disabled, raising DmSendError on failure."""
         _ = allowed_mentions
-        if self.user is None or self.is_closed():
-            raise DmSendError(status=0)
-        try:
-            user = await self.fetch_user(int(user_id))
-            await user.send(
-                content=content,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-        except discord.RateLimited as exc:
-            raise DmSendError(status=429, retry_after=float(exc.retry_after)) from None
-        except discord.HTTPException as exc:
-            retry_after: float | None = None
-            raw_ra = getattr(exc, "retry_after", None)
-            if isinstance(raw_ra, (int, float)):
-                retry_after = float(raw_ra)
-            raise DmSendError(
-                status=exc.status,
-                error_code=exc.code,
-                retry_after=retry_after,
-            ) from None
-        except (aiohttp.ClientError, TimeoutError, OSError):
-            raise DmSendError(status=0) from None
+        await _send_discord_dm(self, user_id=user_id, content=content)
 
     async def on_error(self, event_method: str, /, *args: object, **kwargs: object) -> None:
         """Log only event name and exception class name (never exception text or secrets)."""
@@ -3804,23 +3792,4 @@ class RestDmTransport:
         allowed_mentions: dict[str, list[str]],
     ) -> None:
         _ = allowed_mentions
-        if self._client is None:
-            raise DmSendError(status=0)
-        try:
-            user = await self._client.fetch_user(int(user_id))
-            await user.send(
-                content=content,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-        except discord.RateLimited as exc:
-            raise DmSendError(status=429, retry_after=float(exc.retry_after)) from None
-        except discord.HTTPException as exc:
-            retry_after: float | None = None
-            raw_ra = getattr(exc, "retry_after", None)
-            if isinstance(raw_ra, (int, float)):
-                retry_after = float(raw_ra)
-            raise DmSendError(
-                status=exc.status,
-                error_code=exc.code,
-                retry_after=retry_after,
-            ) from None
+        await _send_discord_dm(self._client, user_id=user_id, content=content)

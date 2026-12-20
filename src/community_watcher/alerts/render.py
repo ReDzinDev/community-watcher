@@ -18,6 +18,7 @@ from community_watcher.config import (
     SlackAlertConfig,
     TelegramAlertConfig,
 )
+from community_watcher.validation import is_valid_https_url
 
 DISCORD_MAX_CHARS = 2_000
 TELEGRAM_MAX_VISIBLE_CHARS = 4_096
@@ -38,7 +39,6 @@ _DISCORD_ORDERED_LIST_RE = re.compile(r"^(\s*[0-9]+)\.")
 _DISCORD_MSG_URL_RE = re.compile(
     r"^https://discord\.com/channels/[0-9]{15,21}/[0-9]{15,21}/[0-9]{15,21}\Z"
 )
-_URL_FORBIDDEN_CHARS = frozenset("<>|\"'()`{}\\")
 
 _HTML_TOKEN_RE = re.compile(
     r"(</?[a-zA-Z][a-zA-Z0-9]*(?:\s+[^>]*)?>|&(?:[a-zA-Z]+|#[0-9]+|#x[0-9a-fA-F]+);|.)",
@@ -131,34 +131,15 @@ def escape_plain(text: str) -> str:
 
 def is_allowed_link_url(url: str, allowed_status_urls: Collection[str] = ()) -> bool:
     """Allow only https:// links to discord.com messages, discordstatus.com, or status pages."""
-    if not url or any(
-        ch.isspace()
-        or ch == "\ufeff"
-        or ord(ch) < 32
-        or 0x7F <= ord(ch) <= 0x9F
-        or ch in _URL_FORBIDDEN_CHARS
-        for ch in url
-    ):
+    if not is_valid_https_url(url, forbid_link_chars=True):
         return False
-    try:
-        parsed = urlparse(url)
-        port = parsed.port
-    except ValueError:
-        return False
-    if (
-        parsed.scheme != "https"
-        or not parsed.hostname
-        or parsed.username is not None
-        or parsed.password is not None
-        or (port is not None and not (1 <= port <= 65535))
-    ):
-        return False
+    parsed = urlparse(url)
     if _DISCORD_MSG_URL_RE.fullmatch(url):
         return True
-    host = parsed.hostname.lower()
+    host = (parsed.hostname or "").lower()
     if (
         host in {"discordstatus.com", "www.discordstatus.com"}
-        and port is None
+        and parsed.port is None
         and ".." not in parsed.path.split("/")
     ):
         return True

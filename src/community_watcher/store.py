@@ -400,10 +400,6 @@ class Store:
                 if str(r["key"]).startswith(prefix)
             }
 
-    def delete_guild_setup(self, server_id: str) -> None:
-        with self.transaction() as conn:
-            conn.execute("DELETE FROM meta WHERE key = ?", (f"setup:guild:{server_id}",))
-
     # --- Incidents ---
 
     def list_incidents(self) -> list[IncidentRow]:
