@@ -450,3 +450,16 @@ def test_permission_denied_with_failed_directory_check_stays_config_error(
     with pytest.raises(ConfigError) as exc_info:
         load_config(path, env=_base_env())
     assert "permission denied" in str(exc_info.value)
+
+
+def test_duplicate_yaml_keys_rejected_with_location() -> None:
+    dup_top = _minimal_yaml() + "\nmodules: {bot_watch: false}\n"
+    with pytest.raises(ConfigError) as exc_info:
+        load_config_from_text(dup_top, env=_base_env())
+    msg = str(exc_info.value)
+    assert "duplicate key 'modules'" in msg
+    assert "line " in msg and "column " in msg
+    with pytest.raises(ConfigError, match="duplicate key 'discord_token_env'"):
+        load_modules_from_text(
+            "discord_token_env: DISCORD_TOKEN\ndiscord_token_env: DISCORD_TOKEN\n"
+        )

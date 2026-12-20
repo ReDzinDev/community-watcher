@@ -721,7 +721,9 @@ async def _cmd_check(
         print(f"Storage error: {type(exc).__name__}", file=stderr)
         return EX_CONFIG
 
-    warnings: list[StartupWarning] = list(collect_static_startup_warnings(config))
+    warnings: list[StartupWarning] = list(
+        collect_static_startup_warnings(config, env=None if _has_yaml_source(args, env) else env)
+    )
     for dest in config.alerts:
         if isinstance(dest, TelegramAlertConfig) and (
             validate_telegram_token(dest.token.get_secret_value()) is None
@@ -1185,7 +1187,7 @@ async def _cmd_run(
             len(config.alerts),
         )
 
-    for warn in collect_static_startup_warnings(config):
+    for warn in collect_static_startup_warnings(config, env=None if yaml_mode else env):
         logger.warning("startup_warning code=%s message=%s", warn.code, warn.message)
 
     loop = asyncio.get_running_loop()

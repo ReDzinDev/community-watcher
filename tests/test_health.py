@@ -463,3 +463,22 @@ def test_fetch_discord_webhook_guild_id_validation_errors_and_secret_safety(capl
     assert len(health_records) >= 4
     for rec in caplog.records:
         assert secret_tok not in rec.getMessage()
+
+
+def test_static_startup_warnings_cover_missing_destinations_and_half_telegram() -> None:
+    from community_watcher.health import collect_static_startup_warnings
+
+    cfg = _make_config(alerts=())
+    codes = {w.code for w in collect_static_startup_warnings(cfg)}
+    assert "no_alert_destinations" in codes
+
+    half = collect_static_startup_warnings(
+        cfg, env={"TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": ""}
+    )
+    assert any(
+        w.code == "telegram_half_configured" and "TELEGRAM_CHAT_ID" in w.message for w in half
+    )
+    half2 = collect_static_startup_warnings(cfg, env={"TELEGRAM_CHAT_ID": "-1001"})
+    assert any(
+        w.code == "telegram_half_configured" and "TELEGRAM_BOT_TOKEN" in w.message for w in half2
+    )
