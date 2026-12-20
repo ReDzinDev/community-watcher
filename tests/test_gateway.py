@@ -21,6 +21,7 @@ from community_watcher.config import (
     AppConfig,
     BotWatchModuleConfig,
     ChannelWatchConfig,
+    DiscordDmAlertConfig,
     DiscordWebhookAlertConfig,
     ModulesConfig,
     SecretStr,
@@ -3877,5 +3878,207 @@ def test_setup_test_alerts_cooldown_only_when_destinations_actually_enqueued() -
             assert "Try again in" in fourth
         finally:
             await client.close()
+
+    asyncio.run(_run())
+
+
+def test_setup_alerts_rolls_back_dm_change_when_a_later_option_is_invalid(tmp_path: Path) -> None:
+    from community_watcher.setup_state import SetupController
+
+    class _Resp:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, Any]] = []
+            self.deferred = False
+
+        async def send_message(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+        async def defer(self, **kwargs: Any) -> None:
+            self.deferred = True
+
+    class _Followup:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, Any]] = []
+
+        async def send(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+    class _Inter:
+        def __init__(self) -> None:
+            self.user = SimpleNamespace(id=int(OPERATOR_ID))
+            self.guild = SimpleNamespace(
+                id=int(SERVER_ID), name="Owner Server", owner_id=int(OPERATOR_ID)
+            )
+            self.response = _Resp()
+            self.followup = _Followup()
+
+    async def _run() -> None:
+        env = {
+            "DISCORD_TOKEN": "FAKE_ATOMIC_TOKEN",
+            "WATCH_SERVERS": SERVER_ID,
+            "SLACK_WEBHOOK_URL": "https://hooks.slack.com/services/T1/B1/tok",
+        }
+        with Store(tmp_path / "alert_atomic.db") as store:
+            ctrl = SetupController(store=store, env=env)
+            reloaded: list[AppConfig] = []
+            audit: list[Alert] = []
+
+            async def _on_updated(cfg: AppConfig) -> None:
+                reloaded.append(cfg)
+
+            client = DiscordPyClient(
+                config=ctrl.current_config(),
+                setup_controller=ctrl,
+                on_config_updated=_on_updated,
+                enqueue_audit_alert=audit.append,
+            )
+            try:
+                grp = cast(Any, client.tree.get_command("setup"))
+                dm_user = SimpleNamespace(id=444444444444444444)
+                bad_inter = _Inter()
+                await grp.alerts.callback(
+                    grp, bad_inter, dm_add=dm_user, slack_mention="<https://evil.example|click>"
+                )
+                assert len(bad_inter.response.messages) == 1
+                assert "Invalid alert option" in bad_inter.response.messages[0]["content"]
+                assert bad_inter.response.messages[0]["ephemeral"] is True
+                assert not any(
+                    isinstance(d, DiscordDmAlertConfig) for d in ctrl.current_config().alerts
+                )
+                assert reloaded == []
+                assert audit == []
+
+                ok_inter = _Inter()
+                await grp.alerts.callback(grp, ok_inter, dm_add=dm_user, slack_mention="<!here>")
+                assert len(ok_inter.followup.messages) == 1
+                cfg = ctrl.current_config()
+                dm_dest = next(d for d in cfg.alerts if isinstance(d, DiscordDmAlertConfig))
+                assert "444444444444444444" in dm_dest.users
+                slack_dest = next(d for d in cfg.alerts if isinstance(d, SlackAlertConfig))
+                assert slack_dest.mention == "<!here>"
+                assert len(audit) == 1
+                assert len(reloaded) == 1
+            finally:
+                await client.close()
+
+    asyncio.run(_run())
+
+
+def test_apply_setup_change_reloads_latest_config_after_concurrent_write(tmp_path: Path) -> None:
+    from community_watcher.setup_state import SetupController
+
+    async def _run() -> None:
+        env = {"DISCORD_TOKEN": "FAKE_STALE_TOKEN", "WATCH_SERVERS": SERVER_ID}
+        with Store(tmp_path / "stale_cfg.db") as store:
+            ctrl = SetupController(store=store, env=env)
+            stale = ctrl.current_config()
+            ctrl.add_dm_user("444444444444444444")
+            applied: list[AppConfig] = []
+            audit: list[Alert] = []
+
+            async def _on_updated(cfg: AppConfig) -> None:
+                applied.append(cfg)
+
+            client = DiscordPyClient(
+                config=stale,
+                setup_controller=ctrl,
+                on_config_updated=_on_updated,
+                enqueue_audit_alert=audit.append,
+            )
+            try:
+                await client.apply_setup_change(
+                    guild=cast(Any, SimpleNamespace(id=int(SERVER_ID), name="Owner Server")),
+                    actor_id=OPERATOR_ID,
+                    new_config=stale,
+                    summary="stale snapshot",
+                )
+                assert len(applied) == 1
+                dm_dest = next(d for d in applied[0].alerts if isinstance(d, DiscordDmAlertConfig))
+                assert "444444444444444444" in dm_dest.users
+                assert client.current_config == applied[0]
+                assert len(audit) == 1
+            finally:
+                await client.close()
+
+    asyncio.run(_run())
+
+
+def test_setup_modules_rejects_enabling_modules_that_need_missing_gateway_intents(
+    tmp_path: Path,
+) -> None:
+    from community_watcher.setup_state import SetupController
+
+    class _Resp:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, Any]] = []
+            self.deferred = False
+
+        async def send_message(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+        async def defer(self, **kwargs: Any) -> None:
+            self.deferred = True
+
+    class _Followup:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, Any]] = []
+
+        async def send(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+    class _Inter:
+        def __init__(self) -> None:
+            self.user = SimpleNamespace(id=int(OPERATOR_ID))
+            self.guild = SimpleNamespace(
+                id=int(SERVER_ID), name="Owner Server", owner_id=int(OPERATOR_ID)
+            )
+            self.response = _Resp()
+            self.followup = _Followup()
+
+    async def _run() -> None:
+        env = {
+            "DISCORD_TOKEN": "FAKE_INTENT_TOKEN",
+            "WATCH_SERVERS": SERVER_ID,
+            "WATCH_OFFLINE": "false",
+        }
+        with Store(tmp_path / "intent_guard.db") as store:
+            ctrl = SetupController(store=store, env=env)
+            cfg = ctrl.current_config()
+            reloaded: list[AppConfig] = []
+            audit: list[Alert] = []
+
+            async def _on_updated(new_cfg: AppConfig) -> None:
+                reloaded.append(new_cfg)
+
+            client = DiscordPyClient(
+                config=cfg,
+                setup_controller=ctrl,
+                on_config_updated=_on_updated,
+                enqueue_audit_alert=audit.append,
+            )
+            try:
+                assert client.intents.presences is False
+                grp = cast(Any, client.tree.get_command("setup"))
+                rejected = _Inter()
+                await grp.modules.callback(grp, rejected, offline=True)
+                assert len(rejected.response.messages) == 1
+                message = rejected.response.messages[0]["content"]
+                assert "restart" in message
+                assert "not changed" in message
+                assert rejected.response.messages[0]["ephemeral"] is True
+                assert rejected.response.deferred is False
+                assert ctrl.current_config().modules.bot_watch.offline is False
+                assert reloaded == []
+                assert audit == []
+
+                allowed = _Inter()
+                await grp.modules.callback(grp, allowed, this_server=False)
+                assert allowed.response.deferred is True
+                assert len(allowed.followup.messages) == 1
+                assert len(audit) == 1
+                assert len(reloaded) == 1
+                assert ctrl.current_config().servers == ()
+            finally:
+                await client.close()
 
     asyncio.run(_run())

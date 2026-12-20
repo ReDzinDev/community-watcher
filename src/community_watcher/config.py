@@ -744,6 +744,38 @@ def _parse_alerts(raw: object, env: Mapping[str, str]) -> tuple[AlertDestination
     return tuple(destinations)
 
 
+def _parse_yaml_document(text: str) -> Mapping[object, object]:
+    try:
+        raw: object = yaml.safe_load(text)
+    except yaml.MarkedYAMLError as exc:
+        mark = exc.problem_mark
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
+        problem = f": {exc.problem}" if exc.problem else ""
+        raise ConfigError(f"config: invalid YAML{where}{problem}") from None
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"config: invalid YAML ({type(exc).__name__})") from None
+    if not isinstance(raw, Mapping):
+        raise ConfigError("config: root document must be a YAML mapping")
+    return cast(Mapping[object, object], raw)
+
+
+def _read_config_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        raise ConfigError(f"config: file not found: {path}") from None
+    except IsADirectoryError:
+        raise ConfigError(f"config: path is a directory, not a file: {path}") from None
+    except PermissionError:
+        if path.is_dir():
+            raise ConfigError(f"config: path is a directory, not a file: {path}") from None
+        raise ConfigError(f"config: permission denied reading {path}") from None
+    except UnicodeDecodeError:
+        raise ConfigError(f"config: {path} is not valid UTF-8; save it as UTF-8") from None
+    except OSError as exc:
+        raise ConfigError(f"config: unable to read {path}: {type(exc).__name__}") from exc
+
+
 def load_config_from_text(
     text: str,
     *,
@@ -751,14 +783,7 @@ def load_config_from_text(
 ) -> AppConfig:
     """Parse and validate YAML configuration text against `env` (defaults to `os.environ`)."""
     resolved_env: Mapping[str, str] = os.environ if env is None else env
-    try:
-        raw: object = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        raise ConfigError(f"config: invalid YAML ({type(exc).__name__})") from exc
-
-    if not isinstance(raw, Mapping):
-        raise ConfigError("config: root document must be a YAML mapping")
-    root = cast(Mapping[object, object], raw)
+    root = _parse_yaml_document(text)
     _check_allowed_keys(root, _TOP_LEVEL_KEYS, "config")
 
     discord_token_env_raw = root.get("discord_token_env", "DISCORD_TOKEN")
@@ -795,33 +820,19 @@ def load_config_from_text(
 
 def load_config(path: Path, *, env: Mapping[str, str] | None = None) -> AppConfig:
     """Load and validate configuration from a YAML file path."""
-    try:
-        text = path.read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise ConfigError(f"config: unable to read {path}: {type(exc).__name__}") from exc
-    return load_config_from_text(text, env=env)
+    return load_config_from_text(_read_config_text(path), env=env)
 
 
 def load_modules_from_text(text: str) -> ModulesConfig:
     """Parse and validate only the `modules` section (no environment secrets required)."""
-    try:
-        raw: object = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        raise ConfigError(f"config: invalid YAML ({type(exc).__name__})") from exc
-    if not isinstance(raw, Mapping):
-        raise ConfigError("config: root document must be a YAML mapping")
-    root = cast(Mapping[object, object], raw)
+    root = _parse_yaml_document(text)
     _check_allowed_keys(root, _TOP_LEVEL_KEYS, "config")
     return _parse_modules(root.get("modules"))
 
 
 def load_modules(path: Path) -> ModulesConfig:
     """Load and validate only the `modules` section from a YAML file path."""
-    try:
-        text = path.read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise ConfigError(f"config: unable to read {path}: {type(exc).__name__}") from exc
-    return load_modules_from_text(text)
+    return load_modules_from_text(_read_config_text(path))
 
 
 def extract_telegram_token_env_from_text(text: str) -> str | None:

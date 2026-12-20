@@ -16,6 +16,8 @@ from community_watcher.config import (
     TelegramAlertConfig,
     load_config,
     load_config_from_text,
+    load_modules,
+    load_modules_from_text,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -372,3 +374,40 @@ def test_yaml_mention_fields_enforce_strict_token_allowlist() -> None:
     tg_d = next(a for a in cfg.alerts if isinstance(a, TelegramAlertConfig))
     assert slack_d.mention == "<!channel> <@U12345ABC>"
     assert tg_d.mention == "@alice_ops @bob_ops"
+
+
+def test_yaml_syntax_errors_report_line_and_column() -> None:
+    bad = "discord_token_env: DISCORD_TOKEN\nservers:\n  - id: [unclosed\n"
+    with pytest.raises(ConfigError) as exc_info:
+        load_config_from_text(bad, env=_base_env())
+    msg = str(exc_info.value)
+    assert "invalid YAML" in msg
+    assert "line " in msg
+    assert "column " in msg
+    with pytest.raises(ConfigError) as modules_exc:
+        load_modules_from_text(bad)
+    assert "line " in str(modules_exc.value)
+    assert "column " in str(modules_exc.value)
+
+
+def test_config_read_errors_name_the_cause(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.yaml"
+    with pytest.raises(ConfigError) as missing_exc:
+        load_config(missing, env=_base_env())
+    assert "not found" in str(missing_exc.value)
+    assert str(missing) in str(missing_exc.value)
+
+    directory = tmp_path / "config.yaml"
+    directory.mkdir()
+    with pytest.raises(ConfigError) as dir_exc:
+        load_config(directory, env=_base_env())
+    assert "directory" in str(dir_exc.value)
+    with pytest.raises(ConfigError) as modules_dir_exc:
+        load_modules(directory)
+    assert "directory" in str(modules_dir_exc.value)
+
+    non_utf8 = tmp_path / "utf16.yaml"
+    non_utf8.write_bytes(b"\xff\xfe\x00\x00")
+    with pytest.raises(ConfigError) as utf_exc:
+        load_config(non_utf8, env=_base_env())
+    assert "UTF-8" in str(utf_exc.value)

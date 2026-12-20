@@ -5,7 +5,8 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Generator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import cast
 from urllib.parse import urlparse
@@ -726,6 +727,12 @@ class SetupController:
 
     def current_config(self) -> AppConfig:
         return load_zero_yaml_config(env=self._env, store=self._store)
+
+    @contextmanager
+    def transaction(self) -> Generator[None, None, None]:
+        """Make several `/setup` mutations atomic so a later validation error rolls back."""
+        with self._store.transaction():
+            yield
 
     def has_guild_setup(self, server_id: str) -> bool:
         """Return True if `server_id` has persisted /setup state in SQLite."""

@@ -20,6 +20,7 @@ from discord import app_commands
 from community_watcher.alerts.model import Alert, AlertLink
 from community_watcher.config import (
     AppConfig,
+    BotWatchModuleConfig,
     ChannelWatchConfig,
     DiscordDmAlertConfig,
     ModulesConfig,
@@ -2321,6 +2322,32 @@ class _SetupGroup(app_commands.Group):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
+        current_modules = ctrl.current_config().modules
+        candidate = ModulesConfig(
+            bot_watch=BotWatchModuleConfig(
+                enabled=(bot_watch if bot_watch is not None else current_modules.bot_watch.enabled),
+                offline=(offline if offline is not None else current_modules.bot_watch.offline),
+                offline_after_seconds=(
+                    offline_after_minutes * 60
+                    if offline_after_minutes is not None
+                    else current_modules.bot_watch.offline_after_seconds
+                ),
+            ),
+            bot_added=bot_added if bot_added is not None else current_modules.bot_added,
+            channel_watch=(
+                channel_watch if channel_watch is not None else current_modules.channel_watch
+            ),
+        )
+        new_intents = build_intents(candidate).value & ~build_intents(current_modules).value
+        if new_intents & ~self._client.intents.value:
+            await interaction.response.send_message(
+                "That module needs a Discord gateway intent this running watcher did not "
+                "connect with. Update the matching WATCH_* environment setting and restart "
+                "the watcher before enabling it; the setting was not changed.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
         summaries: list[str] = []
         new_cfg = ctrl.current_config()
         try:
@@ -2347,12 +2374,6 @@ class _SetupGroup(app_commands.Group):
             )
             return
         summary = " ".join(summaries)
-        needed_intents = build_intents(new_cfg.modules).value
-        if needed_intents & ~self._client.intents.value:
-            summary += (
-                "\nNote: enabling this module requires a watcher restart/redeploy so "
-                "Discord subscribes to the newly required gateway intent."
-            )
         await interaction.response.defer(ephemeral=True, thinking=True)
         await self._client.apply_setup_change(
             guild=guild,
@@ -2689,32 +2710,35 @@ class _SetupGroup(app_commands.Group):
         summaries: list[str] = []
         new_cfg = ctrl.current_config()
         try:
-            if dm_add is not None:
-                new_cfg, msg = ctrl.add_dm_user(str(dm_add.id))
-                summaries.append(msg)
-            if dm_remove is not None:
-                new_cfg, msg = ctrl.remove_dm_user(str(dm_remove.id))
-                summaries.append(msg)
-            if (
-                telegram_chat_id is not None
-                or webhook_mention_role is not None
-                or clear_webhook_mention_role
-                or slack_mention is not None
-                or telegram_mention is not None
-                or min_severity is not None
-            ):
-                new_cfg, msg = ctrl.update_alert_options(
-                    telegram_chat_id=telegram_chat_id,
-                    discord_mention_role=(
-                        str(webhook_mention_role.id) if webhook_mention_role is not None else None
-                    ),
-                    clear_discord_mention_role=clear_webhook_mention_role,
-                    slack_mention=slack_mention,
-                    telegram_mention=telegram_mention,
-                    dest_type=destination,
-                    min_severity=min_severity,
-                )
-                summaries.append(msg)
+            with ctrl.transaction():
+                if dm_add is not None:
+                    new_cfg, msg = ctrl.add_dm_user(str(dm_add.id))
+                    summaries.append(msg)
+                if dm_remove is not None:
+                    new_cfg, msg = ctrl.remove_dm_user(str(dm_remove.id))
+                    summaries.append(msg)
+                if (
+                    telegram_chat_id is not None
+                    or webhook_mention_role is not None
+                    or clear_webhook_mention_role
+                    or slack_mention is not None
+                    or telegram_mention is not None
+                    or min_severity is not None
+                ):
+                    new_cfg, msg = ctrl.update_alert_options(
+                        telegram_chat_id=telegram_chat_id,
+                        discord_mention_role=(
+                            str(webhook_mention_role.id)
+                            if webhook_mention_role is not None
+                            else None
+                        ),
+                        clear_discord_mention_role=clear_webhook_mention_role,
+                        slack_mention=slack_mention,
+                        telegram_mention=telegram_mention,
+                        dest_type=destination,
+                        min_severity=min_severity,
+                    )
+                    summaries.append(msg)
         except ValueError as exc:
             await interaction.response.send_message(
                 f"Invalid alert option: {exc}",
@@ -2954,6 +2978,9 @@ class DiscordPyClient(discord.Client):
     ) -> None:
         """Emit an un-suppressible audit trail alert before applying hot-reloaded config."""
         logger.info("setup_updated server=%s actor=%s", guild.id, actor_id)
+        if self._setup_controller is not None:
+            # Concurrent /setup commands may have committed newer state while this one deferred.
+            new_config = self._setup_controller.current_config()
         # Enqueue BEFORE swapping destinations/min_severity so a change that disables
         # destinations or raises min_severity still alerts the pre-change destinations.
         if self._enqueue_audit_alert is not None:
