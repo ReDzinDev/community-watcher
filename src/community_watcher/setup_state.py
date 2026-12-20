@@ -1148,6 +1148,7 @@ class SetupController:
         guild_name: str,
         watched_channel_count: int,
         catchup_failing: Sequence[tuple[str, dt.datetime]] = (),
+        active_modules: ModulesConfig | None = None,
     ) -> str:
         """Render a concise, secret-free status overview for `/setup status`."""
         cfg = self.current_config()
@@ -1160,6 +1161,7 @@ class SetupController:
             yaml_mode=False,
             telegram_token_present=tg_tok_set,
             catchup_failing=catchup_failing,
+            active_modules=active_modules,
         )
 
 
@@ -1175,6 +1177,14 @@ def _format_catchup_health(catchup_failing: Sequence[tuple[str, dt.datetime]]) -
     return f"Audit-log catch-up: **failing in {len(catchup_failing)} server(s)**: {shown}{more}"
 
 
+def _module_state(saved: bool, active: bool | None) -> str:
+    saved_label = "on" if saved else "off"
+    if active is None or active == saved:
+        return saved_label
+    active_label = "on" if active else "off"
+    return f"{saved_label} (restart pending; {active_label} now)"
+
+
 def format_config_status_summary(
     cfg: AppConfig,
     *,
@@ -1184,12 +1194,19 @@ def format_config_status_summary(
     yaml_mode: bool = False,
     telegram_token_present: bool = False,
     catchup_failing: Sequence[tuple[str, dt.datetime]] = (),
+    active_modules: ModulesConfig | None = None,
 ) -> str:
     """Render a secret-free status overview from any `AppConfig` (Zero-YAML or YAML mode)."""
     m = cfg.modules
     srv = next((s for s in cfg.servers if s.id == server_id), None)
     mode_label = "YAML config (read-only)" if yaml_mode else "Zero-YAML + /setup"
 
+    bot_watch_active = active_modules.bot_watch.enabled if active_modules is not None else None
+    offline_active = (
+        active_modules.bot_watch.offline_enabled if active_modules is not None else None
+    )
+    bot_added_active = active_modules.bot_added if active_modules is not None else None
+    channel_watch_active = active_modules.channel_watch if active_modules is not None else None
     safe_guild = escape_discord(_sanitize_label(guild_name))
     lines: list[str] = [
         f"**community-watcher setup — {safe_guild}** (`{server_id}`)",
@@ -1198,12 +1215,12 @@ def format_config_status_summary(
         "",
         "**Modules**",
         (
-            f"- `bot_watch`: {'on' if m.bot_watch.enabled else 'off'} "
-            f"(offline: {'on' if m.bot_watch.offline_enabled else 'off'}, "
+            f"- `bot_watch`: {_module_state(m.bot_watch.enabled, bot_watch_active)} "
+            f"(offline: {_module_state(m.bot_watch.offline_enabled, offline_active)}, "
             f"after: {m.bot_watch.offline_after_seconds // 60}m)"
         ),
-        f"- `bot_added`: {'on' if m.bot_added else 'off'}",
-        f"- `channel_watch`: {'on' if m.channel_watch else 'off'}",
+        f"- `bot_added`: {_module_state(m.bot_added, bot_added_active)}",
+        f"- `channel_watch`: {_module_state(m.channel_watch, channel_watch_active)}",
         "",
         "**Watched bots in this server**",
     ]

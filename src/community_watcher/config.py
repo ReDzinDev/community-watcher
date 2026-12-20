@@ -744,6 +744,28 @@ def _parse_alerts(raw: object, env: Mapping[str, str]) -> tuple[AlertDestination
     return tuple(destinations)
 
 
+def _yaml_line_column(text: str, position: int) -> tuple[int, int]:
+    """Convert a PyYAML character position to 1-based line/column using YAML line breaks."""
+    line = 1
+    column = 1
+    limit = min(max(position, 0), len(text))
+    i = 0
+    while i < limit:
+        ch = text[i]
+        if ch == "\r":
+            line += 1
+            column = 1
+            if i + 1 < limit and text[i + 1] == "\n":
+                i += 1
+        elif ch in "\n\x85\u2028\u2029":
+            line += 1
+            column = 1
+        elif not (i == 0 and ch == "\ufeff"):
+            column += 1
+        i += 1
+    return line, column
+
+
 def _parse_yaml_document(text: str) -> Mapping[object, object]:
     try:
         raw: object = yaml.safe_load(text)
@@ -756,9 +778,7 @@ def _parse_yaml_document(text: str) -> Mapping[object, object]:
         position = getattr(exc, "position", None)
         reason = getattr(exc, "reason", None)
         if isinstance(position, int) and isinstance(reason, str):
-            prefix = text[:position]
-            line = prefix.count("\n") + 1
-            column = position - prefix.rfind("\n")
+            line, column = _yaml_line_column(text, position)
             raise ConfigError(
                 f"config: invalid YAML at line {line}, column {column}: {reason}"
             ) from None

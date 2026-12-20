@@ -20,7 +20,6 @@ from discord import app_commands
 from community_watcher.alerts.model import Alert, AlertLink
 from community_watcher.config import (
     AppConfig,
-    BotWatchModuleConfig,
     ChannelWatchConfig,
     DiscordDmAlertConfig,
     ModulesConfig,
@@ -2275,6 +2274,7 @@ class _SetupGroup(app_commands.Group):
                 guild_name=guild.name,
                 watched_channel_count=ch_count,
                 catchup_failing=catchup_failing,
+                active_modules=self._client.current_config.modules,
             )
             owner_id = str(guild.owner_id) if guild.owner_id is not None else ""
             view = _SetupStatusView(self._client, guild_id=guild.id, owner_id=owner_id)
@@ -2340,24 +2340,6 @@ class _SetupGroup(app_commands.Group):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        current_modules = ctrl.current_config().modules
-        candidate = ModulesConfig(
-            bot_watch=BotWatchModuleConfig(
-                enabled=(bot_watch if bot_watch is not None else current_modules.bot_watch.enabled),
-                offline=(offline if offline is not None else current_modules.bot_watch.offline),
-                offline_after_seconds=(
-                    offline_after_minutes * 60
-                    if offline_after_minutes is not None
-                    else current_modules.bot_watch.offline_after_seconds
-                ),
-            ),
-            bot_added=bot_added if bot_added is not None else current_modules.bot_added,
-            channel_watch=(
-                channel_watch if channel_watch is not None else current_modules.channel_watch
-            ),
-        )
-        new_intents = build_intents(candidate).value & ~build_intents(current_modules).value
-        needs_restart = bool(new_intents & ~self._client.intents.value)
         summaries: list[str] = []
         new_cfg = ctrl.current_config()
         try:
@@ -2384,10 +2366,11 @@ class _SetupGroup(app_commands.Group):
             )
             return
         summary = " ".join(summaries)
+        needs_restart = bool(build_intents(new_cfg.modules).value & ~self._client.intents.value)
         if needs_restart:
             summary += (
-                "\nSaved. Restart the watcher to apply: a newly enabled module needs a gateway "
-                "intent this running client did not connect with, so it stays off until restart."
+                "\nSaved. Restart the watcher to apply: a saved module needs a gateway intent "
+                "this running client did not connect with, so it stays off until restart."
             )
         await interaction.response.defer(ephemeral=True, thinking=True)
         await self._client.apply_setup_change(

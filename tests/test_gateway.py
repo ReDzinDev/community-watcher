@@ -4080,11 +4080,19 @@ def test_setup_modules_defers_enabling_modules_until_restart_when_intents_missin
                 finally:
                     await restarted.close()
 
-                # A later unrelated hot reload keeps the pending module masked off too.
+                # /setup status marks saved-but-masked modules as restart pending.
+                status_inter = _Inter()
+                await grp.status.callback(grp, status_inter)
+                assert len(status_inter.response.messages) == 1
+                status_text = status_inter.response.messages[0]["content"]
+                assert "restart pending; off now" in status_text
+
+                # A later unrelated command still warns while the saved module is masked off.
                 allowed = _Inter()
                 await grp.modules.callback(grp, allowed, this_server=False)
                 assert allowed.response.deferred is True
                 assert len(allowed.followup.messages) == 1
+                assert "Restart the watcher" in allowed.followup.messages[0]["content"]
                 assert len(audit) == 2
                 assert len(reloaded) == 2
                 assert ctrl.current_config().servers == ()

@@ -419,6 +419,16 @@ def test_yaml_reader_errors_report_location() -> None:
     msg = str(exc_info.value)
     assert "invalid YAML at line 1" in msg
     assert "column " in msg
+    for bad in (
+        "a: 1\rb: \x00",
+        "a: 1\x85b: \x00",
+        "a: 1\u2028b: \x00",
+        "a: 1\u2029b: \x00",
+        "\ufeffa: 1\rb: \x00",
+    ):
+        with pytest.raises(ConfigError) as exc_info:
+            load_config_from_text(bad, env=_base_env())
+        assert "invalid YAML at line 2, column 4" in str(exc_info.value)
 
 
 def test_permission_denied_with_failed_directory_check_stays_config_error(
