@@ -411,3 +411,29 @@ def test_config_read_errors_name_the_cause(tmp_path: Path) -> None:
     with pytest.raises(ConfigError) as utf_exc:
         load_config(non_utf8, env=_base_env())
     assert "UTF-8" in str(utf_exc.value)
+
+
+def test_yaml_reader_errors_report_location() -> None:
+    with pytest.raises(ConfigError) as exc_info:
+        load_config_from_text("a: \x00\n", env=_base_env())
+    msg = str(exc_info.value)
+    assert "invalid YAML at line 1" in msg
+    assert "column " in msg
+
+
+def test_permission_denied_with_failed_directory_check_stays_config_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "config.yaml"
+
+    def _deny_read(self: Path, *_args: object, **_kwargs: object) -> str:
+        raise PermissionError("denied")
+
+    def _deny_is_dir(self: Path, *_args: object, **_kwargs: object) -> bool:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(Path, "read_text", _deny_read)
+    monkeypatch.setattr(Path, "is_dir", _deny_is_dir)
+    with pytest.raises(ConfigError) as exc_info:
+        load_config(path, env=_base_env())
+    assert "permission denied" in str(exc_info.value)

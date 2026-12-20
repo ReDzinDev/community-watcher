@@ -4003,7 +4003,7 @@ def test_apply_setup_change_reloads_latest_config_after_concurrent_write(tmp_pat
     asyncio.run(_run())
 
 
-def test_setup_modules_rejects_enabling_modules_that_need_missing_gateway_intents(
+def test_setup_modules_defers_enabling_modules_until_restart_when_intents_missing(
     tmp_path: Path,
 ) -> None:
     from community_watcher.setup_state import SetupController
@@ -4059,25 +4059,37 @@ def test_setup_modules_rejects_enabling_modules_that_need_missing_gateway_intent
             try:
                 assert client.intents.presences is False
                 grp = cast(Any, client.tree.get_command("setup"))
-                rejected = _Inter()
-                await grp.modules.callback(grp, rejected, offline=True)
-                assert len(rejected.response.messages) == 1
-                message = rejected.response.messages[0]["content"]
-                assert "restart" in message
-                assert "not changed" in message
-                assert rejected.response.messages[0]["ephemeral"] is True
-                assert rejected.response.deferred is False
-                assert ctrl.current_config().modules.bot_watch.offline is False
-                assert reloaded == []
-                assert audit == []
+                saved = _Inter()
+                await grp.modules.callback(grp, saved, offline=True)
+                assert saved.response.deferred is True
+                assert len(saved.followup.messages) == 1
+                message = saved.followup.messages[0]["content"]
+                assert "Restart the watcher" in message
+                assert "stays off until restart" in message
+                assert saved.followup.messages[0]["ephemeral"] is True
+                # Saved for the next start; the running client stays masked until restart.
+                assert ctrl.current_config().modules.bot_watch.offline is True
+                assert client.current_config.modules.bot_watch.offline is False
+                assert reloaded[-1].modules.bot_watch.offline is False
+                assert len(audit) == 1
 
+                restarted = DiscordPyClient(config=ctrl.current_config(), setup_controller=ctrl)
+                try:
+                    assert restarted.intents.presences is True
+                    assert restarted.current_config.modules.bot_watch.offline is True
+                finally:
+                    await restarted.close()
+
+                # A later unrelated hot reload keeps the pending module masked off too.
                 allowed = _Inter()
                 await grp.modules.callback(grp, allowed, this_server=False)
                 assert allowed.response.deferred is True
                 assert len(allowed.followup.messages) == 1
-                assert len(audit) == 1
-                assert len(reloaded) == 1
+                assert len(audit) == 2
+                assert len(reloaded) == 2
                 assert ctrl.current_config().servers == ()
+                assert reloaded[-1].modules.bot_watch.offline is False
+                assert client.current_config.modules.bot_watch.offline is False
             finally:
                 await client.close()
 

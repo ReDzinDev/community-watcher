@@ -753,6 +753,15 @@ def _parse_yaml_document(text: str) -> Mapping[object, object]:
         problem = f": {exc.problem}" if exc.problem else ""
         raise ConfigError(f"config: invalid YAML{where}{problem}") from None
     except yaml.YAMLError as exc:
+        position = getattr(exc, "position", None)
+        reason = getattr(exc, "reason", None)
+        if isinstance(position, int) and isinstance(reason, str):
+            prefix = text[:position]
+            line = prefix.count("\n") + 1
+            column = position - prefix.rfind("\n")
+            raise ConfigError(
+                f"config: invalid YAML at line {line}, column {column}: {reason}"
+            ) from None
         raise ConfigError(f"config: invalid YAML ({type(exc).__name__})") from None
     if not isinstance(raw, Mapping):
         raise ConfigError("config: root document must be a YAML mapping")
@@ -767,7 +776,11 @@ def _read_config_text(path: Path) -> str:
     except IsADirectoryError:
         raise ConfigError(f"config: path is a directory, not a file: {path}") from None
     except PermissionError:
-        if path.is_dir():
+        try:
+            is_dir = path.is_dir()
+        except OSError:
+            is_dir = False
+        if is_dir:
             raise ConfigError(f"config: path is a directory, not a file: {path}") from None
         raise ConfigError(f"config: permission denied reading {path}") from None
     except UnicodeDecodeError:
