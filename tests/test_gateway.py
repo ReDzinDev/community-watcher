@@ -116,7 +116,6 @@ def _make_config(
             bot_added=bot_added,
             channel_watch=channel_watch,
         ),
-        custom_bots={},
         servers=(
             ServerConfig(
                 id=SERVER_ID,
@@ -1416,7 +1415,6 @@ def test_end_to_end_runtime_to_delivery_links_escaping_and_mentions(tmp_path: Pa
                     bot_added=True,
                     channel_watch=True,
                 ),
-                custom_bots={},
                 servers=(
                     ServerConfig(
                         id=SERVER_ID,
@@ -1591,7 +1589,6 @@ def test_hot_reload_runtime_and_delivery_updates_config_and_prunes_removed_incid
                 bot_added=True,
                 channel_watch=False,
             ),
-            custom_bots={},
             servers=(
                 ServerConfig(
                     id=SERVER_ID,
@@ -1641,7 +1638,6 @@ def test_hot_reload_runtime_and_delivery_updates_config_and_prunes_removed_incid
                         bot_added=True,
                         channel_watch=False,
                     ),
-                    custom_bots={},
                     servers=(
                         ServerConfig(
                             id=SERVER_ID,
@@ -3200,7 +3196,7 @@ def test_setup_status_view_and_autocomplete_enforce_live_owner_and_trust(
             client.operator_ids = frozenset({OPERATOR_ID})
             try:
                 view_cls = cast(Any, gw_mod)._SetupStatusView
-                view = view_cls(client, guild_id=int(SERVER_ID), owner_id=OPERATOR_ID)
+                view = view_cls(client, guild_id=int(SERVER_ID))
                 stranger_id = 555555555555555555
 
                 # 1. Ownership transferred away: captured old owner must be rejected!
@@ -3499,7 +3495,6 @@ def test_high_incidents_precede_medium_status_fetches_and_status_pages_are_cache
                 bot_added=False,
                 channel_watch=False,
             ),
-            custom_bots={},
             servers=(
                 ServerConfig(id=srv1_id, bots=(bot_with_status,), channels=ChannelWatchConfig()),
                 ServerConfig(id=srv2_id, bots=(bot_with_status,), channels=ChannelWatchConfig()),

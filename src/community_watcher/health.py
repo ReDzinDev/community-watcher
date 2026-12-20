@@ -8,7 +8,6 @@ import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import cast
-from urllib.parse import urlparse
 
 import aiohttp
 
@@ -24,31 +23,12 @@ from community_watcher.config import (
 )
 from community_watcher.delivery.base import HTTP_TIMEOUT_SECONDS, MAX_RESPONSE_BYTES, read_capped
 from community_watcher.store import Store, StoreError, format_utc, parse_utc
+from community_watcher.validation import is_valid_https_url
 
 logger = logging.getLogger(__name__)
 
 EX_CONFIG = 78
 FATAL_COOLDOWN = dt.timedelta(hours=24)
-
-
-def _is_valid_https_url(url: str) -> bool:
-    if not url or any(
-        ch.isspace() or ch == "\ufeff" or ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in url
-    ):
-        return False
-    try:
-        parsed = urlparse(url)
-        port = parsed.port
-    except ValueError:
-        return False
-    return (
-        parsed.scheme == "https"
-        and bool(parsed.hostname)
-        and "\\" not in parsed.netloc
-        and parsed.username is None
-        and parsed.password is None
-        and (port is None or (1 <= port <= 65535))
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,7 +77,7 @@ class HeartbeatPinger:
             self._endpoint: str | None = endpoint_override
         elif heartbeat_url is not None:
             url = heartbeat_url.get_secret_value()
-            if not _is_valid_https_url(url):
+            if not is_valid_https_url(url):
                 raise ValueError("heartbeat URL must be a valid https:// URL")
             self._endpoint = url
         else:
@@ -164,8 +144,6 @@ def handle_fatal_error(
                 return False, EX_CONFIG
 
         store.set_meta(meta_key, ts)
-        store.set_meta("last_fatal_reason", reason)
-        store.set_meta("last_fatal_at", ts)
         enqueue_alert(alert)
 
     logger.error("fatal_alert_queued reason=%s exit_code=%d", reason, EX_CONFIG)
@@ -179,13 +157,7 @@ def collect_static_startup_warnings(
     warnings: list[StartupWarning] = []
     if not config.alerts:
         warnings.append(
-            StartupWarning(
-                code="no_alert_destinations",
-                message=(
-                    "No alert destinations are configured; alerts will be discarded and the "
-                    "heartbeat will not ping until one is added."
-                ),
-            )
+            StartupWarning("no_alert_destinations", "No alert destinations configured.")
         )
     if config.alerts and all(
         isinstance(dest, (DiscordWebhookAlertConfig, DiscordDmAlertConfig))
@@ -207,11 +179,8 @@ def collect_static_startup_warnings(
             missing = "TELEGRAM_CHAT_ID" if token_set else "TELEGRAM_BOT_TOKEN"
             warnings.append(
                 StartupWarning(
-                    code="telegram_half_configured",
-                    message=(
-                        f"Telegram is not active: {missing} is not set "
-                        "(set it or configure Telegram via /setup alerts)."
-                    ),
+                    "telegram_half_configured",
+                    f"Telegram is not active: {missing} is not set (set it or use /setup alerts).",
                 )
             )
     return tuple(warnings)

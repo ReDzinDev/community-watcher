@@ -10,9 +10,10 @@ from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
 from typing import cast
-from urllib.parse import urlparse
 
 import yaml
+
+from community_watcher.validation import is_valid_https_url
 
 SNOWFLAKE_RE = re.compile(r"^[0-9]{15,21}\Z")
 KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]*\Z")
@@ -48,18 +49,10 @@ class BotPreset:
 
 
 def _validate_https_url(value: object, field: str, key: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise PresetError(f"preset {key!r}: {field} must be a non-empty https URL")
-    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value):
-        raise PresetError(f"preset {key!r}: {field} must not contain whitespace or control chars")
-    parsed = urlparse(value)
-    if (
-        parsed.scheme != "https"
-        or not parsed.hostname
-        or parsed.username is not None
-        or parsed.password is not None
-    ):
-        raise PresetError(f"preset {key!r}: {field} must use https:// with a host and no userinfo")
+    if not isinstance(value, str) or not value or not is_valid_https_url(value):
+        raise PresetError(
+            f"preset {key!r}: {field} must be a valid https:// URL with a host and no userinfo"
+        )
     return value
 
 
@@ -185,22 +178,9 @@ def load_presets() -> dict[str, BotPreset]:
     return dict(_cached_bundled_presets())
 
 
-def get_preset(key: str) -> BotPreset | None:
-    """Look up a bundled preset by its key."""
-    return _cached_bundled_presets().get(key)
-
-
 def preset_by_user_id(user_id: str) -> BotPreset | None:
     """Look up a bundled preset by its Discord bot user ID."""
     for preset in _cached_bundled_presets().values():
         if preset.user_id == user_id:
-            return preset
-    return None
-
-
-def preset_by_application_id(application_id: str) -> BotPreset | None:
-    """Look up a bundled preset by its Discord application ID."""
-    for preset in _cached_bundled_presets().values():
-        if preset.effective_application_id == application_id:
             return preset
     return None

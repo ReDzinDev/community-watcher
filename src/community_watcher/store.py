@@ -345,12 +345,6 @@ class Store:
             except ValueError as exc:
                 raise StoreError("meta.schema_version is not a valid integer") from exc
 
-    def journal_mode(self) -> str:
-        with self._lock:
-            self._ensure_open()
-            row = self._conn.execute("PRAGMA journal_mode").fetchone()
-            return str(row[0]) if row is not None else ""
-
     def list_tables(self) -> set[str]:
         with self._lock:
             self._ensure_open()
@@ -399,10 +393,6 @@ class Store:
                 for r in rows
                 if str(r["key"]).startswith(prefix)
             }
-
-    def delete_guild_setup(self, server_id: str) -> None:
-        with self.transaction() as conn:
-            conn.execute("DELETE FROM meta WHERE key = ?", (f"setup:guild:{server_id}",))
 
     # --- Incidents ---
 
@@ -585,23 +575,6 @@ class Store:
             ).fetchone()
             return row is not None
 
-    def get_usual_senders(self, channel_id: str, *, now: dt.datetime | None = None) -> set[str]:
-        with self._lock:
-            self._ensure_open()
-            if now is None:
-                rows = self._conn.execute(
-                    "SELECT sender_key FROM usual_senders WHERE channel_id = ?",
-                    (channel_id,),
-                ).fetchall()
-            else:
-                cutoff = format_utc(now - USUAL_SENDER_RETENTION)
-                rows = self._conn.execute(
-                    "SELECT sender_key FROM usual_senders "
-                    "WHERE channel_id = ? AND last_post_at > ?",
-                    (channel_id, cutoff),
-                ).fetchall()
-            return {str(r["sender_key"]) for r in rows}
-
     # --- Audit cursor ---
 
     def get_audit_cursor(self, server_id: str) -> str | None:
@@ -665,26 +638,6 @@ class Store:
             if cur.lastrowid is None:
                 raise StoreError("SQLite INSERT into outbox did not return a row ID")
             return int(cur.lastrowid)
-
-    def list_outbox(self, destination: str) -> list[OutboxRow]:
-        with self._lock:
-            self._ensure_open()
-            rows = self._conn.execute(
-                "SELECT id, destination, payload_json, created_at, next_attempt_at, attempts "
-                "FROM outbox WHERE destination = ? ORDER BY id ASC",
-                (destination,),
-            ).fetchall()
-            return [
-                OutboxRow(
-                    id=int(r["id"]),
-                    destination=str(r["destination"]),
-                    payload_json=str(r["payload_json"]),
-                    created_at=parse_utc(str(r["created_at"])),
-                    next_attempt_at=parse_utc(str(r["next_attempt_at"])),
-                    attempts=int(r["attempts"]),
-                )
-                for r in rows
-            ]
 
     def peek_oldest_outbox(self, destination: str) -> OutboxRow | None:
         with self._lock:

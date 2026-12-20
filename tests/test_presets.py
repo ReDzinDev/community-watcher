@@ -13,10 +13,8 @@ import yaml
 from community_watcher.presets import (
     SNOWFLAKE_RE,
     PresetError,
-    get_preset,
     load_presets,
     load_presets_from_path,
-    preset_by_application_id,
     preset_by_user_id,
 )
 
@@ -63,22 +61,21 @@ def test_every_preset_has_valid_id_sources_and_check_date() -> None:
 
 
 def test_dyno_and_dyno_premium_use_bot_user_ids_not_application_ids() -> None:
-    dyno = get_preset("dyno")
-    assert dyno is not None
+    presets = load_presets()
+    dyno = presets["dyno"]
     assert dyno.user_id == "155149108183695360"
     assert dyno.application_id == "161660517914509312"
     assert dyno.user_id != dyno.application_id
     assert dyno.effective_application_id == "161660517914509312"
 
-    dyno_premium = get_preset("dyno-premium")
-    assert dyno_premium is not None
+    dyno_premium = presets["dyno-premium"]
     assert dyno_premium.user_id == "168274283414421504"
     assert dyno_premium.application_id == "168274214858653696"
     assert dyno_premium.user_id != dyno_premium.application_id
     assert dyno_premium.effective_application_id == "168274214858653696"
 
 
-def test_lookup_by_user_id_and_application_id() -> None:
+def test_lookup_by_user_id() -> None:
     wick = preset_by_user_id("536991182035746816")
     assert wick is not None
     assert wick.key == "wick"
@@ -87,12 +84,7 @@ def test_lookup_by_user_id_and_application_id() -> None:
     assert wick_prem is not None
     assert wick_prem.key == "wick-premium"
 
-    dyno_by_app = preset_by_application_id("161660517914509312")
-    assert dyno_by_app is not None
-    assert dyno_by_app.key == "dyno"
-
     assert preset_by_user_id("161660517914509312") is None
-    assert get_preset("does-not-exist") is None
 
 
 def test_empty_source_urls_fails_loader(tmp_path: Path) -> None:

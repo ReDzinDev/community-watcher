@@ -47,6 +47,10 @@ from community_watcher.store import Store
 UTC = dt.UTC
 
 
+def _dest_failing(mgr: DeliveryManager, name: str) -> bool:
+    return bool(cast(Any, mgr)._states[name].failing)
+
+
 async def _start_server(app: web.Application) -> tuple[web.AppRunner, str]:
     runner = web.AppRunner(app)
     await runner.setup()
@@ -257,7 +261,7 @@ def test_telegram_parse_entities_retries_at_most_once_and_rejects_zero_migration
                 s2 = TelegramSender(tg_cfg, api_base=f"{base}/zero")
                 out2 = await s2.send('{"html":"x","plain":"x"}', session=session)
                 assert isinstance(out2, Refused)
-                assert s2.current_chat_id == "-100111"
+                assert cast(Any, s2)._chat_id == "-100111"
         finally:
             await runner.cleanup()
 
@@ -401,7 +405,7 @@ def test_refusal_50007_partial_retry_and_recovery(tmp_path: Path, caplog: Any) -
                     assert any("Can't deliver to ops-webhook" in t for t in slack_texts)
                     assert any("Can't deliver to ops-dm" in t for t in slack_texts)
                     assert not any("ops-dm is delivering again" in t for t in slack_texts)
-                    assert mgr.is_destination_failing("ops-dm") is True
+                    assert _dest_failing(mgr, "ops-dm") is True
 
                     # 2. Both recover cleanly -> "is delivering again" posted once each!
                     wh_status = 204
@@ -568,7 +572,7 @@ def test_15m_stall_backoff_schedule_and_worker_exception_resilience(tmp_path: Pa
                 try:
                     await asyncio.sleep(0.25)
                     assert any("Can't deliver to down-wh" in t for t in slack_texts)
-                    assert mgr.is_destination_failing("down-wh") is True
+                    assert _dest_failing(mgr, "down-wh") is True
                     row = store.peek_oldest_outbox("down-wh")
                     assert row is not None
                     assert row.id == row_id
@@ -820,13 +824,13 @@ def test_outbox_worker_survives_sqlite_error_and_marks_destination_failing(
             await mgr.start()
             try:
                 await asyncio.sleep(0.05)
-                assert mgr.is_destination_failing("slack") is True
+                assert _dest_failing(mgr, "slack") is True
                 assert mgr.all_destinations_failing() is True
                 # Worker survived the SQLite error; waking it delivers queued alerts & recovers.
                 mgr.enqueue(Alert(severity=Severity.HIGH, title="AfterDbErr", lines=("ok",)))
                 await mgr.wait_until_drained(timeout=2.0)
                 assert len(delivered) == 1
-                assert mgr.is_destination_failing("slack") is False
+                assert _dest_failing(mgr, "slack") is False
             finally:
                 await mgr.stop()
 
@@ -884,8 +888,8 @@ def test_hot_reload_disabled_destination_enqueues_notice_once(tmp_path: Path) ->
                     senders={"slack": _RecordingSender(), "disabled": _DisabledSender()},
                 )
                 await mgr.wait_until_drained(timeout=2.0)
-                assert mgr.is_destination_failing("disabled") is True
-                assert store.list_outbox("disabled") == []
+                assert _dest_failing(mgr, "disabled") is True
+                assert store.peek_oldest_outbox("disabled") is None
                 assert len(delivered) == 1
                 assert "Telegram destination not started" in delivered[0]
                 assert "disabled" in delivered[0]
@@ -926,8 +930,13 @@ def test_test_alert_batch_counts_only_destinations_actually_enqueued(tmp_path: P
         count, dest_count = cli.enqueue_test_alert_batch(mgr, samples)
         assert count == len(samples)
         assert dest_count == 1
-        assert len(store.list_outbox("slack")) == len(samples)
-        assert store.list_outbox("disabled") == []
+        slack_rows = (
+            cast(Any, store)
+            ._conn.execute("SELECT COUNT(*) FROM outbox WHERE destination = 'slack'")
+            .fetchone()
+        )
+        assert slack_rows is not None and slack_rows[0] == len(samples)
+        assert store.peek_oldest_outbox("disabled") is None
 
 
 def test_old_worker_outcome_cannot_mark_replacement_destination_failing(tmp_path: Path) -> None:
@@ -1009,7 +1018,7 @@ def test_old_worker_outcome_cannot_mark_replacement_destination_failing(tmp_path
                 await reload_task
                 await mgr.wait_until_drained(timeout=2.0)
                 assert old_calls == 1
-                assert mgr.is_destination_failing("slack") is False
+                assert _dest_failing(mgr, "slack") is False
                 assert not any("Can't deliver to slack" in p for p in other_payloads)
             finally:
                 await mgr.stop()
