@@ -453,6 +453,8 @@ class WatcherRuntime:
         self._catchup_entry_failures: dict[str, tuple[str, int]] = {}
         self._live_watcher_removed_gen: dict[str, int] = {}
         self._live_bot_removed_gen: dict[tuple[str, str], int] = {}
+        self._live_removal_intents: dict[str, int] = {}
+        self._gateway_epoch = 0
         self._poll_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._poll_wake = asyncio.Event()
@@ -468,6 +470,11 @@ class WatcherRuntime:
     def set_backend(self, backend: DiscordBackend) -> None:
         """Swap the underlying Discord backend (e.g. after a fresh client retry)."""
         self._backend = backend
+        self._gateway_epoch += 1
+
+    def note_gateway_state_change(self) -> None:
+        """Invalidate in-flight poll observations after a gateway availability/backend change."""
+        self._gateway_epoch += 1
 
     def update_config(self, new_config: AppConfig) -> None:
         """Hot-reload monitoring config without dropping active incidents for kept targets."""
@@ -654,16 +661,17 @@ class WatcherRuntime:
         if entry_id in self._seen_audit_ids:
             return False
         self._seen_audit_ids[entry_id] = None
-        if len(self._seen_audit_ids) > SEEN_AUDIT_IDS_MAX:
+        excess = len(self._seen_audit_ids) - SEEN_AUDIT_IDS_MAX
+        if excess > 0:
             inflight: set[int] = set()
             for ids in self._inflight_audit_ids.values():
                 inflight.update(ids)
-            for old_id in self._seen_audit_ids:
-                if old_id == entry_id:
+            for old_id in list(self._seen_audit_ids):
+                if excess <= 0 or old_id == entry_id:
                     break
                 if int(old_id) not in inflight:
                     del self._seen_audit_ids[old_id]
-                    break
+                    excess -= 1
         return True
 
     def _is_incident_monitored(self, kind: IncidentKind, server_id: str, target_id: str) -> bool:
@@ -823,13 +831,13 @@ class WatcherRuntime:
         needs_discord, bot_keys = self._tracker.pending_quote_targets(observation, now=now)
         if not needs_discord:
             return None, {}
-        discord_status = await self._fetch_status_quote(DISCORD_STATUS_URL)
-        status_cache: dict[str, str | None] = {}
+        urls = [DISCORD_STATUS_URL]
         for server_id, bot_id in bot_keys:
             bot = self._bot_config(server_id, bot_id)
-            if bot is not None and bot.status_page and bot.status_page not in status_cache:
-                status_cache[bot.status_page] = await self._fetch_status_quote(bot.status_page)
-        return discord_status, status_cache
+            if bot is not None and bot.status_page and bot.status_page not in urls:
+                urls.append(bot.status_page)
+        quotes = await asyncio.gather(*(self._fetch_status_quote(url) for url in urls))
+        return quotes[0], dict(zip(urls[1:], quotes[1:], strict=True))
 
     def _emit_incident_posts(
         self,
@@ -1273,6 +1281,15 @@ class WatcherRuntime:
         inflight = self._inflight_audit_ids.setdefault(server_id, set())
         inflight.add(eid)
         completed = False
+        if (
+            entry.action in _REMOVAL_ACTIONS
+            and self._config.modules.bot_watch.enabled
+            and (
+                entry.action == "integration_delete"
+                or _match_watched_bot_for_audit(entry, srv.bots) is not None
+            )
+        ):
+            self._live_removal_intents[server_id] = self._live_removal_intents.get(server_id, 0) + 1
         try:
             if enrich is not None:
                 entry = await enrich(entry)
@@ -1586,6 +1603,7 @@ class WatcherRuntime:
         if not self._config_is_current(generation):
             return None
         wr_gen_start = self._live_watcher_removed_gen.get(srv.id, 0)
+        removal_intent_start = self._live_removal_intents.get(srv.id, 0)
         bot_gen_start = {
             bot.user_id: self._live_bot_removed_gen.get((srv.id, bot.user_id), 0)
             for bot in srv.bots
@@ -1821,6 +1839,12 @@ class WatcherRuntime:
             self._readable_channel_ids.pop(srv.id, None)
             return ServerPollObservation(server_id=srv.id, watcher_removed=True)
 
+        if self._live_removal_intents.get(srv.id, 0) != removal_intent_start:
+            # A live removal started mid-poll; leave all watched bot states untouched this poll.
+            bots_online = []
+            bots_offline = []
+            bots_removed = []
+            removal_details = []
         stale_removed_bots = {
             uid
             for uid, start_gen in bot_gen_start.items()
@@ -1845,10 +1869,11 @@ class WatcherRuntime:
     async def run_poll(self) -> list[IncidentPost]:
         """Run one full poll across configured servers, emit alerts, and purge expired rows."""
         generation = self._config_generation
+        gateway_epoch = self._gateway_epoch
         utc_now = self._utc_clock()
         servers = self._config.servers
         server_obs: list[ServerPollObservation] = []
-        observed_gens: list[tuple[str, int, dict[str, int]]] = []
+        observed_gens: list[tuple[str, int, int, dict[str, int]]] = []
         for srv in servers:
             if not self._config_is_current(generation):
                 logger.info("poll_aborted reason=config_changed")
@@ -1862,6 +1887,7 @@ class WatcherRuntime:
                 (
                     srv.id,
                     self._live_watcher_removed_gen.get(srv.id, 0),
+                    self._live_removal_intents.get(srv.id, 0),
                     {
                         bot.user_id: self._live_bot_removed_gen.get((srv.id, bot.user_id), 0)
                         for bot in srv.bots
@@ -1878,10 +1904,18 @@ class WatcherRuntime:
         if not self._config_is_current(generation):
             logger.info("poll_aborted reason=config_changed")
             return []
-        for sid, wr_gen, bot_gens in observed_gens:
-            if self._live_watcher_removed_gen.get(sid, 0) != wr_gen or any(
-                self._live_bot_removed_gen.get((sid, bid), 0) != gen
-                for bid, gen in bot_gens.items()
+        if self._gateway_epoch != gateway_epoch:
+            logger.info("poll_aborted reason=gateway_state_changed")
+            self.trigger_poll()
+            return []
+        for sid, wr_gen, removal_gen, bot_gens in observed_gens:
+            if (
+                self._live_watcher_removed_gen.get(sid, 0) != wr_gen
+                or self._live_removal_intents.get(sid, 0) != removal_gen
+                or any(
+                    self._live_bot_removed_gen.get((sid, bid), 0) != gen
+                    for bid, gen in bot_gens.items()
+                )
             ):
                 logger.info("poll_aborted reason=live_removal")
                 self.trigger_poll()
@@ -1903,6 +1937,13 @@ class WatcherRuntime:
         if self._on_poll_complete is not None:
             await self._on_poll_complete()
         return posts
+
+
+def _note_gateway_state_change(runtime: WatcherRuntime | None) -> None:
+    if runtime is not None:
+        note = getattr(runtime, "note_gateway_state_change", None)
+        if callable(note):
+            note()
 
 
 def _map_channel_kind(channel: discord.abc.GuildChannel) -> ChannelKind:
@@ -3305,6 +3346,7 @@ class DiscordPyClient(discord.Client):
 
     async def on_ready(self) -> None:
         self._gateway_connected = True
+        _note_gateway_state_change(self.runtime)
         logger.info("gateway_ready user_id=%s guilds=%d", self.watcher_user_id, len(self.guilds))
         if self._setup_controller is not None and (
             not self.operator_ids or self._operator_team_refresh_due()
@@ -3394,6 +3436,7 @@ class DiscordPyClient(discord.Client):
     async def on_resumed(self) -> None:
         self._gateway_connected = True
         logger.info("gateway_resumed user_id=%s", self.watcher_user_id)
+        _note_gateway_state_change(self.runtime)
         if self.runtime is not None:
             self.runtime.mark_catchup_pending()
             for srv in self._config.servers:
@@ -3405,16 +3448,20 @@ class DiscordPyClient(discord.Client):
         if self.runtime is not None:
             self.runtime.clear_readable_channels()
             self.runtime.mark_catchup_pending()
+        _note_gateway_state_change(self.runtime)
         logger.warning("gateway_disconnected")
 
     async def on_guild_unavailable(self, guild: discord.Guild) -> None:
         if self.runtime is not None:
             self.runtime.clear_readable_channels(str(guild.id))
             self.runtime.mark_catchup_pending((str(guild.id),))
+        _note_gateway_state_change(self.runtime)
 
     async def on_guild_available(self, guild: discord.Guild) -> None:
         if self.runtime is not None:
             self.runtime.mark_catchup_pending((str(guild.id),))
+        _note_gateway_state_change(self.runtime)
+        if self.runtime is not None:
             await self.runtime.handle_guild_available(str(guild.id))
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:

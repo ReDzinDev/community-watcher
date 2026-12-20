@@ -914,9 +914,12 @@ class IncidentTracker:
                 continue
             policy = timing_for_kind(kind, offline_after_seconds=self._offline_after_seconds)
             open_keys: set[IncidentKey] = set()
-            for key in bucket.items:
+            for key, bucket_rec in bucket.items.items():
                 srv = obs_by_server.get(key.server_id)
                 if srv is None or srv.watcher_removed:
+                    continue
+                rec = self._active.get(key, bucket_rec)
+                if rec.state is IncidentState.PENDING:
                     continue
                 if kind is IncidentKind.CANT_CHECK_SERVER:
                     if srv.cant_check_reason is not None:
@@ -927,13 +930,20 @@ class IncidentTracker:
                 removed = set(srv.bots_removed)
                 offline = set(srv.bots_offline) - removed
                 online = set(srv.bots_online) - removed - offline
-                if key.target_id not in online and key.target_id not in removed:
+                if key.target_id in offline:
+                    open_keys.add(key)
+                elif key.target_id in online or key.target_id in removed:
+                    continue
+                elif rec.state is IncidentState.OPEN:
                     open_keys.add(key)
             new_opens = False
             for key, rec in self._active.items():
                 if key.kind is not kind or rec.state is not IncidentState.PENDING:
                     continue
-                if now - rec.first_seen < policy.open_after:
+                first_seen = rec.first_seen
+                if rec.absent_since is not None and now - rec.absent_since >= policy.forget_after:
+                    first_seen = now
+                if now - first_seen < policy.open_after:
                     continue
                 srv = obs_by_server.get(key.server_id)
                 if srv is None or srv.watcher_removed:
