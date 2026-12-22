@@ -139,6 +139,13 @@ class FirstReadOutcome:
     findings: tuple[UnusualSenderFinding, ...]
 
 
+FindingsCommit = Callable[[tuple[UnusualSenderFinding, ...]], None]
+PrepareFindings = Callable[
+    [tuple[UnusualSenderFinding, ...]],
+    Awaitable[FindingsCommit],
+]
+
+
 def resolve_sender(msg: ChannelMessage, *, watcher_user_id: str) -> ResolvedSender | None:
     """Compute the sender key for a message, or None if ignored per spec section 3."""
     if msg.author_id == watcher_user_id and msg.webhook_id is None:
@@ -352,6 +359,7 @@ class ChannelWatcher:
             (lambda: watcher_user_id) if isinstance(watcher_user_id, str) else watcher_user_id
         )
         self._locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+        self._needs_sweep: set[str] = set()
 
     def _current_watcher_user_id(self) -> str:
         return self._watcher_user_id_fn()
@@ -386,6 +394,7 @@ class ChannelWatcher:
         messages_newest_first: Sequence[ChannelMessage],
         *,
         now: dt.datetime,
+        commit_findings: FindingsCommit | None = None,
     ) -> FirstReadOutcome:
         """Execute first-read learning (>24h) and checking (last 24h, oldest first) atomically."""
         for msg in messages_newest_first:
@@ -466,6 +475,9 @@ class ChannelWatcher:
                     )
                 self._store.upsert_usual_sender(channel.channel_id, sender.key, msg.created_at)
 
+            if commit_findings is not None and findings:
+                commit_findings(tuple(findings))
+
         return FirstReadOutcome(failed_empty_read=False, findings=tuple(findings))
 
     def process_new_messages(
@@ -474,6 +486,7 @@ class ChannelWatcher:
         messages: Sequence[ChannelMessage],
         *,
         now: dt.datetime,
+        commit_findings: FindingsCommit | None = None,
     ) -> tuple[UnusualSenderFinding, ...]:
         """Check messages strictly after the stored watermark; never learn silently."""
         for msg in messages:
@@ -537,7 +550,102 @@ class ChannelWatcher:
                 unwatched_since=None,
             )
 
+            if commit_findings is not None and findings:
+                commit_findings(tuple(findings))
+
         return tuple(findings)
+
+    def _preview_first_read_candidates(
+        self,
+        channel: ChannelSnapshot,
+        messages_newest_first: Sequence[ChannelMessage],
+        *,
+        now: dt.datetime,
+    ) -> tuple[UnusualSenderFinding, ...]:
+        """Read-only preview of first-read findings, used to pre-resolve member lookups."""
+        if not messages_newest_first:
+            return ()
+        for msg in messages_newest_first:
+            if msg.channel_id != channel.channel_id:
+                raise ValueError(
+                    f"message {msg.message_id} belongs to channel {msg.channel_id}, "
+                    f"expected {channel.channel_id}"
+                )
+
+        selected = _select_first_read_window(messages_newest_first, now=now)
+        check_cutoff = now - FIRST_READ_CHECK_WINDOW
+        to_learn = [m for m in selected if m.created_at < check_cutoff]
+        to_check = sorted(
+            (m for m in selected if m.created_at >= check_cutoff),
+            key=lambda m: int(m.message_id),
+        )
+        watcher_uid = self._current_watcher_user_id()
+        learned_keys = {
+            sender.key
+            for msg in to_learn
+            if (sender := resolve_sender(msg, watcher_user_id=watcher_uid)) is not None
+        }
+        candidates: list[UnusualSenderFinding] = []
+        seen_keys: set[str] = set()
+        for msg in to_check:
+            sender = resolve_sender(msg, watcher_user_id=watcher_uid)
+            if sender is None:
+                continue
+            if sender.key in learned_keys or sender.key in seen_keys:
+                continue
+            seen_keys.add(sender.key)
+            if self._store.is_usual_sender(channel.channel_id, sender.key, now=now):
+                continue
+            candidates.append(
+                UnusualSenderFinding(message=msg, sender=sender, found_on_first_read=True)
+            )
+        return tuple(candidates)
+
+    def _preview_new_messages_candidates(
+        self,
+        channel_id: str,
+        messages: Sequence[ChannelMessage],
+        *,
+        now: dt.datetime,
+    ) -> tuple[UnusualSenderFinding, ...]:
+        """Read-only preview of sweep/live findings, used to pre-resolve member lookups."""
+        for msg in messages:
+            if msg.channel_id != channel_id:
+                raise ValueError(
+                    f"message {msg.message_id} belongs to channel {msg.channel_id}, "
+                    f"expected {channel_id}"
+                )
+        row = self._store.get_channel(channel_id)
+        if row is None or row.unwatched_since is not None:
+            return ()
+        current_wm = int(row.watermark)
+        by_id: dict[int, ChannelMessage] = {}
+        for msg in messages:
+            mid = int(msg.message_id)
+            if mid > current_wm:
+                by_id[mid] = msg
+        if not by_id:
+            return ()
+        ordered = [by_id[mid] for mid in sorted(by_id)]
+        watcher_uid = self._current_watcher_user_id()
+        alerted_in_batch: set[str] = set()
+        candidates: list[UnusualSenderFinding] = []
+        for msg in ordered:
+            sender = resolve_sender(msg, watcher_user_id=watcher_uid)
+            if sender is None:
+                continue
+            if sender.key not in alerted_in_batch and not self._store.is_usual_sender(
+                channel_id, sender.key, now=now
+            ):
+                candidates.append(
+                    UnusualSenderFinding(
+                        message=msg,
+                        sender=sender,
+                        found_on_first_read=False,
+                    )
+                )
+                alerted_in_batch.add(sender.key)
+        return tuple(candidates)
 
     async def handle_first_read(
         self,
@@ -545,13 +653,20 @@ class ChannelWatcher:
         fetch_history: Callable[[], Awaitable[Sequence[ChannelMessage]]],
         *,
         now: dt.datetime,
+        prepare_alerts: PrepareFindings | None = None,
     ) -> FirstReadOutcome:
         """Locked async entry point for initial channel learning/check."""
         async with self.lock_for(channel.channel_id):
             if self._store.get_channel(channel.channel_id) is not None:
                 return FirstReadOutcome(failed_empty_read=False, findings=())
+            # Left from before the row was purged. Without a row, live moves nothing anyway.
+            self._needs_sweep.discard(channel.channel_id)
             history = await fetch_history()
-            return self.process_first_read(channel, history, now=now)
+            commit: FindingsCommit | None = None
+            if prepare_alerts is not None:
+                candidates = self._preview_first_read_candidates(channel, history, now=now)
+                commit = await prepare_alerts(candidates)
+            return self.process_first_read(channel, history, now=now, commit_findings=commit)
 
     async def handle_sweep(
         self,
@@ -559,21 +674,49 @@ class ChannelWatcher:
         fetch_after: Callable[[str], Awaitable[Sequence[ChannelMessage]]],
         *,
         now: dt.datetime,
+        prepare_alerts: PrepareFindings | None = None,
     ) -> tuple[UnusualSenderFinding, ...]:
         """Locked async entry point for per-poll channel sweeps after watermark."""
         async with self.lock_for(channel.channel_id):
-            row = self._store.get_channel(channel.channel_id)
-            if row is None or row.unwatched_since is not None:
-                return ()
-            messages = await fetch_after(row.watermark)
-            return self.process_new_messages(channel.channel_id, messages, now=now)
+            self._needs_sweep.discard(channel.channel_id)
+            try:
+                row = self._store.get_channel(channel.channel_id)
+                if row is None or row.unwatched_since is not None:
+                    return ()
+                messages = await fetch_after(row.watermark)
+                commit: FindingsCommit | None = None
+                if prepare_alerts is not None:
+                    candidates = self._preview_new_messages_candidates(
+                        channel.channel_id, messages, now=now
+                    )
+                    commit = await prepare_alerts(candidates)
+                return self.process_new_messages(
+                    channel.channel_id, messages, now=now, commit_findings=commit
+                )
+            except BaseException:
+                self._needs_sweep.add(channel.channel_id)
+                raise
 
     async def handle_live_message(
         self,
         msg: ChannelMessage,
         *,
         now: dt.datetime,
+        prepare_alerts: PrepareFindings | None = None,
     ) -> tuple[UnusualSenderFinding, ...]:
         """Locked async entry point for live gateway message events."""
-        async with self.lock_for(msg.channel_id):
-            return self.process_new_messages(msg.channel_id, (msg,), now=now)
+        channel_id = msg.channel_id
+        try:
+            async with self.lock_for(channel_id):
+                if channel_id in self._needs_sweep:
+                    return ()
+                commit: FindingsCommit | None = None
+                if prepare_alerts is not None:
+                    candidates = self._preview_new_messages_candidates(channel_id, (msg,), now=now)
+                    commit = await prepare_alerts(candidates)
+                return self.process_new_messages(
+                    channel_id, (msg,), now=now, commit_findings=commit
+                )
+        except BaseException:
+            self._needs_sweep.add(channel_id)
+            raise
