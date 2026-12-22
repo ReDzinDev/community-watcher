@@ -841,3 +841,62 @@ def test_first_read_clears_a_flag_left_from_before_the_row_was_purged(tmp_path: 
             assert [f.message.message_id for f in live] == ["201"]
 
     asyncio.run(_run())
+
+
+def test_channel_watcher_process_new_messages_rolls_back_watermark_and_senders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    t0 = dt.datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+    with Store(tmp_path / "channel_rollback.db") as store:
+        watcher = ChannelWatcher(store=store, watcher_user_id=WATCHER_ID)
+        ch = ChannelSnapshot("12", "111", "ann", ChannelKind.ANNOUNCEMENT, (), last_message_id="10")
+        watcher.process_first_read(
+            ch,
+            [_msg(10, created_at=t0 - dt.timedelta(days=5), author_id="1", channel_id="12")],
+            now=t0,
+        )
+
+        original_upsert_channel = store.upsert_channel
+
+        def _boom(
+            channel_id: str,
+            server_id: str,
+            watermark: str,
+            *,
+            first_watched_at: dt.datetime,
+            unwatched_since: dt.datetime | None = None,
+        ) -> None:
+            original_upsert_channel(
+                channel_id,
+                server_id,
+                watermark,
+                first_watched_at=first_watched_at,
+                unwatched_since=unwatched_since,
+            )
+            raise RuntimeError("simulated crash")
+
+        monkeypatch.setattr(store, "upsert_channel", _boom)
+        later = t0 + dt.timedelta(hours=1)
+        with pytest.raises(RuntimeError, match="simulated crash"):
+            watcher.process_new_messages(
+                "12",
+                [_msg(11, created_at=later, author_id="2", channel_id="12")],
+                now=later,
+            )
+        row = store.get_channel("12")
+        assert row is not None
+        assert row.watermark == "10"
+        assert store.is_usual_sender("12", "user:2", now=later) is False
+        assert store.is_usual_sender("12", "user:1", now=later) is True
+
+        monkeypatch.undo()
+        findings = watcher.process_new_messages(
+            "12",
+            [_msg(11, created_at=later, author_id="2", channel_id="12")],
+            now=later,
+        )
+        assert len(findings) == 1
+        assert findings[0].sender.key == "user:2"
+        row_after = store.get_channel("12")
+        assert row_after is not None
+        assert row_after.watermark == "11"

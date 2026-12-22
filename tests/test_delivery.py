@@ -24,6 +24,7 @@ from community_watcher.config import (
 )
 from community_watcher.delivery.base import (
     MAX_RESPONSE_BYTES,
+    RateLimited,
     Refused,
     TransientError,
     parse_retry_after,
@@ -1062,3 +1063,122 @@ def test_sanitize_telegram_description_scrubs_control_chars_and_line_separators(
     assert "\u2029" not in desc
     assert "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef1234" not in desc
     assert "[REDACTED]" in desc
+
+
+def test_discord_webhook_and_telegram_senders_refuse_redirects_4xx_timeouts_and_429() -> None:
+    async def _run() -> None:
+        redirected_hits = 0
+
+        async def handle_redirect(request: web.Request) -> web.Response:
+            return web.Response(status=302, headers={"Location": "/redirected"})
+
+        async def handle_redirected(request: web.Request) -> web.Response:
+            nonlocal redirected_hits
+            redirected_hits += 1
+            return web.Response(text="should never be reached")
+
+        async def handle_bad(request: web.Request) -> web.Response:
+            return web.Response(status=400, text="bad request")
+
+        async def handle_slow(request: web.Request) -> web.Response:
+            await asyncio.sleep(1.0)
+            return web.Response(text="too slow")
+
+        async def handle_wh_429(request: web.Request) -> web.Response:
+            return web.json_response({"retry_after": 7.0}, status=429)
+
+        async def handle_tg_429(request: web.Request) -> web.Response:
+            return web.json_response({"ok": False, "parameters": {"retry_after": 9}}, status=429)
+
+        app = web.Application()
+        app.router.add_post("/wh/redir", handle_redirect)
+        app.router.add_post("/wh/bad", handle_bad)
+        app.router.add_post("/wh/slow", handle_slow)
+        app.router.add_post("/wh/429", handle_wh_429)
+        app.router.add_post("/tg/redir/bot{token}/sendMessage", handle_redirect)
+        app.router.add_post("/tg/bad/bot{token}/sendMessage", handle_bad)
+        app.router.add_post("/tg/slow/bot{token}/sendMessage", handle_slow)
+        app.router.add_post("/tg/429/bot{token}/sendMessage", handle_tg_429)
+        app.router.add_post("/redirected", handle_redirected)
+        app.router.add_get("/redirected", handle_redirected)
+        runner, base = await _start_server(app)
+
+        wh_cfg = DiscordWebhookAlertConfig(
+            name="wh",
+            url_env="WH",
+            webhook_url=SecretStr("https://discord.com/api/webhooks/123456789012345678/tok"),
+            webhook_id="123456789012345678",
+        )
+        tg_cfg = TelegramAlertConfig(
+            name="tg",
+            token_env="TG",
+            token=SecretStr("123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef1234"),
+            chat_id="-100123",
+        )
+        wh_payload = '{"content":"hi","allowed_mentions":{"parse":[],"roles":[],"users":[]}}'
+        tg_payload = '{"html":"hi","plain":"hi","disable_notification":false}'
+        try:
+            async with aiohttp.ClientSession() as session:
+                for name, sender, payload in (
+                    (
+                        "wh",
+                        DiscordWebhookSender(wh_cfg, endpoint_override=f"{base}/wh/redir"),
+                        wh_payload,
+                    ),
+                    (
+                        "tg",
+                        TelegramSender(tg_cfg, api_base=f"{base}/tg/redir"),
+                        tg_payload,
+                    ),
+                ):
+                    outcome = await sender.send(payload, session=session)
+                    assert isinstance(outcome, Refused), name
+                    assert outcome.error_type == "HttpRedirect", name
+                assert redirected_hits == 0
+
+                for name, sender, payload in (
+                    (
+                        "wh",
+                        DiscordWebhookSender(wh_cfg, endpoint_override=f"{base}/wh/bad"),
+                        wh_payload,
+                    ),
+                    ("tg", TelegramSender(tg_cfg, api_base=f"{base}/tg/bad"), tg_payload),
+                ):
+                    outcome = await sender.send(payload, session=session)
+                    assert isinstance(outcome, Refused), name
+                    assert outcome.error_type == "HttpRefused", name
+                    assert outcome.status == 400, name
+
+                for name, sender, payload in (
+                    (
+                        "wh",
+                        DiscordWebhookSender(
+                            wh_cfg,
+                            endpoint_override=f"{base}/wh/slow",
+                            timeout_seconds=0.05,
+                        ),
+                        wh_payload,
+                    ),
+                    (
+                        "tg",
+                        TelegramSender(tg_cfg, api_base=f"{base}/tg/slow", timeout_seconds=0.05),
+                        tg_payload,
+                    ),
+                ):
+                    outcome = await sender.send(payload, session=session)
+                    assert isinstance(outcome, TransientError), name
+
+                wh_rl = await DiscordWebhookSender(wh_cfg, endpoint_override=f"{base}/wh/429").send(
+                    wh_payload, session=session
+                )
+                assert isinstance(wh_rl, RateLimited)
+                assert wh_rl.retry_after == 7.0
+                tg_rl = await TelegramSender(tg_cfg, api_base=f"{base}/tg/429").send(
+                    tg_payload, session=session
+                )
+                assert isinstance(tg_rl, RateLimited)
+                assert tg_rl.retry_after == 9.0
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(_run())

@@ -180,8 +180,21 @@ def test_release_workflow_pins_actions_verifies_signed_tags_and_scopes_permissio
     )
     assert "merge-base --is-ancestor" in verify_run
     assert "origin/main" in verify_run
-    verify_text = str(jobs["verify-tag"])
-    assert "fetch-depth" in verify_text
+    assert "gh api" in verify_run
+    assert "git/ref/tags/" in verify_run
+    assert "git/tags/" in verify_run
+    assert ".object.type" in verify_run
+    assert '"tag"' in verify_run
+    assert ".verification.verified" in verify_run
+    assert '"true"' in verify_run
+    checkout_with = next(
+        cast(dict[str, object], step.get("with") or {})
+        for step in verify_steps
+        if isinstance(step.get("uses"), str) and str(step["uses"]).startswith("actions/checkout@")
+    )
+    assert checkout_with.get("ref") == "main"
+    assert checkout_with.get("fetch-depth") == 0
+    assert checkout_with.get("persist-credentials") is False
     checks_job = cast(dict[str, object], jobs["checks"])
     assert checks_job.get("permissions") == {"contents": "read"}
     assert checks_job.get("needs") == "verify-tag"

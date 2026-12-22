@@ -558,6 +558,16 @@ def test_yaml_real_duplicate_key_next_to_merge_is_rejected_at_second_key() -> No
     assert "duplicate key 'id' at line 12, column 5" in str(exc_info.value)
 
 
+def test_yaml_duplicate_key_inside_anchor_used_only_through_merge_is_rejected() -> None:
+    duplicate = _merge_config_yaml(
+        '  - <<: &one {id: "111111111111111111", id: "222222222222222222", '
+        "bots: [wick], channels: {auto: true, member_role: null, include: [], exclude: []}}\n"
+    )
+    with pytest.raises(ConfigError) as exc_info:
+        load_config_from_text(duplicate, env=_base_env())
+    assert "duplicate key 'id'" in str(exc_info.value)
+
+
 @pytest.mark.parametrize("text", ["? [a, b]\n: 1\n", "token: {{ TOKEN }}\n"])
 def test_unhashable_yaml_keys_raise_clean_config_error(text: str) -> None:
     with pytest.raises(ConfigError) as exc_info:

@@ -8,6 +8,12 @@ run, and it records which entries the watcher handled so the rule can be checked
 Every audit-log entry of a watched action type that Discord holds, from 10 minutes before
 first start onward, is handled at least once or reported by the "could not be processed"
 alert. Duplicates are fine across a restart; a silent skip never is.
+
+The 10-minute first-start lookback is anchored to the host wall clock. A host clock running
+ahead at first start is a known limitation: entries inside the shifted window can be skipped.
+State machines pass `allow_skew_window=True` to exclude that narrowed window while still
+checking the rest of the promise; a deterministic xfailed test in test_audit_sim.py pins the
+true-bound limitation.
 """
 
 from __future__ import annotations
@@ -121,13 +127,21 @@ class _SimBackend(FakeDiscordBackend):
 class AuditWorld:
     """Discord's audit logs, a watcher process over them, and the record of what it handled."""
 
-    def __init__(self, db_path: Path, *, servers: int = 1, skew_seconds: float = 0.0) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        servers: int = 1,
+        skew_seconds: float = 0.0,
+        allow_skew_window: bool = False,
+    ) -> None:
         self.loop = asyncio.new_event_loop()
         self.store = Store(db_path)
         self.server_ids = SERVER_IDS[:servers]
         self.now = dt.datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
         self.mono = 1000.0
         self.skew = dt.timedelta(seconds=skew_seconds)
+        self._allow_skew_window = allow_skew_window
         self.backend = _SimBackend(self)
         for sid in self.server_ids:
             self.backend.guilds[sid] = FakeGuildState(
@@ -336,10 +350,13 @@ class AuditWorld:
         self.life_sink_failed = False
         for sid in self.server_ids:
             if sid not in self.required_from:
-                # The promise: 10 minutes before first start. A host clock running ahead
-                # looks back from too late a time, and nothing tells the watcher so.
+                # The promise: 10 minutes before first start in true Discord time. A host
+                # clock ahead at first start narrows the lookback; state machines may exclude
+                # that known window while the deterministic xfail pins the true bound.
                 bound = self.now - AUDIT_FIRST_START_LOOKBACK
-                self.required_from[sid] = max(bound, bound + self.skew)
+                if self._allow_skew_window and self.skew > dt.timedelta(0):
+                    bound += self.skew
+                self.required_from[sid] = bound
             self.live_queue[sid].clear()
         self.backend.connected = False
 
