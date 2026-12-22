@@ -659,6 +659,8 @@ class ChannelWatcher:
         async with self.lock_for(channel.channel_id):
             if self._store.get_channel(channel.channel_id) is not None:
                 return FirstReadOutcome(failed_empty_read=False, findings=())
+            # Left from before the row was purged. Without a row, live moves nothing anyway.
+            self._needs_sweep.discard(channel.channel_id)
             history = await fetch_history()
             commit: FindingsCommit | None = None
             if prepare_alerts is not None:

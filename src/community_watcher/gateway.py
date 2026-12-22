@@ -793,10 +793,12 @@ class WatcherRuntime:
                     return ch.name
         return channel_id
 
-    async def _safe_fetch_member(self, server_id: str, user_id: str) -> MemberLookupOutcome:
+    async def _safe_fetch_member(
+        self, server_id: str, user_id: str, *, timeout_seconds: float | None = None
+    ) -> MemberLookupOutcome:
         try:
             return await asyncio.wait_for(
-                self._backend.fetch_member(server_id, user_id), MEMBER_LOOKUP_TIMEOUT_SECONDS
+                self._backend.fetch_member(server_id, user_id), timeout_seconds
             )
         except Exception as exc:
             return MemberLookupOutcome(status=MemberLookupStatus.ERROR, error=type(exc).__name__)
@@ -1066,7 +1068,12 @@ class WatcherRuntime:
         if targets:
             keys = tuple(targets)
             results = await asyncio.gather(
-                *(self._safe_fetch_member(server_id, uid) for server_id, uid in keys)
+                *(
+                    self._safe_fetch_member(
+                        server_id, uid, timeout_seconds=MEMBER_LOOKUP_TIMEOUT_SECONDS
+                    )
+                    for server_id, uid in keys
+                )
             )
             outcomes = dict(zip(keys, results, strict=True))
         if generation is not None and not self._config_is_current(generation):

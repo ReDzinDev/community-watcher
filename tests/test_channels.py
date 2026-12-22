@@ -810,3 +810,34 @@ def test_prepare_alerts_awaited_even_with_empty_preview_in_all_handles(tmp_path:
             assert committed == [("300",), ("200",), ("201",)]
 
     asyncio.run(_run())
+
+
+def test_first_read_clears_a_flag_left_from_before_the_row_was_purged(tmp_path: Path) -> None:
+    async def _run() -> None:
+        now = dt.datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
+        with Store(tmp_path / "stale_flag.db") as store:
+            watcher = ChannelWatcher(store=store, watcher_user_id=WATCHER_ID)
+            store.upsert_channel("12", "111", "100", first_watched_at=now - dt.timedelta(days=60))
+            ch = ChannelSnapshot(
+                "12", "111", "ann", ChannelKind.ANNOUNCEMENT, (), last_message_id="200"
+            )
+
+            async def failing_fetch(_wm: str) -> list[ChannelMessage]:
+                raise RuntimeError("read failed")
+
+            with pytest.raises(RuntimeError, match="read failed"):
+                await watcher.handle_sweep(ch, failing_fetch, now=now)
+            store.mark_channel_unwatched("12", now - dt.timedelta(days=31))
+            store.purge_expired(now=now)
+            assert store.get_channel("12") is None
+
+            async def fetch_history() -> list[ChannelMessage]:
+                return [_msg(200, created_at=now, author_id="77", channel_id="12")]
+
+            await watcher.handle_first_read(ch, fetch_history, now=now)
+            live = await watcher.handle_live_message(
+                _msg(201, created_at=now, author_id="78", channel_id="12"), now=now
+            )
+            assert [f.message.message_id for f in live] == ["201"]
+
+    asyncio.run(_run())

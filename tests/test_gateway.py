@@ -5508,6 +5508,14 @@ def test_failed_sweep_blocks_live_until_poll_retries(tmp_path: Path) -> None:
             assert len(emitted) == 2
             assert len(_outbox_payloads(store)) == 2
 
+            # The successful sweep lets live alerts through again, without another poll.
+            later = _channel_message(
+                "100000000000001003", channel_id=ch_id, created_at=clock.utc, author_id="444"
+            )
+            await rt.handle_live_message(later)
+            assert len(emitted) == 3
+            assert emitted[2].links[0].url.endswith("/100000000000001003")
+
     asyncio.run(_run())
 
 
@@ -5946,5 +5954,51 @@ def test_member_lookup_timeout_falls_back_and_does_not_block_poll_or_live(
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == msg2_id
             assert len(_outbox_payloads(store)) == 2
+
+    asyncio.run(_run())
+
+
+def test_slow_watched_bot_lookup_does_not_stop_channel_sweeps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _run() -> None:
+        monkeypatch.setattr(gateway, "MEMBER_LOOKUP_TIMEOUT_SECONDS", 0.01)
+        clock = _FakeClock()
+        ch_id = "500000000000000031"
+        msg_id = "100000000000001601"
+
+        class _SlowBotLookupBackend(FakeDiscordBackend):
+            async def fetch_member(self, server_id: str, user_id: str) -> Any:
+                if user_id == WICK_ID:
+                    await asyncio.sleep(0.1)
+                return await super().fetch_member(server_id, user_id)
+
+        backend = _SlowBotLookupBackend(watcher_user_id=WATCHER_ID)
+        guild = _make_guild()
+        guild.channels = [_announcement(ch_id, last_message_id=msg_id)]
+        guild.channel_history[ch_id] = [
+            _channel_message(msg_id, channel_id=ch_id, created_at=clock.utc, author_id="222")
+        ]
+        backend.guilds[SERVER_ID] = guild
+        emitted: list[Alert] = []
+        with Store(tmp_path / "slow_bot_lookup.db") as store:
+            store.upsert_channel(
+                ch_id,
+                SERVER_ID,
+                "100000000000001600",
+                first_watched_at=clock.utc - dt.timedelta(days=1),
+            )
+            rt = WatcherRuntime(
+                config=_make_config(offline=False, bot_added=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            await rt.run_poll()
+            urls = [alert.links[0].url for alert in emitted if alert.links]
+            assert [url for url in urls if url.endswith(f"/{ch_id}/{msg_id}")]
 
     asyncio.run(_run())
