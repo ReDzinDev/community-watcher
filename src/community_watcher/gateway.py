@@ -87,6 +87,7 @@ OPERATOR_REFRESH_INTERVAL_SECONDS = 900.0
 QUERY_MEMBERS_BATCH_SIZE = 100
 SEEN_AUDIT_IDS_MAX = 2_000
 SWEEP_MAX_MESSAGES = 5_000
+MEMBER_LOOKUP_TIMEOUT_SECONDS = 5.0
 
 UNUSUAL_SENDER_NOTE = (
     "Usual senders are this channel's posters over the last 6 months. "
@@ -794,7 +795,9 @@ class WatcherRuntime:
 
     async def _safe_fetch_member(self, server_id: str, user_id: str) -> MemberLookupOutcome:
         try:
-            return await self._backend.fetch_member(server_id, user_id)
+            return await asyncio.wait_for(
+                self._backend.fetch_member(server_id, user_id), MEMBER_LOOKUP_TIMEOUT_SECONDS
+            )
         except Exception as exc:
             return MemberLookupOutcome(status=MemberLookupStatus.ERROR, error=type(exc).__name__)
 
@@ -1633,11 +1636,13 @@ class WatcherRuntime:
         readable_ids = self._readable_channel_ids.get(msg.server_id)
         if not readable_ids or msg.channel_id not in readable_ids:
             return
-        await self._channel_watcher.handle_live_message(
-            msg,
-            now=self._utc_clock(),
-            prepare_alerts=self._prepare_unusual_sender_alerts,
-        )
+        try:
+            await self._channel_watcher.handle_live_message(
+                msg, now=self._utc_clock(), prepare_alerts=self._prepare_unusual_sender_alerts
+            )
+        except BaseException:
+            self.trigger_poll()
+            raise
 
     async def _poll_server(
         self,
@@ -1865,8 +1870,6 @@ class WatcherRuntime:
                         ch.channel_id,
                         type(exc.__cause__).__name__ if exc.__cause__ is not None else "error",
                     )
-                    channels_ok.append(ch.channel_id)
-                    continue
                 except _PollConfigChanged:
                     return None
                 except Exception as exc:

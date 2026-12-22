@@ -359,7 +359,7 @@ class ChannelWatcher:
             (lambda: watcher_user_id) if isinstance(watcher_user_id, str) else watcher_user_id
         )
         self._locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
-        self._pending_live: dict[str, tuple[ChannelMessage, ...]] = {}
+        self._needs_sweep: set[str] = set()
 
     def _current_watcher_user_id(self) -> str:
         return self._watcher_user_id_fn()
@@ -676,26 +676,24 @@ class ChannelWatcher:
     ) -> tuple[UnusualSenderFinding, ...]:
         """Locked async entry point for per-poll channel sweeps after watermark."""
         async with self.lock_for(channel.channel_id):
-            row = self._store.get_channel(channel.channel_id)
-            if row is None or row.unwatched_since is not None:
-                return ()
-            messages = await fetch_after(row.watermark)
-            commit: FindingsCommit | None = None
-            if prepare_alerts is not None:
-                candidates = self._preview_new_messages_candidates(
-                    channel.channel_id, messages, now=now
+            self._needs_sweep.discard(channel.channel_id)
+            try:
+                row = self._store.get_channel(channel.channel_id)
+                if row is None or row.unwatched_since is not None:
+                    return ()
+                messages = await fetch_after(row.watermark)
+                commit: FindingsCommit | None = None
+                if prepare_alerts is not None:
+                    candidates = self._preview_new_messages_candidates(
+                        channel.channel_id, messages, now=now
+                    )
+                    commit = await prepare_alerts(candidates)
+                return self.process_new_messages(
+                    channel.channel_id, messages, now=now, commit_findings=commit
                 )
-                commit = await prepare_alerts(candidates)
-            return self.process_new_messages(
-                channel.channel_id, messages, now=now, commit_findings=commit
-            )
-
-    @staticmethod
-    def _merge_messages(messages: Sequence[ChannelMessage]) -> tuple[ChannelMessage, ...]:
-        by_id: dict[int, ChannelMessage] = {}
-        for msg in messages:
-            by_id[int(msg.message_id)] = msg
-        return tuple(by_id[mid] for mid in sorted(by_id))
+            except BaseException:
+                self._needs_sweep.add(channel.channel_id)
+                raise
 
     async def handle_live_message(
         self,
@@ -705,20 +703,18 @@ class ChannelWatcher:
         prepare_alerts: PrepareFindings | None = None,
     ) -> tuple[UnusualSenderFinding, ...]:
         """Locked async entry point for live gateway message events."""
-        async with self.lock_for(msg.channel_id):
-            pending = self._pending_live.pop(msg.channel_id, ())
-            messages = (*pending, msg)
-            try:
+        channel_id = msg.channel_id
+        try:
+            async with self.lock_for(channel_id):
+                if channel_id in self._needs_sweep:
+                    return ()
                 commit: FindingsCommit | None = None
                 if prepare_alerts is not None:
-                    candidates = self._preview_new_messages_candidates(
-                        msg.channel_id, messages, now=now
-                    )
+                    candidates = self._preview_new_messages_candidates(channel_id, (msg,), now=now)
                     commit = await prepare_alerts(candidates)
-                findings = self.process_new_messages(
-                    msg.channel_id, messages, now=now, commit_findings=commit
+                return self.process_new_messages(
+                    channel_id, (msg,), now=now, commit_findings=commit
                 )
-            except BaseException:
-                self._pending_live[msg.channel_id] = self._merge_messages(messages)
-                raise
-            return findings
+        except BaseException:
+            self._needs_sweep.add(channel_id)
+            raise

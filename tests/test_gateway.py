@@ -4996,7 +4996,7 @@ def test_cancellation_during_member_lookup_leaves_state_unchanged_and_retries_on
     asyncio.run(_run())
 
 
-def test_live_cancellation_during_member_lookup_keeps_message_pending(tmp_path: Path) -> None:
+def test_live_cancellation_during_member_lookup_requires_sweep(tmp_path: Path) -> None:
     async def _run() -> None:
         clock = _FakeClock()
         ch_id = "500000000000000015"
@@ -5020,6 +5020,8 @@ def test_live_cancellation_during_member_lookup_keeps_message_pending(tmp_path: 
         backend = _BlockingLookupBackend()
         guild = _make_guild(include_wick=False)
         guild.channels = [_announcement(ch_id, last_message_id=msg_id)]
+        msg = _channel_message(msg_id, channel_id=ch_id, created_at=clock.utc, author_id=sender_id)
+        guild.channel_history[ch_id] = [msg]
         backend.guilds[SERVER_ID] = guild
         emitted: list[Alert] = []
         with Store(tmp_path / "live_cancel_lookup.db") as store:
@@ -5043,9 +5045,6 @@ def test_live_cancellation_during_member_lookup_keeps_message_pending(tmp_path: 
                 settle_delay_seconds=0.0,
             )
             cast(Any, rt)._readable_channel_ids[SERVER_ID] = {ch_id}
-            msg = _channel_message(
-                msg_id, channel_id=ch_id, created_at=clock.utc, author_id=sender_id
-            )
             task = asyncio.create_task(rt.handle_live_message(msg))
             await asyncio.wait_for(backend.lookup_started.wait(), timeout=2.0)
             task.cancel()
@@ -5059,7 +5058,13 @@ def test_live_cancellation_during_member_lookup_keeps_message_pending(tmp_path: 
 
             backend.blocked_uid = None
             backend.release_lookup.set()
+            # A resend while the channel still needs a sweep must not advance the watermark.
             await rt.handle_live_message(msg)
+            assert emitted == []
+            row = store.get_channel(ch_id)
+            assert row is not None and row.watermark == old_id
+
+            await rt.run_poll()
             assert len(emitted) == 1
             assert emitted[0].links[0].url.endswith(f"/{ch_id}/{msg_id}")
             row = store.get_channel(ch_id)
@@ -5070,7 +5075,7 @@ def test_live_cancellation_during_member_lookup_keeps_message_pending(tmp_path: 
     asyncio.run(_run())
 
 
-def test_live_failure_then_later_live_message_preserves_first_alert(tmp_path: Path) -> None:
+def test_live_failure_then_later_live_message_retries_on_sweep(tmp_path: Path) -> None:
     async def _run() -> None:
         clock = _FakeClock()
         ch_id = "500000000000000016"
@@ -5080,6 +5085,9 @@ def test_live_failure_then_later_live_message_preserves_first_alert(tmp_path: Pa
         backend = FakeDiscordBackend(watcher_user_id=WATCHER_ID)
         guild = _make_guild(include_wick=False)
         guild.channels = [_announcement(ch_id, last_message_id=m2_id)]
+        m1 = _channel_message(m1_id, channel_id=ch_id, created_at=clock.utc, author_id="555")
+        m2 = _channel_message(m2_id, channel_id=ch_id, created_at=clock.utc, author_id="666")
+        guild.channel_history[ch_id] = [m1, m2]
         backend.guilds[SERVER_ID] = guild
         emitted: list[Alert] = []
         fail = True
@@ -5108,10 +5116,9 @@ def test_live_failure_then_later_live_message_preserves_first_alert(tmp_path: Pa
                 settle_delay_seconds=0.0,
             )
             cast(Any, rt)._readable_channel_ids[SERVER_ID] = {ch_id}
-            m1 = _channel_message(m1_id, channel_id=ch_id, created_at=clock.utc, author_id="555")
-            m2 = _channel_message(m2_id, channel_id=ch_id, created_at=clock.utc, author_id="666")
             with pytest.raises(RuntimeError, match="outbox down"):
                 await rt.handle_live_message(m1)
+            assert cast(Any, rt)._poll_wake.is_set()
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == old_id
             assert store.get_usual_senders(ch_id) == set()
@@ -5119,6 +5126,11 @@ def test_live_failure_then_later_live_message_preserves_first_alert(tmp_path: Pa
             assert emitted == []
 
             await rt.handle_live_message(m2)
+            assert emitted == []
+            row = store.get_channel(ch_id)
+            assert row is not None and row.watermark == old_id
+
+            await rt.run_poll()
             assert len(emitted) == 2
             urls = {alert.links[0].url for alert in emitted}
             assert any(url.endswith(f"/{ch_id}/{m1_id}") for url in urls)
@@ -5128,10 +5140,14 @@ def test_live_failure_then_later_live_message_preserves_first_alert(tmp_path: Pa
             assert store.get_usual_senders(ch_id) == {"user:555", "user:666"}
             assert len(_outbox_payloads(store)) == 2
 
+            await rt.run_poll()
+            assert len(emitted) == 2
+            assert len(_outbox_payloads(store)) == 2
+
     asyncio.run(_run())
 
 
-def test_live_failure_with_lock_waiter_preserves_first_alert(tmp_path: Path) -> None:
+def test_live_failure_with_lock_waiter_retries_both_on_sweep(tmp_path: Path) -> None:
     async def _run() -> None:
         clock = _FakeClock()
         ch_id = "500000000000000017"
@@ -5157,6 +5173,9 @@ def test_live_failure_with_lock_waiter_preserves_first_alert(tmp_path: Path) -> 
         backend = _BlockingLookupBackend()
         guild = _make_guild(include_wick=False)
         guild.channels = [_announcement(ch_id, last_message_id=m2_id)]
+        m1 = _channel_message(m1_id, channel_id=ch_id, created_at=clock.utc, author_id=sender1)
+        m2 = _channel_message(m2_id, channel_id=ch_id, created_at=clock.utc, author_id=sender2)
+        guild.channel_history[ch_id] = [m1, m2]
         backend.guilds[SERVER_ID] = guild
         emitted: list[Alert] = []
         failed_m1 = False
@@ -5186,8 +5205,6 @@ def test_live_failure_with_lock_waiter_preserves_first_alert(tmp_path: Path) -> 
                 settle_delay_seconds=0.0,
             )
             cast(Any, rt)._readable_channel_ids[SERVER_ID] = {ch_id}
-            m1 = _channel_message(m1_id, channel_id=ch_id, created_at=clock.utc, author_id=sender1)
-            m2 = _channel_message(m2_id, channel_id=ch_id, created_at=clock.utc, author_id=sender2)
             task1 = asyncio.create_task(rt.handle_live_message(m1))
             await asyncio.wait_for(backend.lookup_started.wait(), timeout=2.0)
             task2 = asyncio.create_task(rt.handle_live_message(m2))
@@ -5197,6 +5214,11 @@ def test_live_failure_with_lock_waiter_preserves_first_alert(tmp_path: Path) -> 
             results = await asyncio.gather(task1, task2, return_exceptions=True)
             assert isinstance(results[0], RuntimeError)
             assert results[1] is None
+            assert emitted == []
+            row = store.get_channel(ch_id)
+            assert row is not None and row.watermark == old_id
+
+            await rt.run_poll()
             assert len(emitted) == 2
             urls = {alert.links[0].url for alert in emitted}
             assert any(url.endswith(f"/{ch_id}/{m1_id}") for url in urls)
@@ -5405,7 +5427,7 @@ def test_channel_alert_enqueue_failure_spares_other_channels_servers_and_heartbe
     asyncio.run(_run())
 
 
-def test_failed_sweep_excludes_channel_from_live_until_poll_retries(tmp_path: Path) -> None:
+def test_failed_sweep_blocks_live_until_poll_retries(tmp_path: Path) -> None:
     async def _run() -> None:
         clock = _FakeClock()
         ch_id = "500000000000000024"
@@ -5459,7 +5481,8 @@ def test_failed_sweep_excludes_channel_from_live_until_poll_retries(tmp_path: Pa
             assert store.get_usual_senders(ch_id) == set()
             assert _outbox_payloads(store) == []
             assert emitted == []
-            assert ch_id not in cast(Any, rt)._readable_channel_ids.get(SERVER_ID, set())
+            # No special readable-cache exclusion: needs-sweep blocks live instead.
+            assert ch_id in cast(Any, rt)._readable_channel_ids.get(SERVER_ID, set())
             assert [
                 rec
                 for rec in rt.tracker.active_records()
@@ -5579,6 +5602,349 @@ def test_stale_poll_does_not_repopulate_readables_after_disconnect(tmp_path: Pat
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == live_id
             assert store.get_usual_senders(ch_id) == {"user:222", "user:333"}
+            assert len(_outbox_payloads(store)) == 2
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("when", ["waiting_on_lock", "later_channel"])
+def test_live_during_failed_sweep_waits_for_poll_retry(tmp_path: Path, when: str) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        ch_a = "500000000000000026"
+        ch_b = "500000000000000027"
+        old_id = "100000000000001200"
+        m0_id = "100000000000001201"
+        m1_id = "100000000000001202"
+        backend = FakeDiscordBackend(watcher_user_id=WATCHER_ID)
+        guild = _make_guild(include_wick=False)
+        guild.channels = [
+            _announcement(ch_a, last_message_id=m0_id),
+            _announcement(ch_b, name="second", last_message_id=old_id),
+        ]
+        m0 = _channel_message(m0_id, channel_id=ch_a, created_at=clock.utc, author_id="222")
+        m1 = _channel_message(
+            m1_id,
+            channel_id=ch_a,
+            created_at=clock.utc + dt.timedelta(seconds=1),
+            author_id="333",
+        )
+        guild.channel_history[ch_a] = [m0]
+        guild.channel_history[ch_b] = []
+        backend.guilds[SERVER_ID] = guild
+        emitted: list[Alert] = []
+        fail = True
+        live_tasks: list[asyncio.Task[None]] = []
+        rt_box: dict[str, WatcherRuntime] = {}
+        orig_fetch_member = backend.fetch_member
+        orig_fetch_after = backend.fetch_channel_messages_after
+
+        async def _fetch_member(server_id: str, user_id: str) -> Any:
+            if when == "waiting_on_lock" and not live_tasks:
+                live_tasks.append(asyncio.create_task(rt_box["rt"].handle_live_message(m1)))
+                await asyncio.sleep(0.01)
+            return await orig_fetch_member(server_id, user_id)
+
+        async def _fetch_after(
+            server_id: str, channel_id: str, *, after_id: str
+        ) -> list[ChannelMessage]:
+            if when == "later_channel" and channel_id == ch_b and not live_tasks:
+                live_tasks.append(asyncio.create_task(rt_box["rt"].handle_live_message(m1)))
+                await asyncio.sleep(0.01)
+            return await orig_fetch_after(server_id, channel_id, after_id=after_id)
+
+        with Store(tmp_path / f"failed_sweep_{when}.db") as store:
+            for ch_id in (ch_a, ch_b):
+                store.upsert_channel(
+                    ch_id, SERVER_ID, old_id, first_watched_at=clock.utc - dt.timedelta(days=1)
+                )
+
+            def _enqueue(alert: Alert) -> None:
+                nonlocal fail
+                if fail:
+                    fail = False
+                    raise RuntimeError("outbox down")
+                emitted.append(alert)
+
+            rt = WatcherRuntime(
+                config=_make_config(
+                    bot_watch=False, offline=False, bot_added=False, channel_watch=True
+                ),
+                store=store,
+                backend=backend,
+                enqueue_alert=_enqueue,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            rt_box["rt"] = rt
+            cast(Any, backend).fetch_member = _fetch_member
+            cast(Any, backend).fetch_channel_messages_after = _fetch_after
+            cast(Any, rt)._readable_channel_ids[SERVER_ID] = {ch_a, ch_b}
+            await rt.run_poll()
+            assert fail is False
+            assert len(live_tasks) == 1
+            await live_tasks[0]
+            assert emitted == []
+            row = store.get_channel(ch_a)
+            assert row is not None and row.watermark == old_id
+
+            guild.channel_history[ch_a] = [m0, m1]
+            await rt.run_poll()
+            assert len(emitted) == 2
+            message_ids = [alert.links[0].url.rsplit("/", 1)[-1] for alert in emitted]
+            assert sorted(message_ids) == [m0_id, m1_id]
+            row = store.get_channel(ch_a)
+            assert row is not None and row.watermark == m1_id
+            assert store.get_usual_senders(ch_a) == {"user:222", "user:333"}
+
+            await rt.run_poll()
+            assert len(emitted) == 2
+
+    asyncio.run(_run())
+
+
+def test_config_aborted_sweep_blocks_live_until_poll_retries(tmp_path: Path) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        ch_id = "500000000000000028"
+        old_id = "100000000000001300"
+        missed_id = "100000000000001301"
+        live_id = "100000000000001302"
+
+        class _BlockingSweepBackend(FakeDiscordBackend):
+            def __init__(self) -> None:
+                super().__init__(watcher_user_id=WATCHER_ID)
+                self.fetch_started = asyncio.Event()
+                self.release_fetch = asyncio.Event()
+                self.block_once = True
+
+            async def fetch_channel_messages_after(
+                self,
+                server_id: str,
+                channel_id: str,
+                *,
+                after_id: str,
+            ) -> list[ChannelMessage]:
+                if self.block_once:
+                    self.block_once = False
+                    self.fetch_started.set()
+                    await self.release_fetch.wait()
+                return await super().fetch_channel_messages_after(
+                    server_id, channel_id, after_id=after_id
+                )
+
+        backend = _BlockingSweepBackend()
+        guild = _make_guild(include_wick=False)
+        guild.channels = [_announcement(ch_id, last_message_id=missed_id)]
+        guild.channel_history[ch_id] = []
+        backend.guilds[SERVER_ID] = guild
+        cfg = _make_config(bot_watch=False, offline=False, bot_added=False, channel_watch=True)
+        emitted: list[Alert] = []
+        with Store(tmp_path / "config_aborted_sweep.db") as store:
+            store.upsert_channel(
+                ch_id, SERVER_ID, old_id, first_watched_at=clock.utc - dt.timedelta(days=1)
+            )
+
+            def _enqueue(alert: Alert) -> None:
+                store.enqueue_outbox("test", alert.title, created_at=clock.utc)
+                emitted.append(alert)
+
+            rt = WatcherRuntime(
+                config=cfg,
+                store=store,
+                backend=backend,
+                enqueue_alert=_enqueue,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            cast(Any, rt)._readable_channel_ids[SERVER_ID] = {ch_id}
+            poll_task = asyncio.create_task(rt.run_poll())
+            await asyncio.wait_for(backend.fetch_started.wait(), timeout=2.0)
+            rt.update_config(cfg)
+            backend.release_fetch.set()
+            posts = await asyncio.wait_for(poll_task, timeout=2.0)
+            assert posts == []
+            assert ch_id in cast(Any, rt)._readable_channel_ids.get(SERVER_ID, set())
+
+            missed = _channel_message(
+                missed_id, channel_id=ch_id, created_at=clock.utc, author_id="222"
+            )
+            live = _channel_message(
+                live_id,
+                channel_id=ch_id,
+                created_at=clock.utc + dt.timedelta(seconds=1),
+                author_id="333",
+            )
+            guild.channel_history[ch_id] = [missed, live]
+            await rt.handle_live_message(live)
+            assert emitted == []
+            row = store.get_channel(ch_id)
+            assert row is not None and row.watermark == old_id
+
+            await rt.run_poll()
+            assert len(emitted) == 2
+            message_ids = [alert.links[0].url.rsplit("/", 1)[-1] for alert in emitted]
+            assert sorted(message_ids) == [missed_id, live_id]
+            row = store.get_channel(ch_id)
+            assert row is not None and row.watermark == live_id
+            assert store.get_usual_senders(ch_id) == {"user:222", "user:333"}
+            assert len(_outbox_payloads(store)) == 2
+
+    asyncio.run(_run())
+
+
+def test_live_cancellation_while_waiting_for_lock_forces_sweep(tmp_path: Path) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        ch_id = "500000000000000029"
+        old_id = "100000000000001400"
+        m1_id = "100000000000001401"
+        m2_id = "100000000000001402"
+        backend = FakeDiscordBackend(watcher_user_id=WATCHER_ID)
+        guild = _make_guild(include_wick=False)
+        guild.channels = [_announcement(ch_id, last_message_id=m2_id)]
+        m1 = _channel_message(m1_id, channel_id=ch_id, created_at=clock.utc, author_id="444")
+        m2 = _channel_message(
+            m2_id,
+            channel_id=ch_id,
+            created_at=clock.utc + dt.timedelta(seconds=1),
+            author_id="555",
+        )
+        guild.channel_history[ch_id] = [m1, m2]
+        backend.guilds[SERVER_ID] = guild
+        emitted: list[Alert] = []
+        with Store(tmp_path / "cancel_lock_wait.db") as store:
+            store.upsert_channel(
+                ch_id, SERVER_ID, old_id, first_watched_at=clock.utc - dt.timedelta(days=1)
+            )
+
+            def _enqueue(alert: Alert) -> None:
+                store.enqueue_outbox("test", alert.title, created_at=clock.utc)
+                emitted.append(alert)
+
+            rt = WatcherRuntime(
+                config=_make_config(
+                    bot_watch=False, offline=False, bot_added=False, channel_watch=True
+                ),
+                store=store,
+                backend=backend,
+                enqueue_alert=_enqueue,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            cast(Any, rt)._readable_channel_ids[SERVER_ID] = {ch_id}
+            lock = cast(Any, rt)._channel_watcher.lock_for(ch_id)
+            await lock.acquire()
+            try:
+                task = asyncio.create_task(rt.handle_live_message(m1))
+                await asyncio.sleep(0.01)
+                assert not task.done()
+                task.cancel()
+                results = await asyncio.gather(task, return_exceptions=True)
+                assert isinstance(results[0], asyncio.CancelledError)
+            finally:
+                lock.release()
+            assert emitted == []
+            row = store.get_channel(ch_id)
+            assert row is not None and row.watermark == old_id
+
+            await rt.handle_live_message(m2)
+            assert emitted == []
+            row = store.get_channel(ch_id)
+            assert row is not None and row.watermark == old_id
+
+            await rt.run_poll()
+            assert len(emitted) == 2
+            message_ids = [alert.links[0].url.rsplit("/", 1)[-1] for alert in emitted]
+            assert sorted(message_ids) == [m1_id, m2_id]
+            row = store.get_channel(ch_id)
+            assert row is not None and row.watermark == m2_id
+            assert store.get_usual_senders(ch_id) == {"user:444", "user:555"}
+            assert len(_outbox_payloads(store)) == 2
+
+    asyncio.run(_run())
+
+
+def test_member_lookup_timeout_falls_back_and_does_not_block_poll_or_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _run() -> None:
+        monkeypatch.setattr(gateway, "MEMBER_LOOKUP_TIMEOUT_SECONDS", 0.05, raising=False)
+        clock = _FakeClock()
+        ch_id = "500000000000000030"
+        old_id = "100000000000001500"
+        msg1_id = "100000000000001501"
+        msg2_id = "100000000000001502"
+        sender1 = "777"
+        sender2 = "778"
+
+        class _HungLookupBackend(FakeDiscordBackend):
+            def __init__(self) -> None:
+                super().__init__(watcher_user_id=WATCHER_ID)
+                self.never = asyncio.Event()
+                self.blocked = {sender1, sender2}
+
+            async def fetch_member(self, server_id: str, user_id: str) -> Any:
+                if user_id in self.blocked:
+                    await self.never.wait()
+                return await super().fetch_member(server_id, user_id)
+
+        backend = _HungLookupBackend()
+        guild = _make_guild(include_wick=False)
+        guild.channels = [_announcement(ch_id, last_message_id=msg2_id)]
+        msg1 = _channel_message(msg1_id, channel_id=ch_id, created_at=clock.utc, author_id=sender1)
+        msg2 = _channel_message(
+            msg2_id,
+            channel_id=ch_id,
+            created_at=clock.utc + dt.timedelta(seconds=1),
+            author_id=sender2,
+        )
+        guild.channel_history[ch_id] = [msg1]
+        backend.guilds[SERVER_ID] = guild
+        emitted: list[Alert] = []
+        heartbeats: list[None] = []
+
+        async def _heartbeat() -> None:
+            heartbeats.append(None)
+
+        with Store(tmp_path / "lookup_timeout.db") as store:
+            store.upsert_channel(
+                ch_id, SERVER_ID, old_id, first_watched_at=clock.utc - dt.timedelta(days=1)
+            )
+
+            def _enqueue(alert: Alert) -> None:
+                store.enqueue_outbox("test", alert.title, created_at=clock.utc)
+                emitted.append(alert)
+
+            rt = WatcherRuntime(
+                config=_make_config(
+                    bot_watch=False, offline=False, bot_added=False, channel_watch=True
+                ),
+                store=store,
+                backend=backend,
+                enqueue_alert=_enqueue,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                on_poll_complete=_heartbeat,
+                settle_delay_seconds=0.0,
+            )
+            cast(Any, rt)._readable_channel_ids[SERVER_ID] = {ch_id}
+            await asyncio.wait_for(rt.run_poll(), timeout=1.5)
+            assert len(heartbeats) == 1
+            assert len(emitted) == 1
+            assert any("member details unavailable" in line for line in emitted[0].lines)
+            row = store.get_channel(ch_id)
+            assert row is not None and row.watermark == msg1_id
+            assert len(_outbox_payloads(store)) == 1
+
+            await asyncio.wait_for(rt.handle_live_message(msg2), timeout=1.5)
+            assert len(emitted) == 2
+            assert any("member details unavailable" in line for line in emitted[1].lines)
+            row = store.get_channel(ch_id)
+            assert row is not None and row.watermark == msg2_id
             assert len(_outbox_payloads(store)) == 2
 
     asyncio.run(_run())
