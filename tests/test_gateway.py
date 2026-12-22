@@ -21,6 +21,7 @@ from community_watcher.config import (
     AppConfig,
     BotWatchModuleConfig,
     ChannelWatchConfig,
+    DiscordDmAlertConfig,
     DiscordWebhookAlertConfig,
     ModulesConfig,
     SecretStr,
@@ -4691,6 +4692,18 @@ def _outbox_payloads(store: Store, destination: str = "test") -> list[str]:
     return [str(row[0]) for row in rows]
 
 
+def _usual_senders(store: Store, channel_id: str, *, now: dt.datetime | None = None) -> set[str]:
+    from community_watcher.store import USUAL_SENDER_RETENTION, format_utc
+
+    query = "SELECT sender_key FROM usual_senders WHERE channel_id = ?"
+    params: tuple[object, ...] = (channel_id,)
+    if now is not None:
+        query += " AND last_post_at > ?"
+        params = (channel_id, format_utc(now - USUAL_SENDER_RETENTION))
+    rows = cast(Any, store)._conn.execute(query, params).fetchall()
+    return {str(row[0]) for row in rows}
+
+
 def test_first_read_enqueue_failure_rolls_back_state_and_retries_once(tmp_path: Path) -> None:
     async def _run() -> None:
         clock = _FakeClock()
@@ -4751,7 +4764,7 @@ def test_first_read_enqueue_failure_rolls_back_state_and_retries_once(tmp_path: 
             await rt.run_poll()
             assert fail is False
             assert store.get_channel(ch_id) is None
-            assert store.get_usual_senders(ch_id) == set()
+            assert _usual_senders(store, ch_id) == set()
             assert _outbox_payloads(store) == []
             assert emitted == []
 
@@ -4768,7 +4781,7 @@ def test_first_read_enqueue_failure_rolls_back_state_and_retries_once(tmp_path: 
             )
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == new_id
-            assert store.get_usual_senders(ch_id) == {"user:55", "user:66"}
+            assert _usual_senders(store, ch_id) == {"user:55", "user:66"}
             assert len(_outbox_payloads(store)) == 1
 
             await rt.run_poll()
@@ -4826,8 +4839,8 @@ def test_sweep_enqueue_failure_rolls_back_state_and_retries_once(tmp_path: Path)
             assert fail is False
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == old_id
-            assert store.get_usual_senders(ch_id, now=clock.utc) == {"user:111"}
-            assert store.get_usual_senders(ch_id, now=clock.utc + dt.timedelta(days=2)) == set()
+            assert _usual_senders(store, ch_id, now=clock.utc) == {"user:111"}
+            assert _usual_senders(store, ch_id, now=clock.utc + dt.timedelta(days=2)) == set()
             assert _outbox_payloads(store) == []
             assert emitted == []
 
@@ -4836,8 +4849,8 @@ def test_sweep_enqueue_failure_rolls_back_state_and_retries_once(tmp_path: Path)
             assert emitted[0].links[0].url.endswith(f"/{ch_id}/{unusual_msg_id}")
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == unusual_msg_id
-            assert store.get_usual_senders(ch_id, now=clock.utc) == {"user:111", "user:222"}
-            assert store.get_usual_senders(ch_id, now=clock.utc + dt.timedelta(days=2)) == {
+            assert _usual_senders(store, ch_id, now=clock.utc) == {"user:111", "user:222"}
+            assert _usual_senders(store, ch_id, now=clock.utc + dt.timedelta(days=2)) == {
                 "user:111",
                 "user:222",
             }
@@ -4898,7 +4911,7 @@ def test_live_enqueue_failure_rolls_back_state_and_next_poll_retries_once(
             assert fail is False
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == old_id
-            assert store.get_usual_senders(ch_id) == set()
+            assert _usual_senders(store, ch_id) == set()
             assert _outbox_payloads(store) == []
             assert emitted == []
 
@@ -4907,7 +4920,7 @@ def test_live_enqueue_failure_rolls_back_state_and_next_poll_retries_once(
             assert emitted[0].links[0].url.endswith(f"/{ch_id}/{msg_id}")
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == msg_id
-            assert store.get_usual_senders(ch_id) == {"user:333"}
+            assert _usual_senders(store, ch_id) == {"user:333"}
             assert len(_outbox_payloads(store)) == 1
 
             await rt.run_poll()
@@ -4975,7 +4988,7 @@ def test_cancellation_during_member_lookup_leaves_state_unchanged_and_retries_on
             results = await asyncio.gather(task, return_exceptions=True)
             assert isinstance(results[0], asyncio.CancelledError)
             assert store.get_channel(ch_id) is None
-            assert store.get_usual_senders(ch_id) == set()
+            assert _usual_senders(store, ch_id) == set()
             assert _outbox_payloads(store) == []
             assert emitted == []
 
@@ -4986,7 +4999,7 @@ def test_cancellation_during_member_lookup_leaves_state_unchanged_and_retries_on
             assert emitted[0].links[0].url.endswith(f"/{ch_id}/{msg_id}")
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == msg_id
-            assert store.get_usual_senders(ch_id) == {"user:66"}
+            assert _usual_senders(store, ch_id) == {"user:66"}
             assert len(_outbox_payloads(store)) == 1
 
             await rt.run_poll()
@@ -5052,7 +5065,7 @@ def test_live_cancellation_during_member_lookup_requires_sweep(tmp_path: Path) -
             assert isinstance(results[0], asyncio.CancelledError)
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == old_id
-            assert store.get_usual_senders(ch_id) == set()
+            assert _usual_senders(store, ch_id) == set()
             assert _outbox_payloads(store) == []
             assert emitted == []
 
@@ -5069,7 +5082,7 @@ def test_live_cancellation_during_member_lookup_requires_sweep(tmp_path: Path) -
             assert emitted[0].links[0].url.endswith(f"/{ch_id}/{msg_id}")
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == msg_id
-            assert store.get_usual_senders(ch_id) == {"user:444"}
+            assert _usual_senders(store, ch_id) == {"user:444"}
             assert len(_outbox_payloads(store)) == 1
 
     asyncio.run(_run())
@@ -5121,7 +5134,7 @@ def test_live_failure_then_later_live_message_retries_on_sweep(tmp_path: Path) -
             assert cast(Any, rt)._poll_wake.is_set()
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == old_id
-            assert store.get_usual_senders(ch_id) == set()
+            assert _usual_senders(store, ch_id) == set()
             assert _outbox_payloads(store) == []
             assert emitted == []
 
@@ -5137,7 +5150,7 @@ def test_live_failure_then_later_live_message_retries_on_sweep(tmp_path: Path) -
             assert any(url.endswith(f"/{ch_id}/{m2_id}") for url in urls)
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == m2_id
-            assert store.get_usual_senders(ch_id) == {"user:555", "user:666"}
+            assert _usual_senders(store, ch_id) == {"user:555", "user:666"}
             assert len(_outbox_payloads(store)) == 2
 
             await rt.run_poll()
@@ -5225,7 +5238,7 @@ def test_live_failure_with_lock_waiter_retries_both_on_sweep(tmp_path: Path) -> 
             assert any(url.endswith(f"/{ch_id}/{m2_id}") for url in urls)
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == m2_id
-            assert store.get_usual_senders(ch_id) == {"user:555", "user:666"}
+            assert _usual_senders(store, ch_id) == {"user:555", "user:666"}
 
     asyncio.run(_run())
 
@@ -5275,7 +5288,7 @@ def test_failed_member_lookup_still_alerts_after_atomic_retry(tmp_path: Path) ->
             await rt.run_poll()
             assert fail is False
             assert store.get_channel(ch_id) is None
-            assert store.get_usual_senders(ch_id) == set()
+            assert _usual_senders(store, ch_id) == set()
             assert _outbox_payloads(store) == []
             assert emitted == []
 
@@ -5285,7 +5298,7 @@ def test_failed_member_lookup_still_alerts_after_atomic_retry(tmp_path: Path) ->
             assert backend.rest_member_calls.count((SERVER_ID, sender_id)) >= 2
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == msg_id
-            assert store.get_usual_senders(ch_id) == {"user:66"}
+            assert _usual_senders(store, ch_id) == {"user:66"}
             assert len(_outbox_payloads(store)) == 1
 
             await rt.run_poll()
@@ -5478,7 +5491,7 @@ def test_failed_sweep_blocks_live_until_poll_retries(tmp_path: Path) -> None:
             assert fail is False
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == old_id
-            assert store.get_usual_senders(ch_id) == set()
+            assert _usual_senders(store, ch_id) == set()
             assert _outbox_payloads(store) == []
             assert emitted == []
             # No special readable-cache exclusion: needs-sweep blocks live instead.
@@ -5501,7 +5514,7 @@ def test_failed_sweep_blocks_live_until_poll_retries(tmp_path: Path) -> None:
             assert sorted(message_ids) == [missed_id, live_id]
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == live_id
-            assert store.get_usual_senders(ch_id) == {"user:222", "user:333"}
+            assert _usual_senders(store, ch_id) == {"user:222", "user:333"}
             assert len(_outbox_payloads(store)) == 2
 
             await rt.run_poll()
@@ -5609,7 +5622,7 @@ def test_stale_poll_does_not_repopulate_readables_after_disconnect(tmp_path: Pat
             assert sorted(message_ids) == [missed_id, live_id]
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == live_id
-            assert store.get_usual_senders(ch_id) == {"user:222", "user:333"}
+            assert _usual_senders(store, ch_id) == {"user:222", "user:333"}
             assert len(_outbox_payloads(store)) == 2
 
     asyncio.run(_run())
@@ -5704,7 +5717,7 @@ def test_live_during_failed_sweep_waits_for_poll_retry(tmp_path: Path, when: str
             assert sorted(message_ids) == [m0_id, m1_id]
             row = store.get_channel(ch_a)
             assert row is not None and row.watermark == m1_id
-            assert store.get_usual_senders(ch_a) == {"user:222", "user:333"}
+            assert _usual_senders(store, ch_a) == {"user:222", "user:333"}
 
             await rt.run_poll()
             assert len(emitted) == 2
@@ -5797,7 +5810,7 @@ def test_config_aborted_sweep_blocks_live_until_poll_retries(tmp_path: Path) -> 
             assert sorted(message_ids) == [missed_id, live_id]
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == live_id
-            assert store.get_usual_senders(ch_id) == {"user:222", "user:333"}
+            assert _usual_senders(store, ch_id) == {"user:222", "user:333"}
             assert len(_outbox_payloads(store)) == 2
 
     asyncio.run(_run())
@@ -5870,7 +5883,7 @@ def test_live_cancellation_while_waiting_for_lock_forces_sweep(tmp_path: Path) -
             assert sorted(message_ids) == [m1_id, m2_id]
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == m2_id
-            assert store.get_usual_senders(ch_id) == {"user:444", "user:555"}
+            assert _usual_senders(store, ch_id) == {"user:444", "user:555"}
             assert len(_outbox_payloads(store)) == 2
 
     asyncio.run(_run())
@@ -6000,5 +6013,227 @@ def test_slow_watched_bot_lookup_does_not_stop_channel_sweeps(
             await rt.run_poll()
             urls = [alert.links[0].url for alert in emitted if alert.links]
             assert [url for url in urls if url.endswith(f"/{ch_id}/{msg_id}")]
+
+    asyncio.run(_run())
+
+
+def test_setup_alerts_rolls_back_dm_change_when_a_later_option_is_invalid(tmp_path: Path) -> None:
+    from community_watcher.setup_state import SetupController
+
+    class _Resp:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, Any]] = []
+            self.deferred = False
+
+        async def send_message(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+        async def defer(self, **kwargs: Any) -> None:
+            self.deferred = True
+
+    class _Followup:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, Any]] = []
+
+        async def send(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+    class _Inter:
+        def __init__(self) -> None:
+            self.user = SimpleNamespace(id=int(OPERATOR_ID))
+            self.guild = SimpleNamespace(
+                id=int(SERVER_ID), name="Owner Server", owner_id=int(OPERATOR_ID)
+            )
+            self.response = _Resp()
+            self.followup = _Followup()
+
+    async def _run() -> None:
+        env = {
+            "DISCORD_TOKEN": "FAKE_ATOMIC_TOKEN",
+            "WATCH_SERVERS": SERVER_ID,
+            "SLACK_WEBHOOK_URL": "https://hooks.slack.com/services/T1/B1/tok",
+        }
+        with Store(tmp_path / "alert_atomic.db") as store:
+            ctrl = SetupController(store=store, env=env)
+            reloaded: list[AppConfig] = []
+            audit: list[Alert] = []
+
+            async def _on_updated(cfg: AppConfig) -> None:
+                reloaded.append(cfg)
+
+            client = DiscordPyClient(
+                config=ctrl.current_config(),
+                setup_controller=ctrl,
+                on_config_updated=_on_updated,
+                enqueue_audit_alert=audit.append,
+            )
+            try:
+                grp = cast(Any, client.tree.get_command("setup"))
+                dm_user = SimpleNamespace(id=444444444444444444)
+                bad_inter = _Inter()
+                await grp.alerts.callback(
+                    grp, bad_inter, dm_add=dm_user, slack_mention="<https://evil.example|click>"
+                )
+                assert len(bad_inter.response.messages) == 1
+                assert "Invalid alert option" in bad_inter.response.messages[0]["content"]
+                assert bad_inter.response.messages[0]["ephemeral"] is True
+                assert not any(
+                    isinstance(d, DiscordDmAlertConfig) for d in ctrl.current_config().alerts
+                )
+                assert reloaded == []
+                assert audit == []
+
+                ok_inter = _Inter()
+                await grp.alerts.callback(grp, ok_inter, dm_add=dm_user, slack_mention="<!here>")
+                assert len(ok_inter.followup.messages) == 1
+                cfg = ctrl.current_config()
+                dm_dest = next(d for d in cfg.alerts if isinstance(d, DiscordDmAlertConfig))
+                assert "444444444444444444" in dm_dest.users
+                slack_dest = next(d for d in cfg.alerts if isinstance(d, SlackAlertConfig))
+                assert slack_dest.mention == "<!here>"
+                assert len(audit) == 1
+                assert len(reloaded) == 1
+            finally:
+                await client.close()
+
+    asyncio.run(_run())
+
+
+def test_apply_setup_change_reloads_latest_config_after_concurrent_write(tmp_path: Path) -> None:
+    from community_watcher.setup_state import SetupController
+
+    async def _run() -> None:
+        env = {"DISCORD_TOKEN": "FAKE_STALE_TOKEN", "WATCH_SERVERS": SERVER_ID}
+        with Store(tmp_path / "stale_cfg.db") as store:
+            ctrl = SetupController(store=store, env=env)
+            stale = ctrl.current_config()
+            ctrl.add_dm_user("444444444444444444")
+            applied: list[AppConfig] = []
+            audit: list[Alert] = []
+
+            async def _on_updated(cfg: AppConfig) -> None:
+                applied.append(cfg)
+
+            client = DiscordPyClient(
+                config=stale,
+                setup_controller=ctrl,
+                on_config_updated=_on_updated,
+                enqueue_audit_alert=audit.append,
+            )
+            try:
+                await client.apply_setup_change(
+                    guild=cast(Any, SimpleNamespace(id=int(SERVER_ID), name="Owner Server")),
+                    actor_id=OPERATOR_ID,
+                    new_config=stale,
+                    summary="stale snapshot",
+                )
+                assert len(applied) == 1
+                dm_dest = next(d for d in applied[0].alerts if isinstance(d, DiscordDmAlertConfig))
+                assert "444444444444444444" in dm_dest.users
+                assert client.current_config == applied[0]
+                assert len(audit) == 1
+            finally:
+                await client.close()
+
+    asyncio.run(_run())
+
+
+def test_setup_modules_defers_enabling_modules_until_restart_when_intents_missing(
+    tmp_path: Path,
+) -> None:
+    from community_watcher.setup_state import SetupController
+
+    class _Resp:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, Any]] = []
+            self.deferred = False
+
+        async def send_message(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+        async def defer(self, **kwargs: Any) -> None:
+            self.deferred = True
+
+    class _Followup:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, Any]] = []
+
+        async def send(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+    class _Inter:
+        def __init__(self) -> None:
+            self.user = SimpleNamespace(id=int(OPERATOR_ID))
+            self.guild = SimpleNamespace(
+                id=int(SERVER_ID), name="Owner Server", owner_id=int(OPERATOR_ID)
+            )
+            self.response = _Resp()
+            self.followup = _Followup()
+
+    async def _run() -> None:
+        env = {
+            "DISCORD_TOKEN": "FAKE_INTENT_TOKEN",
+            "WATCH_SERVERS": SERVER_ID,
+            "WATCH_OFFLINE": "false",
+        }
+        with Store(tmp_path / "intent_guard.db") as store:
+            ctrl = SetupController(store=store, env=env)
+            cfg = ctrl.current_config()
+            reloaded: list[AppConfig] = []
+            audit: list[Alert] = []
+
+            async def _on_updated(new_cfg: AppConfig) -> None:
+                reloaded.append(new_cfg)
+
+            client = DiscordPyClient(
+                config=cfg,
+                setup_controller=ctrl,
+                on_config_updated=_on_updated,
+                enqueue_audit_alert=audit.append,
+            )
+            try:
+                assert client.intents.presences is False
+                grp = cast(Any, client.tree.get_command("setup"))
+                saved = _Inter()
+                await grp.modules.callback(grp, saved, offline=True)
+                assert saved.response.deferred is True
+                assert len(saved.followup.messages) == 1
+                message = saved.followup.messages[0]["content"]
+                assert "Restart the watcher" in message
+                assert "stays off until restart" in message
+                assert saved.followup.messages[0]["ephemeral"] is True
+                # Saved for the next start; the running client stays masked until restart.
+                assert ctrl.current_config().modules.bot_watch.offline is True
+                assert client.current_config.modules.bot_watch.offline is False
+                assert reloaded[-1].modules.bot_watch.offline is False
+                assert len(audit) == 1
+
+                restarted = DiscordPyClient(config=ctrl.current_config(), setup_controller=ctrl)
+                try:
+                    assert restarted.intents.presences is True
+                    assert restarted.current_config.modules.bot_watch.offline is True
+                finally:
+                    await restarted.close()
+
+                # /setup status marks saved-but-masked modules as restart pending.
+                status_inter = _Inter()
+                await grp.status.callback(grp, status_inter)
+                assert len(status_inter.response.messages) == 1
+                status_text = status_inter.response.messages[0]["content"]
+                assert "restart pending; off now" in status_text
+
+                # A later unrelated command still warns while the saved module is masked off.
+                allowed = _Inter()
+                await grp.modules.callback(grp, allowed, this_server=False)
+                assert allowed.response.deferred is True
+                assert len(allowed.followup.messages) == 1
+                assert "Restart the watcher" in allowed.followup.messages[0]["content"]
+                assert len(audit) == 2
+                assert len(reloaded) == 2
+                assert ctrl.current_config().servers == ()
+                assert reloaded[-1].modules.bot_watch.offline is False
+                assert client.current_config.modules.bot_watch.offline is False
+            finally:
+                await client.close()
 
     asyncio.run(_run())

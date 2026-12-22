@@ -251,11 +251,6 @@ class DeliveryManager:
                             self._worker_loop(st), name=f"delivery-{st.config.name}"
                         )
 
-    def is_destination_failing(self, name: str) -> bool:
-        """Return True if destination `name` is currently in a failing or disabled state."""
-        st = self._states.get(name)
-        return False if st is None else st.failing
-
     def destination_had_failure(self, name: str) -> bool:
         """Return True if destination `name` was disabled, refused, or stalled during this run."""
         st = self._states.get(name)

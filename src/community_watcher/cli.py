@@ -72,6 +72,7 @@ from community_watcher.gateway import (
     inspect_for_discover,
     inspect_live_check,
     map_discord_fatal_error,
+    mask_config_for_intents,
     required_intent_names,
     required_permission_names,
     required_permissions_int,
@@ -703,7 +704,9 @@ async def _cmd_check(
         print(f"Storage error: {type(exc).__name__}", file=stderr)
         return EX_CONFIG
 
-    warnings: list[StartupWarning] = list(collect_static_startup_warnings(config))
+    warnings: list[StartupWarning] = list(
+        collect_static_startup_warnings(config, env=None if _has_yaml_source(args, env) else env)
+    )
     for dest in config.alerts:
         if isinstance(dest, TelegramAlertConfig) and (
             validate_telegram_token(dest.token.get_secret_value()) is None
@@ -1165,7 +1168,7 @@ async def _cmd_run(
             len(config.alerts),
         )
 
-    for warn in collect_static_startup_warnings(config):
+    for warn in collect_static_startup_warnings(config, env=None if yaml_mode else env):
         logger.warning("startup_warning code=%s message=%s", warn.code, warn.message)
 
     loop = asyncio.get_running_loop()
@@ -1210,6 +1213,7 @@ async def _cmd_run(
 
         async def _apply_hot_config(new_cfg: AppConfig) -> None:
             nonlocal config
+            new_cfg = mask_config_for_intents(new_cfg, getattr(client, "intents", None))
             config = new_cfg
             _register_handler_secrets(handler, new_cfg.secret_values())
             new_senders = deps.sender_factory(new_cfg) if deps.sender_factory is not None else None

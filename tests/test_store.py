@@ -187,10 +187,9 @@ def test_retention_purges_remove_exact_expired_rows(tmp_path: Path) -> None:
         store.upsert_usual_sender(
             "100", "user:fresh", now - dt.timedelta(days=183) + dt.timedelta(seconds=1)
         )
-        # Verify is_usual_sender / get_usual_senders respect exact 183-day boundary even pre-purge
+        # Verify is_usual_sender respects the exact 183-day boundary even pre-purge
         assert store.is_usual_sender("100", "user:old", now=now) is False
         assert store.is_usual_sender("100", "user:fresh", now=now) is True
-        assert store.get_usual_senders("100", now=now) == {"user:fresh"}
 
         # Sender on channel 300 should cascade-delete when channel 300 is purged
         store.upsert_usual_sender("300", "user:on-purged-ch", now - dt.timedelta(days=1))
@@ -214,8 +213,8 @@ def test_retention_purges_remove_exact_expired_rows(tmp_path: Path) -> None:
         assert store.get_channel("200") is not None
         assert store.get_channel("300") is None
 
-        assert store.get_usual_senders("100") == {"user:fresh"}
-        assert store.get_usual_senders("300") == set()
+        assert store.is_usual_sender("100", "user:fresh", now=now) is True
+        assert store.is_usual_sender("300", "user:on-purged-ch", now=now) is False
 
         remaining = store.peek_oldest_outbox("slack")
         assert remaining is not None
@@ -273,7 +272,8 @@ def test_watermark_and_sender_update_roll_back_together_on_failure(tmp_path: Pat
         ch = store.get_channel("100")
         assert ch is not None
         assert ch.watermark == "1000"
-        assert store.get_usual_senders("100") == {"user:existing"}
+        assert store.is_usual_sender("100", "user:existing", now=now) is True
+        assert store.is_usual_sender("100", "user:new", now=now) is False
 
 
 def test_incidents_state_guard_outbox_lifecycle_and_meta_roundtrip(tmp_path: Path) -> None:

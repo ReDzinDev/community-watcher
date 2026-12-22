@@ -12,7 +12,12 @@ services:
       DATA_DIR: /data
       CONFIG_PATH: /app/config.yaml
     volumes:
-      - ./config.yaml:/app/config.yaml:ro
+      - type: bind
+        source: ./config.yaml
+        target: /app/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
       - cw-data:/data
 
 volumes:

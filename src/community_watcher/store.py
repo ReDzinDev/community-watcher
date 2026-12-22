@@ -575,23 +575,6 @@ class Store:
             ).fetchone()
             return row is not None
 
-    def get_usual_senders(self, channel_id: str, *, now: dt.datetime | None = None) -> set[str]:
-        with self._lock:
-            self._ensure_open()
-            if now is None:
-                rows = self._conn.execute(
-                    "SELECT sender_key FROM usual_senders WHERE channel_id = ?",
-                    (channel_id,),
-                ).fetchall()
-            else:
-                cutoff = format_utc(now - USUAL_SENDER_RETENTION)
-                rows = self._conn.execute(
-                    "SELECT sender_key FROM usual_senders "
-                    "WHERE channel_id = ? AND last_post_at > ?",
-                    (channel_id, cutoff),
-                ).fetchall()
-            return {str(r["sender_key"]) for r in rows}
-
     # --- Audit cursor ---
 
     def get_audit_cursor(self, server_id: str) -> str | None:

@@ -279,6 +279,23 @@ def build_invite_url(application_id: str, modules: ModulesConfig) -> str:
     )
 
 
+def mask_config_for_intents(config: AppConfig, intents: object) -> AppConfig:
+    """Keep modules needing gateway intents this client lacks off until the next restart."""
+    if not isinstance(intents, discord.Intents):
+        return config
+    modules = config.modules
+    bot_watch = modules.bot_watch
+    if bot_watch.offline_enabled and not intents.presences:
+        bot_watch = replace(bot_watch, offline=False)
+    bot_added = modules.bot_added
+    if (bot_watch.enabled or bot_added) and not intents.moderation:
+        bot_watch = replace(bot_watch, enabled=False)
+        bot_added = False
+    channel_watch = modules.channel_watch and bool(intents.guild_messages)
+    masked = ModulesConfig(bot_watch=bot_watch, bot_added=bot_added, channel_watch=channel_watch)
+    return config if masked == modules else replace(config, modules=masked)
+
+
 def snowflake_created_at(snowflake_id: str) -> dt.datetime:
     """Derive UTC account/object creation timestamp from a Discord snowflake ID."""
     ms = (int(snowflake_id) >> 22) + DISCORD_EPOCH_MS
@@ -469,6 +486,7 @@ class WatcherRuntime:
 
     def update_config(self, new_config: AppConfig) -> None:
         """Hot-reload monitoring config without dropping active incidents for kept targets."""
+        new_config = mask_config_for_intents(new_config, getattr(self._backend, "intents", None))
         prev_servers = dict(self._servers_by_id)
         was_audit = self._config.modules.bot_watch.enabled or self._config.modules.bot_added
         self._config_generation += 1
@@ -2404,6 +2422,7 @@ class _SetupGroup(app_commands.Group):
                 guild_name=guild.name,
                 watched_channel_count=ch_count,
                 catchup_failing=catchup_failing,
+                active_modules=self._client.current_config.modules,
             )
             view = _SetupStatusView(self._client, guild_id=guild.id)
             await interaction.response.send_message(
@@ -2494,11 +2513,11 @@ class _SetupGroup(app_commands.Group):
             )
             return
         summary = " ".join(summaries)
-        needed_intents = build_intents(new_cfg.modules).value
-        if needed_intents & ~self._client.intents.value:
+        needs_restart = bool(build_intents(new_cfg.modules).value & ~self._client.intents.value)
+        if needs_restart:
             summary += (
-                "\nNote: enabling this module requires a watcher restart/redeploy so "
-                "Discord subscribes to the newly required gateway intent."
+                "\nSaved. Restart the watcher to apply: a saved module needs a gateway intent "
+                "this running client did not connect with, so it stays off until restart."
             )
         await interaction.response.defer(ephemeral=True, thinking=True)
         await self._client.apply_setup_change(
@@ -2836,32 +2855,35 @@ class _SetupGroup(app_commands.Group):
         summaries: list[str] = []
         new_cfg = ctrl.current_config()
         try:
-            if dm_add is not None:
-                new_cfg, msg = ctrl.add_dm_user(str(dm_add.id))
-                summaries.append(msg)
-            if dm_remove is not None:
-                new_cfg, msg = ctrl.remove_dm_user(str(dm_remove.id))
-                summaries.append(msg)
-            if (
-                telegram_chat_id is not None
-                or webhook_mention_role is not None
-                or clear_webhook_mention_role
-                or slack_mention is not None
-                or telegram_mention is not None
-                or min_severity is not None
-            ):
-                new_cfg, msg = ctrl.update_alert_options(
-                    telegram_chat_id=telegram_chat_id,
-                    discord_mention_role=(
-                        str(webhook_mention_role.id) if webhook_mention_role is not None else None
-                    ),
-                    clear_discord_mention_role=clear_webhook_mention_role,
-                    slack_mention=slack_mention,
-                    telegram_mention=telegram_mention,
-                    dest_type=destination,
-                    min_severity=min_severity,
-                )
-                summaries.append(msg)
+            with ctrl.transaction():
+                if dm_add is not None:
+                    new_cfg, msg = ctrl.add_dm_user(str(dm_add.id))
+                    summaries.append(msg)
+                if dm_remove is not None:
+                    new_cfg, msg = ctrl.remove_dm_user(str(dm_remove.id))
+                    summaries.append(msg)
+                if (
+                    telegram_chat_id is not None
+                    or webhook_mention_role is not None
+                    or clear_webhook_mention_role
+                    or slack_mention is not None
+                    or telegram_mention is not None
+                    or min_severity is not None
+                ):
+                    new_cfg, msg = ctrl.update_alert_options(
+                        telegram_chat_id=telegram_chat_id,
+                        discord_mention_role=(
+                            str(webhook_mention_role.id)
+                            if webhook_mention_role is not None
+                            else None
+                        ),
+                        clear_discord_mention_role=clear_webhook_mention_role,
+                        slack_mention=slack_mention,
+                        telegram_mention=telegram_mention,
+                        dest_type=destination,
+                        min_severity=min_severity,
+                    )
+                    summaries.append(msg)
         except ValueError as exc:
             await interaction.response.send_message(
                 f"Invalid alert option: {exc}",
@@ -2946,12 +2968,13 @@ class DiscordPyClient(discord.Client):
             max_messages=None,
             max_ratelimit_timeout=30.0,
         )
-        self._config = config
+        self._config = mask_config_for_intents(config, self.intents)
         self._on_ready_callback = on_ready_callback
         self._setup_controller = setup_controller
         self._on_config_updated = on_config_updated
         self._enqueue_test_alerts = enqueue_test_alerts
         self._enqueue_audit_alert = enqueue_audit_alert
+        self._apply_lock = asyncio.Lock()
         self.runtime: WatcherRuntime | None = None
         self._ready_once = False
         self._gateway_connected = False
@@ -3028,6 +3051,7 @@ class DiscordPyClient(discord.Client):
                 changed = True
                 logger.info("guild_trust_revoked server=%s", sid)
         if changed:
+            latest_cfg = mask_config_for_intents(latest_cfg, self.intents)
             self._config = latest_cfg
             if self._on_config_updated is not None:
                 await self._on_config_updated(latest_cfg)
@@ -3093,7 +3117,7 @@ class DiscordPyClient(discord.Client):
 
     def update_config(self, new_config: AppConfig) -> None:
         """Update cached config reference after a `/setup` change."""
-        self._config = new_config
+        self._config = mask_config_for_intents(new_config, self.intents)
 
     async def _on_app_command_error(
         self,
@@ -3126,25 +3150,29 @@ class DiscordPyClient(discord.Client):
         summary: str,
     ) -> None:
         """Emit an un-suppressible audit trail alert before applying hot-reloaded config."""
-        logger.info("setup_updated server=%s actor=%s", guild.id, actor_id)
-        # Enqueue BEFORE swapping destinations/min_severity so a change that disables
-        # destinations or raises min_severity still alerts the pre-change destinations.
-        if self._enqueue_audit_alert is not None:
-            self._enqueue_audit_alert(
-                Alert(
-                    severity=Severity.LOW,
-                    title=f"Watcher setup updated in {guild.name}",
-                    lines=(
-                        f"Updated by server owner ({actor_id}).",
-                        summary,
-                    ),
-                    mention=False,
-                    bypass_min_severity=True,
+        async with self._apply_lock:
+            logger.info("setup_updated server=%s actor=%s", guild.id, actor_id)
+            if self._setup_controller is not None:
+                new_config = self._setup_controller.current_config()
+            new_config = mask_config_for_intents(new_config, self.intents)
+            # Enqueue BEFORE swapping destinations/min_severity so a change that disables
+            # destinations or raises min_severity still alerts the pre-change destinations.
+            if self._enqueue_audit_alert is not None:
+                self._enqueue_audit_alert(
+                    Alert(
+                        severity=Severity.LOW,
+                        title=f"Watcher setup updated in {guild.name}",
+                        lines=(
+                            f"Updated by server owner ({actor_id}).",
+                            summary,
+                        ),
+                        mention=False,
+                        bypass_min_severity=True,
+                    )
                 )
-            )
-        self._config = new_config
-        if self._on_config_updated is not None:
-            await self._on_config_updated(new_config)
+            self._config = new_config
+            if self._on_config_updated is not None:
+                await self._on_config_updated(new_config)
 
     def trigger_setup_test_alerts(self) -> str:
         """Queue `[TEST]` sample alerts and return a short ephemeral status message."""
@@ -3482,6 +3510,7 @@ class DiscordPyClient(discord.Client):
                     logger.info(
                         "guild_auto_enrolled server=%s presets=%d", guild.id, len(preset_keys)
                     )
+                    new_cfg = mask_config_for_intents(new_cfg, self.intents)
                     self._config = new_cfg
                     if self._on_config_updated is not None:
                         await self._on_config_updated(new_cfg)
@@ -3508,6 +3537,7 @@ class DiscordPyClient(discord.Client):
         self.tree.clear_commands(guild=after)
         if any(s.id == sid for s in self._config.servers):
             new_cfg, _ = self._setup_controller.set_server_enabled(sid, enabled=False)
+            new_cfg = mask_config_for_intents(new_cfg, self.intents)
             self._config = new_cfg
             if self._on_config_updated is not None:
                 await self._on_config_updated(new_cfg)

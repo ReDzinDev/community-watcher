@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import cast
 
@@ -19,6 +19,7 @@ from community_watcher.config import (
     DiscordWebhookAlertConfig,
     SecretStr,
     Severity,
+    TelegramAlertConfig,
 )
 from community_watcher.delivery.base import HTTP_TIMEOUT_SECONDS, MAX_RESPONSE_BYTES, read_capped
 from community_watcher.store import Store, StoreError, format_utc, parse_utc
@@ -149,9 +150,15 @@ def handle_fatal_error(
     return True, EX_CONFIG
 
 
-def collect_static_startup_warnings(config: AppConfig) -> tuple[StartupWarning, ...]:
+def collect_static_startup_warnings(
+    config: AppConfig, *, env: Mapping[str, str] | None = None
+) -> tuple[StartupWarning, ...]:
     """Return startup warnings derivable solely from config (safe for offline `check`)."""
     warnings: list[StartupWarning] = []
+    if not config.alerts:
+        warnings.append(
+            StartupWarning("no_alert_destinations", "No alert destinations configured.")
+        )
     if config.alerts and all(
         isinstance(dest, (DiscordWebhookAlertConfig, DiscordDmAlertConfig))
         for dest in config.alerts
@@ -165,6 +172,19 @@ def collect_static_startup_warnings(config: AppConfig) -> tuple[StartupWarning, 
                 ),
             )
         )
+    if env is not None and not any(isinstance(d, TelegramAlertConfig) for d in config.alerts):
+        token_set = bool(env.get("TELEGRAM_BOT_TOKEN", "").strip(" \t\r\n\ufeff"))
+        chat_set = bool(
+            env.get("TELEGRAM_CHAT_ID", "").strip(" \t\r\n\ufeff") or config.telegram_chat_id
+        )
+        if token_set != chat_set:
+            missing = "TELEGRAM_CHAT_ID" if token_set else "TELEGRAM_BOT_TOKEN"
+            warnings.append(
+                StartupWarning(
+                    "telegram_half_configured",
+                    f"Telegram is not active: {missing} is not set (set it or use /setup alerts).",
+                )
+            )
     return tuple(warnings)
 
 

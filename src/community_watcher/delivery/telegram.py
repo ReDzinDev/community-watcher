@@ -107,10 +107,6 @@ class TelegramSender:
     def startup_disabled_reason(self) -> str | None:
         return self._disabled_reason
 
-    @property
-    def current_chat_id(self) -> str:
-        return self._chat_id
-
     def set_chat_migrated_callback(self, callback: ChatMigratedCallback | None) -> None:
         self._on_chat_migrated = callback
 

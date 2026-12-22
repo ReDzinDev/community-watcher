@@ -60,6 +60,8 @@ The fastest way to deploy is **Zero-YAML mode**: provide only environment variab
 | `SLACK_MIN_SEVERITY`, `TELEGRAM_MIN_SEVERITY`, `DISCORD_WEBHOOK_MIN_SEVERITY`, `DISCORD_DM_MIN_SEVERITY` | Optional | Per-destination minimum alert severity (`low`, `medium`, or `high`; default `low`), collectively `*_MIN_SEVERITY` |
 | `HEARTBEAT_URL` | Optional | External dead-man's-switch `https://...` ping URL (Healthchecks.io, Better Stack, etc.); pings stop automatically if every alert destination is failing |
 
+> **`/setup` vs env precedence:** Values saved via `/setup` are stored in SQLite and take precedence over the corresponding `WATCH_*` and alert-option env vars on later starts. Change them via `/setup` (or use a fresh `DATA_DIR`) rather than relying on editing those env vars once `/setup` has written them.
+
 > **Single-tenant note:** `community-watcher` runs as a single-tenant instance. In Zero-YAML mode, `/setup modules` and `/setup alerts` control instance-wide settings—only add servers to `WATCH_SERVERS` whose owners are trusted with instance-wide alert destinations and module switches.
 
 ### 3. Finish setup in Discord with `/setup`
@@ -115,6 +117,8 @@ If you prefer declarative, read-only configuration checked into a private ops re
 
 You can also pass inline non-secret YAML via `CONFIG_YAML` or a custom path via `CONFIG_PATH`.
 
+The included `docker-compose.yml` is for YAML config mode: it mounts `config.yaml` read-only with `create_host_path: false`, so a missing file fails cleanly instead of Docker creating a directory at that path. For Zero-YAML mode under Compose, remove `CONFIG_PATH` and the `config.yaml` volume mount.
+
 ### Prebuilt GHCR image (signed releases)
 
 The release workflow publishes multi-arch images on signed `v*` tags, for example
@@ -137,7 +141,12 @@ services:
       DATA_DIR: /data
       CONFIG_PATH: /app/config.yaml
     volumes:
-      - ./config.yaml:/app/config.yaml:ro
+      - type: bind
+        source: ./config.yaml
+        target: /app/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
       - cw-data:/data
 
 volumes:
