@@ -457,9 +457,111 @@ def test_duplicate_yaml_keys_rejected_with_location() -> None:
     with pytest.raises(ConfigError) as exc_info:
         load_config_from_text(dup_top, env=_base_env())
     msg = str(exc_info.value)
-    assert "duplicate key 'modules'" in msg
-    assert "line " in msg and "column " in msg
-    with pytest.raises(ConfigError, match="duplicate key 'discord_token_env'"):
+    assert "duplicate key 'modules' at line 38, column 1" in msg
+    with pytest.raises(ConfigError, match="duplicate key 'discord_token_env' at line 2, column 1"):
         load_modules_from_text(
             "discord_token_env: DISCORD_TOKEN\ndiscord_token_env: DISCORD_TOKEN\n"
         )
+
+
+def _merge_config_yaml(servers_block: str) -> str:
+    return (
+        "modules:\n"
+        "  bot_watch: {enabled: false}\n"
+        "  bot_added: false\n"
+        "  channel_watch: false\n"
+        "servers:\n"
+        f"{servers_block}"
+        "alerts:\n"
+        "  - type: slack\n"
+        "    webhook_env: SLACK_WEBHOOK_URL\n"
+    )
+
+
+def test_yaml_merge_keys_allow_overrides_overlapping_merges_and_merged_anchors() -> None:
+    override = _merge_config_yaml(
+        "  - &one\n"
+        '    id: "111111111111111111"\n'
+        "    bots: [wick]\n"
+        "    channels: {auto: true, member_role: null, include: [], exclude: []}\n"
+        "  - <<: *one\n"
+        '    id: "222222222222222222"\n'
+    )
+    override_cfg = load_config_from_text(override, env=_base_env())
+    assert [s.id for s in override_cfg.servers] == [
+        "111111111111111111",
+        "222222222222222222",
+    ]
+    assert [[b.preset_key for b in s.bots] for s in override_cfg.servers] == [
+        ["wick"],
+        ["wick"],
+    ]
+    assert [s.channels.auto for s in override_cfg.servers] == [True, True]
+
+    overlapping = _merge_config_yaml(
+        "  - &one\n"
+        '    id: "111111111111111111"\n'
+        "    bots: [wick]\n"
+        "    channels: {auto: true, member_role: null, include: [], exclude: []}\n"
+        "  - &two\n"
+        '    id: "222222222222222222"\n'
+        "    bots: [dyno]\n"
+        "    channels: {auto: false, member_role: null, include: [], exclude: []}\n"
+        "  - <<: [*one, *two]\n"
+        '    id: "333333333333333333"\n'
+    )
+    overlapping_cfg = load_config_from_text(overlapping, env=_base_env())
+    assert [s.id for s in overlapping_cfg.servers] == [
+        "111111111111111111",
+        "222222222222222222",
+        "333333333333333333",
+    ]
+    assert [b.preset_key for b in overlapping_cfg.servers[2].bots] == ["dyno"]
+    assert overlapping_cfg.servers[2].channels.auto is False
+
+    merged_anchor = _merge_config_yaml(
+        "  - &base\n"
+        '    id: "111111111111111111"\n'
+        "    bots: [wick]\n"
+        "    channels: {auto: true, member_role: null, include: [], exclude: []}\n"
+        "  - &derived\n"
+        "    <<: *base\n"
+        '    id: "222222222222222222"\n'
+        "  - <<: *derived\n"
+        '    id: "333333333333333333"\n'
+    )
+    merged_cfg = load_config_from_text(merged_anchor, env=_base_env())
+    assert [s.id for s in merged_cfg.servers] == [
+        "111111111111111111",
+        "222222222222222222",
+        "333333333333333333",
+    ]
+    assert [[b.preset_key for b in s.bots] for s in merged_cfg.servers] == [
+        ["wick"],
+        ["wick"],
+        ["wick"],
+    ]
+
+
+def test_yaml_real_duplicate_key_next_to_merge_is_rejected_at_second_key() -> None:
+    duplicate = _merge_config_yaml(
+        "  - &one\n"
+        '    id: "111111111111111111"\n'
+        "    bots: [wick]\n"
+        "    channels: {auto: true, member_role: null, include: [], exclude: []}\n"
+        "  - <<: *one\n"
+        '    id: "222222222222222222"\n'
+        '    id: "333333333333333333"\n'
+    )
+    with pytest.raises(ConfigError) as exc_info:
+        load_config_from_text(duplicate, env=_base_env())
+    assert "duplicate key 'id' at line 12, column 5" in str(exc_info.value)
+
+
+@pytest.mark.parametrize("text", ["? [a, b]\n: 1\n", "token: {{ TOKEN }}\n"])
+def test_unhashable_yaml_keys_raise_clean_config_error(text: str) -> None:
+    with pytest.raises(ConfigError) as exc_info:
+        load_config_from_text(text, env=_base_env())
+    msg = str(exc_info.value)
+    assert "invalid YAML" in msg
+    assert "unhashable key" in msg

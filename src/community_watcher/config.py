@@ -251,6 +251,7 @@ class AppConfig:
     servers: tuple[ServerConfig, ...]
     alerts: tuple[AlertDestinationConfig, ...]
     heartbeat_url: SecretStr | None = None
+    telegram_chat_id: str | None = None
 
     def secret_values(self) -> tuple[str, ...]:
         """Return all resolved secret variants for redaction and tests."""
@@ -732,17 +733,53 @@ def _yaml_line_column(text: str, position: int) -> tuple[int, int]:
 class _UniqueKeyLoader(yaml.SafeLoader): ...
 
 
-def _construct_unique_mapping(loader: Any, node: Any, deep: bool = False) -> dict[object, object]:
-    loader.flatten_mapping(node)
-    mapping: dict[object, object] = {}
+def _construct_mapping_key(loader: Any, key_node: Any, deep: bool) -> object:
+    key: object = loader.construct_object(key_node, deep=deep)
+    try:
+        hash(key)
+    except TypeError:
+        mark = key_node.start_mark
+        raise ConfigError(
+            f"config: invalid YAML at line {mark.line + 1}, column {mark.column + 1}: "
+            "found unhashable key"
+        ) from None
+    return key
+
+
+def _check_mapping_node_keys(loader: Any, node: Any, deep: bool) -> None:
+    checked: set[int] = getattr(loader, "_checked_mapping_nodes", set())
+    node_id = id(node)
+    if node_id in checked:
+        return
+    checked.add(node_id)
+    loader._checked_mapping_nodes = checked
+    explicit_keys: set[object] = set()
     for key_node, value_node in node.value:
-        key: object = loader.construct_object(key_node, deep=deep)
-        if key in mapping:
+        if key_node.tag == "tag:yaml.org,2002:merge":
+            if isinstance(value_node, yaml.nodes.MappingNode):
+                _check_mapping_node_keys(loader, value_node, deep)
+            elif isinstance(value_node, yaml.nodes.SequenceNode):
+                for sub_node in value_node.value:
+                    if isinstance(sub_node, yaml.nodes.MappingNode):
+                        _check_mapping_node_keys(loader, sub_node, deep)
+            continue
+        key = _construct_mapping_key(loader, key_node, deep)
+        if key in explicit_keys:
             mark = key_node.start_mark
             raise ConfigError(
                 f"config: duplicate key {key!r} at line {mark.line + 1}, column {mark.column + 1}"
             )
-        mapping[key] = loader.construct_object(value_node, deep=deep)
+        explicit_keys.add(key)
+
+
+def _construct_unique_mapping(loader: Any, node: Any, deep: bool = False) -> dict[object, object]:
+    _check_mapping_node_keys(loader, node, deep)
+    loader.flatten_mapping(node)
+    mapping: dict[object, object] = {}
+    for key_node, value_node in node.value:
+        mapping[_construct_mapping_key(loader, key_node, deep=deep)] = loader.construct_object(
+            value_node, deep=deep
+        )
     return mapping
 
 

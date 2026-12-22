@@ -480,3 +480,23 @@ def test_static_startup_warnings_cover_missing_destinations_and_half_telegram() 
     assert any(
         w.code == "telegram_half_configured" and "TELEGRAM_BOT_TOKEN" in w.message for w in half2
     )
+
+
+def test_saved_telegram_chat_without_token_warns_and_mentions_in_setup_reply(
+    tmp_path: Path,
+) -> None:
+    from community_watcher.setup_state import SetupController, load_zero_yaml_config
+
+    env = {"DISCORD_TOKEN": "FAKE_DISCORD_TOKEN_ONLY"}
+    with Store(tmp_path / "saved_telegram.db") as store:
+        ctrl = SetupController(store=store, env=env)
+        _, reply = ctrl.update_alert_options(telegram_chat_id="-1009876543210")
+        assert "TELEGRAM_BOT_TOKEN" in reply
+        assert "not set" in reply
+
+        cfg = load_zero_yaml_config(env=env, store=store)
+        warnings = collect_static_startup_warnings(cfg, env=env)
+        assert any(
+            w.code == "telegram_half_configured" and "TELEGRAM_BOT_TOKEN" in w.message
+            for w in warnings
+        )

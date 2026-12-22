@@ -692,6 +692,7 @@ def load_zero_yaml_config(
         servers=tuple(servers),
         alerts=tuple(alerts),
         heartbeat_url=hb_url,
+        telegram_chat_id=global_state.telegram_chat_id,
     )
 
 
@@ -1113,10 +1114,13 @@ class SetupController:
             min_severity_by_type=sev_map,
         )
         self._store.set_setup_global(updated.to_json())
+        message = "Alert destination settings updated"
         if changes:
-            detail = ", ".join(changes)
-            return self.current_config(), f"Alert destination settings updated ({detail})."
-        return self.current_config(), "Alert destination settings updated."
+            message += f" ({', '.join(changes)})"
+        token_missing = not self._env.get("TELEGRAM_BOT_TOKEN", "").strip(_STRIP_CHARS)
+        if next_tg_chat is not None and token_missing:
+            message += ". TELEGRAM_BOT_TOKEN is not set; Telegram stays inactive until it is set"
+        return self.current_config(), f"{message}."
 
     def format_status_summary(
         self,

@@ -174,7 +174,9 @@ def collect_static_startup_warnings(
         )
     if env is not None and not any(isinstance(d, TelegramAlertConfig) for d in config.alerts):
         token_set = bool(env.get("TELEGRAM_BOT_TOKEN", "").strip(" \t\r\n\ufeff"))
-        chat_set = bool(env.get("TELEGRAM_CHAT_ID", "").strip(" \t\r\n\ufeff"))
+        chat_set = bool(
+            env.get("TELEGRAM_CHAT_ID", "").strip(" \t\r\n\ufeff") or config.telegram_chat_id
+        )
         if token_set != chat_set:
             missing = "TELEGRAM_CHAT_ID" if token_set else "TELEGRAM_BOT_TOKEN"
             warnings.append(
