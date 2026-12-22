@@ -35,6 +35,7 @@ from community_watcher.core.channels import (
     ChannelMessage,
     ChannelSnapshot,
     ChannelWatcher,
+    FindingsCommit,
     MessageKind,
     PermissionOverwrite,
     SenderKind,
@@ -86,6 +87,7 @@ OPERATOR_REFRESH_INTERVAL_SECONDS = 900.0
 QUERY_MEMBERS_BATCH_SIZE = 100
 SEEN_AUDIT_IDS_MAX = 2_000
 SWEEP_MAX_MESSAGES = 5_000
+MEMBER_LOOKUP_TIMEOUT_SECONDS = 5.0
 
 UNUSUAL_SENDER_NOTE = (
     "Usual senders are this channel's posters over the last 6 months. "
@@ -99,6 +101,10 @@ _FIRST_START_META_PREFIX = "audit_first_start:"
 
 class _PollConfigChanged(Exception):
     """Internal signal that /setup hot-reloaded config during an in-flight poll."""
+
+
+class _AlertEnqueueError(Exception):
+    """Internal marker that a channel alert could not be enqueued with its state commit."""
 
 
 class PresenceState(Enum):
@@ -455,6 +461,8 @@ class WatcherRuntime:
         self._catchup_entry_failures: dict[str, tuple[str, int]] = {}
         self._live_watcher_removed_gen: dict[str, int] = {}
         self._live_bot_removed_gen: dict[tuple[str, str], int] = {}
+        self._live_removal_intents: dict[str, int] = {}
+        self._gateway_epoch = 0
         self._poll_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._poll_wake = asyncio.Event()
@@ -470,6 +478,11 @@ class WatcherRuntime:
     def set_backend(self, backend: DiscordBackend) -> None:
         """Swap the underlying Discord backend (e.g. after a fresh client retry)."""
         self._backend = backend
+        self._gateway_epoch += 1
+
+    def note_gateway_state_change(self) -> None:
+        """Invalidate in-flight poll observations after a gateway availability/backend change."""
+        self._gateway_epoch += 1
 
     def update_config(self, new_config: AppConfig) -> None:
         """Hot-reload monitoring config without dropping active incidents for kept targets."""
@@ -657,9 +670,17 @@ class WatcherRuntime:
         if entry_id in self._seen_audit_ids:
             return False
         self._seen_audit_ids[entry_id] = None
-        if len(self._seen_audit_ids) > SEEN_AUDIT_IDS_MAX:
-            oldest = next(iter(self._seen_audit_ids))
-            del self._seen_audit_ids[oldest]
+        excess = len(self._seen_audit_ids) - SEEN_AUDIT_IDS_MAX
+        if excess > 0:
+            inflight: set[int] = set()
+            for ids in self._inflight_audit_ids.values():
+                inflight.update(ids)
+            for old_id in list(self._seen_audit_ids):
+                if excess <= 0 or old_id == entry_id:
+                    break
+                if int(old_id) not in inflight:
+                    del self._seen_audit_ids[old_id]
+                    excess -= 1
         return True
 
     def _is_incident_monitored(self, kind: IncidentKind, server_id: str, target_id: str) -> bool:
@@ -790,9 +811,13 @@ class WatcherRuntime:
                     return ch.name
         return channel_id
 
-    async def _safe_fetch_member(self, server_id: str, user_id: str) -> MemberLookupOutcome:
+    async def _safe_fetch_member(
+        self, server_id: str, user_id: str, *, timeout_seconds: float | None = None
+    ) -> MemberLookupOutcome:
         try:
-            return await self._backend.fetch_member(server_id, user_id)
+            return await asyncio.wait_for(
+                self._backend.fetch_member(server_id, user_id), timeout_seconds
+            )
         except Exception as exc:
             return MemberLookupOutcome(status=MemberLookupStatus.ERROR, error=type(exc).__name__)
 
@@ -812,36 +837,37 @@ class WatcherRuntime:
         except Exception:
             return None
 
-    async def _emit_incident_posts(
+    async def _prefetch_status_quotes(
+        self, observation: PollObservation, *, now: float
+    ) -> tuple[str | None, dict[str, str | None]]:
+        """Fetch status text for open MEDIUM posts before the poll transaction commits."""
+        needs_discord, bot_keys = self._tracker.pending_quote_targets(observation, now=now)
+        if not needs_discord:
+            return None, {}
+        urls = [DISCORD_STATUS_URL]
+        for server_id, bot_id in bot_keys:
+            bot = self._bot_config(server_id, bot_id)
+            if bot is not None and bot.status_page and bot.status_page not in urls:
+                urls.append(bot.status_page)
+        quotes = await asyncio.gather(*(self._fetch_status_quote(url) for url in urls))
+        return quotes[0], dict(zip(urls[1:], quotes[1:], strict=True))
+
+    def _emit_incident_posts(
         self,
         posts: Sequence[IncidentPost],
         *,
-        generation: int | None = None,
+        discord_status: str | None = None,
+        status_cache: dict[str, str | None] | None = None,
     ) -> None:
         if not posts:
             return
-        if generation is not None and not self._config_is_current(generation):
-            return
-        needs_discord_status = any(
-            not post.resolved
-            and post.kind in {IncidentKind.BOT_OFFLINE, IncidentKind.CANT_CHECK_SERVER}
-            for post in posts
-        )
-        discord_status = (
-            await self._fetch_status_quote(DISCORD_STATUS_URL) if needs_discord_status else None
-        )
-        status_cache: dict[str, str | None] = {}
-
+        cache = status_cache if status_cache is not None else {}
         for post in posts:
-            if generation is not None and not self._config_is_current(generation):
-                return
-            alert = await self._render_incident_post(
+            alert = self._render_incident_post(
                 post,
                 discord_status=discord_status,
-                status_cache=status_cache,
+                status_cache=cache,
             )
-            if generation is not None and not self._config_is_current(generation):
-                return
             logger.info(
                 "alert_enqueued kind=%s resolved=%s severity=%s items=%d",
                 post.kind.value,
@@ -907,17 +933,17 @@ class WatcherRuntime:
             is_resolved=post.resolved,
         )
 
-    async def _render_incident_post(
+    def _render_incident_post(
         self,
         post: IncidentPost,
         *,
         discord_status: str | None,
-        status_cache: dict[str, str | None] | None = None,
+        status_cache: dict[str, str | None],
     ) -> Alert:
         lines: list[str] = []
         links: list[AlertLink] = []
         seen_links: set[str] = set()
-        cache = status_cache if status_cache is not None else {}
+        cache = status_cache
 
         def _add_link(label: str, url: str) -> None:
             if url not in seen_links:
@@ -980,9 +1006,7 @@ class WatcherRuntime:
                     lines.append(f"{bot_label} ({item.key.target_id}) in {srv_label}: {state_txt}")
                     if bot is not None and bot.status_page:
                         _add_link(f"{bot.name} Status", bot.status_page)
-                        if bot.status_page not in cache:
-                            cache[bot.status_page] = await self._fetch_status_quote(bot.status_page)
-                        quote_txt = cache[bot.status_page]
+                        quote_txt = cache.get(bot.status_page)
                         if quote_txt:
                             lines.append(f"{bot.name} status: {quote_txt}")
             if not post.resolved and discord_status:
@@ -1043,82 +1067,62 @@ class WatcherRuntime:
             return _format_removal_detail(resolved)
         return "not found in the audit log"
 
-    async def _emit_unusual_sender_alerts(
+    async def _prepare_unusual_sender_alerts(
         self,
         findings: Sequence[UnusualSenderFinding],
         *,
         generation: int | None = None,
-    ) -> None:
+        wrap_enqueue_errors: bool = False,
+    ) -> FindingsCommit:
+        """Resolve member details before the transaction and return the sync commit callback."""
+        targets: dict[tuple[str, str], None] = {}
         for finding in findings:
-            if generation is not None and not self._config_is_current(generation):
-                return
-            msg = finding.message
-            srv_name = self._server_label(msg.server_id)
-            ch_name = self._channel_label(msg.server_id, msg.channel_id)
-            title = f"Unusual sender in #{ch_name} ({srv_name})"
-            lines: list[str] = []
-
-            if finding.found_on_first_read:
-                lines.append("Found when the watcher started watching this channel.")
-
             sender = finding.sender
             if sender.kind is SenderKind.WEBHOOK:
-                wh_name = msg.webhook_name or msg.author_name or "Webhook"
-                lines.append(f"Webhook: {wh_name} (ID: {sender.webhook_id})")
-                if msg.is_crosspost:
-                    lines.append("Crosspost from a followed channel.")
-            else:
-                if sender.kind is SenderKind.INTERACTION_USER:
-                    bot_label = msg.author_name or f"bot {sender.via_bot_id}"
-                    lines.append(f"Posted through {bot_label} with a command or button.")
-
-                uid = sender.user_id or msg.author_id
-                created = snowflake_created_at(uid)
-                outcome = await self._safe_fetch_member(msg.server_id, uid)
-                if outcome.status is MemberLookupStatus.FOUND and outcome.member is not None:
-                    mem = outcome.member
-                    bot_tag = " [bot]" if mem.is_bot else ""
-                    lines.append(
-                        f"Sender: {mem.display_name} (@{mem.username}, ID: {mem.user_id}){bot_tag}"
+                continue
+            uid = sender.user_id or finding.message.author_id
+            targets.setdefault((finding.message.server_id, uid), None)
+        outcomes: dict[tuple[str, str], MemberLookupOutcome] = {}
+        if targets:
+            keys = tuple(targets)
+            results = await asyncio.gather(
+                *(
+                    self._safe_fetch_member(
+                        server_id, uid, timeout_seconds=MEMBER_LOOKUP_TIMEOUT_SECONDS
                     )
-                    joined_str = (
-                        mem.joined_at.strftime("%Y-%m-%d %H:%M UTC")
-                        if mem.joined_at is not None
-                        else "unknown"
-                    )
-                    lines.append(
-                        f"Account created: {created.strftime('%Y-%m-%d %H:%M UTC')} | "
-                        f"Joined server: {joined_str}"
-                    )
-                    if mem.role_names:
-                        top_roles = ", ".join(mem.role_names[:5])
-                        lines.append(f"Roles (highest first): {top_roles}")
-                    else:
-                        lines.append("Roles: none")
-                elif outcome.status is MemberLookupStatus.NOT_FOUND:
-                    lines.append(
-                        f"Sender ID: {uid} (not in the server any more; "
-                        f"account created {created.strftime('%Y-%m-%d %H:%M UTC')})"
-                    )
-                else:
-                    lines.append(
-                        f"Sender ID: {uid} (member details unavailable; "
-                        f"account created {created.strftime('%Y-%m-%d %H:%M UTC')})"
-                    )
-
-            if generation is not None and not self._config_is_current(generation):
-                return
-            lines.append(UNUSUAL_SENDER_NOTE)
-            msg_url = (
-                f"https://discord.com/channels/{msg.server_id}/{msg.channel_id}/{msg.message_id}"
+                    for server_id, uid in keys
+                )
             )
-            alert = Alert(
-                severity=Severity.HIGH,
-                title=title,
-                lines=tuple(lines),
-                links=(AlertLink(label="Jump to message", url=msg_url),),
-                mention=True,
-            )
+            outcomes = dict(zip(keys, results, strict=True))
+        if generation is not None and not self._config_is_current(generation):
+            raise _PollConfigChanged
+
+        def _commit(actual_findings: tuple[UnusualSenderFinding, ...]) -> None:
+            try:
+                self._enqueue_unusual_sender_alerts(actual_findings, outcomes)
+            except Exception as exc:
+                if wrap_enqueue_errors:
+                    raise _AlertEnqueueError(type(exc).__name__) from exc
+                raise
+
+        return _commit
+
+    def _enqueue_unusual_sender_alerts(
+        self,
+        findings: Sequence[UnusualSenderFinding],
+        outcomes: Mapping[tuple[str, str], MemberLookupOutcome],
+    ) -> None:
+        for finding in findings:
+            outcome: MemberLookupOutcome | None = None
+            sender = finding.sender
+            if sender.kind is not SenderKind.WEBHOOK:
+                uid = sender.user_id or finding.message.author_id
+                outcome = outcomes.get(
+                    (finding.message.server_id, uid),
+                    MemberLookupOutcome(status=MemberLookupStatus.ERROR),
+                )
+            alert = self._render_unusual_sender_alert(finding, outcome)
+            msg = finding.message
             logger.info(
                 "alert_enqueued kind=unusual_sender server=%s channel=%s message=%s",
                 msg.server_id,
@@ -1126,6 +1130,78 @@ class WatcherRuntime:
                 msg.message_id,
             )
             self._enqueue_alert(alert)
+
+    def _render_unusual_sender_alert(
+        self,
+        finding: UnusualSenderFinding,
+        outcome: MemberLookupOutcome | None,
+    ) -> Alert:
+        msg = finding.message
+        srv_name = self._server_label(msg.server_id)
+        ch_name = self._channel_label(msg.server_id, msg.channel_id)
+        title = f"Unusual sender in #{ch_name} ({srv_name})"
+        lines: list[str] = []
+
+        if finding.found_on_first_read:
+            lines.append("Found when the watcher started watching this channel.")
+
+        sender = finding.sender
+        if sender.kind is SenderKind.WEBHOOK:
+            wh_name = msg.webhook_name or msg.author_name or "Webhook"
+            lines.append(f"Webhook: {wh_name} (ID: {sender.webhook_id})")
+            if msg.is_crosspost:
+                lines.append("Crosspost from a followed channel.")
+        else:
+            if sender.kind is SenderKind.INTERACTION_USER:
+                bot_label = msg.author_name or f"bot {sender.via_bot_id}"
+                lines.append(f"Posted through {bot_label} with a command or button.")
+
+            uid = sender.user_id or msg.author_id
+            created = snowflake_created_at(uid)
+            if (
+                outcome is not None
+                and outcome.status is MemberLookupStatus.FOUND
+                and outcome.member is not None
+            ):
+                mem = outcome.member
+                bot_tag = " [bot]" if mem.is_bot else ""
+                lines.append(
+                    f"Sender: {mem.display_name} (@{mem.username}, ID: {mem.user_id}){bot_tag}"
+                )
+                joined_str = (
+                    mem.joined_at.strftime("%Y-%m-%d %H:%M UTC")
+                    if mem.joined_at is not None
+                    else "unknown"
+                )
+                lines.append(
+                    f"Account created: {created.strftime('%Y-%m-%d %H:%M UTC')} | "
+                    f"Joined server: {joined_str}"
+                )
+                if mem.role_names:
+                    top_roles = ", ".join(mem.role_names[:5])
+                    lines.append(f"Roles (highest first): {top_roles}")
+                else:
+                    lines.append("Roles: none")
+            elif outcome is not None and outcome.status is MemberLookupStatus.NOT_FOUND:
+                lines.append(
+                    f"Sender ID: {uid} (not in the server any more; "
+                    f"account created {created.strftime('%Y-%m-%d %H:%M UTC')})"
+                )
+            else:
+                lines.append(
+                    f"Sender ID: {uid} (member details unavailable; "
+                    f"account created {created.strftime('%Y-%m-%d %H:%M UTC')})"
+                )
+
+        lines.append(UNUSUAL_SENDER_NOTE)
+        msg_url = f"https://discord.com/channels/{msg.server_id}/{msg.channel_id}/{msg.message_id}"
+        return Alert(
+            severity=Severity.HIGH,
+            title=title,
+            lines=tuple(lines),
+            links=(AlertLink(label="Jump to message", url=msg_url),),
+            mention=True,
+        )
 
     async def _grade_and_alert_bot_added(
         self,
@@ -1276,6 +1352,15 @@ class WatcherRuntime:
         inflight = self._inflight_audit_ids.setdefault(server_id, set())
         inflight.add(eid)
         completed = False
+        if (
+            entry.action in _REMOVAL_ACTIONS
+            and self._config.modules.bot_watch.enabled
+            and (
+                entry.action == "integration_delete"
+                or _match_watched_bot_for_audit(entry, srv.bots) is not None
+            )
+        ):
+            self._live_removal_intents[server_id] = self._live_removal_intents.get(server_id, 0) + 1
         try:
             if enrich is not None:
                 entry = await enrich(entry)
@@ -1302,15 +1387,14 @@ class WatcherRuntime:
                     detail = _format_removal_detail(resolved_entry, catchup=catchup)
                     key = (server_id, matched_bot.user_id)
                     self._live_bot_removed_gen[key] = self._live_bot_removed_gen.get(key, 0) + 1
-                    with self._store.transaction():
-                        posts = self._tracker.record_live_bot_removed(
-                            server_id=server_id,
-                            bot_id=matched_bot.user_id,
-                            detail=detail,
-                            now=now,
-                            utc_now=utc_now,
-                        )
-                        self._emit_sync_incident_posts(posts)
+                    self._tracker.record_live_bot_removed(
+                        server_id=server_id,
+                        bot_id=matched_bot.user_id,
+                        detail=detail,
+                        now=now,
+                        utc_now=utc_now,
+                        on_posts=self._emit_sync_incident_posts,
+                    )
                 completed = True
                 return
 
@@ -1559,13 +1643,12 @@ class WatcherRuntime:
         self._live_watcher_removed_gen[server_id] = (
             self._live_watcher_removed_gen.get(server_id, 0) + 1
         )
-        with self._store.transaction():
-            posts = self._tracker.record_live_watcher_removed(
-                server_id=server_id,
-                now=self._mono_clock(),
-                utc_now=self._utc_clock(),
-            )
-            self._emit_sync_incident_posts(posts)
+        self._tracker.record_live_watcher_removed(
+            server_id=server_id,
+            now=self._mono_clock(),
+            utc_now=self._utc_clock(),
+            on_posts=self._emit_sync_incident_posts,
+        )
 
     async def handle_guild_available(self, server_id: str) -> None:
         """Run audit catch-up when a previously unavailable watched server returns."""
@@ -1578,9 +1661,13 @@ class WatcherRuntime:
         readable_ids = self._readable_channel_ids.get(msg.server_id)
         if not readable_ids or msg.channel_id not in readable_ids:
             return
-        generation = self._config_generation
-        findings = await self._channel_watcher.handle_live_message(msg, now=self._utc_clock())
-        await self._emit_unusual_sender_alerts(findings, generation=generation)
+        try:
+            await self._channel_watcher.handle_live_message(
+                msg, now=self._utc_clock(), prepare_alerts=self._prepare_unusual_sender_alerts
+            )
+        except BaseException:
+            self.trigger_poll()
+            raise
 
     async def _poll_server(
         self,
@@ -1588,10 +1675,12 @@ class WatcherRuntime:
         *,
         utc_now: dt.datetime,
         generation: int,
+        gateway_epoch: int,
     ) -> ServerPollObservation | None:
         if not self._config_is_current(generation):
             return None
         wr_gen_start = self._live_watcher_removed_gen.get(srv.id, 0)
+        removal_intent_start = self._live_removal_intents.get(srv.id, 0)
         bot_gen_start = {
             bot.user_id: self._live_bot_removed_gen.get((srv.id, bot.user_id), 0)
             for bot in srv.bots
@@ -1739,6 +1828,15 @@ class WatcherRuntime:
                     raise _PollConfigChanged
                 return messages
 
+            async def _prepare_channel_alerts(
+                findings: tuple[UnusualSenderFinding, ...],
+            ) -> FindingsCommit:
+                return await self._prepare_unusual_sender_alerts(
+                    findings,
+                    generation=generation,
+                    wrap_enqueue_errors=True,
+                )
+
             for bad_id in watched_res.invalid_included:
                 channels_unwatchable.append(bad_id)
                 channel_errors.append(
@@ -1766,6 +1864,7 @@ class WatcherRuntime:
                             ch,
                             lambda cid=ch.channel_id: _fetch_first(cid),
                             now=utc_now,
+                            prepare_alerts=_prepare_channel_alerts,
                         )
                         if not self._config_is_current(generation):
                             return None
@@ -1778,24 +1877,24 @@ class WatcherRuntime:
                                 )
                             )
                             continue
-                        await self._emit_unusual_sender_alerts(
-                            outcome_fr.findings, generation=generation
-                        )
                     else:
-                        sweep_findings = await self._channel_watcher.handle_sweep(
+                        await self._channel_watcher.handle_sweep(
                             ch,
                             lambda wm, cid=ch.channel_id: _fetch_sweep(cid, wm),
                             now=utc_now,
+                            prepare_alerts=_prepare_channel_alerts,
                         )
                         if not self._config_is_current(generation):
                             return None
-                        await self._emit_unusual_sender_alerts(
-                            sweep_findings, generation=generation
-                        )
+                except _AlertEnqueueError as exc:
                     if not self._config_is_current(generation):
                         return None
-                    readable_now.add(ch.channel_id)
-                    channels_ok.append(ch.channel_id)
+                    logger.error(
+                        "channel_alert_enqueue server=%s channel=%s error=%s",
+                        srv.id,
+                        ch.channel_id,
+                        type(exc.__cause__).__name__ if exc.__cause__ is not None else "error",
+                    )
                 except _PollConfigChanged:
                     return None
                 except Exception as exc:
@@ -1811,8 +1910,16 @@ class WatcherRuntime:
                     channel_errors.append(
                         (ch.channel_id, f"Channel read error ({type(exc).__name__})")
                     )
+                    continue
+                if not self._config_is_current(generation):
+                    return None
+                readable_now.add(ch.channel_id)
+                channels_ok.append(ch.channel_id)
 
-            self._readable_channel_ids[srv.id] = readable_now
+            if self._gateway_epoch == gateway_epoch:
+                self._readable_channel_ids[srv.id] = readable_now
+            else:
+                self._readable_channel_ids.pop(srv.id, None)
 
             still_tracked_ids = active_ch_ids | set(watched_res.invalid_included)
             for rec in self._tracker.active_records():
@@ -1831,6 +1938,12 @@ class WatcherRuntime:
             self._readable_channel_ids.pop(srv.id, None)
             return ServerPollObservation(server_id=srv.id, watcher_removed=True)
 
+        if self._live_removal_intents.get(srv.id, 0) != removal_intent_start:
+            # A live removal started mid-poll; leave all watched bot states untouched this poll.
+            bots_online = []
+            bots_offline = []
+            bots_removed = []
+            removal_details = []
         stale_removed_bots = {
             uid
             for uid, start_gen in bot_gen_start.items()
@@ -1855,32 +1968,83 @@ class WatcherRuntime:
     async def run_poll(self) -> list[IncidentPost]:
         """Run one full poll across configured servers, emit alerts, and purge expired rows."""
         generation = self._config_generation
+        gateway_epoch = self._gateway_epoch
         utc_now = self._utc_clock()
         servers = self._config.servers
         server_obs: list[ServerPollObservation] = []
+        observed_gens: list[tuple[str, int, int, dict[str, int]]] = []
         for srv in servers:
             if not self._config_is_current(generation):
                 logger.info("poll_aborted reason=config_changed")
                 return []
-            obs = await self._poll_server(srv, utc_now=utc_now, generation=generation)
+            obs = await self._poll_server(
+                srv, utc_now=utc_now, generation=generation, gateway_epoch=gateway_epoch
+            )
             if obs is None or not self._config_is_current(generation):
                 logger.info("poll_aborted reason=config_changed")
                 return []
             server_obs.append(obs)
+            observed_gens.append(
+                (
+                    srv.id,
+                    self._live_watcher_removed_gen.get(srv.id, 0),
+                    self._live_removal_intents.get(srv.id, 0),
+                    {
+                        bot.user_id: self._live_bot_removed_gen.get((srv.id, bot.user_id), 0)
+                        for bot in srv.bots
+                    },
+                )
+            )
         if not self._config_is_current(generation):
             logger.info("poll_aborted reason=config_changed")
             return []
 
+        now = self._mono_clock()
+        observation = PollObservation(servers=tuple(server_obs))
+        discord_status, status_cache = await self._prefetch_status_quotes(observation, now=now)
+        if not self._config_is_current(generation):
+            logger.info("poll_aborted reason=config_changed")
+            return []
+        if self._gateway_epoch != gateway_epoch:
+            logger.info("poll_aborted reason=gateway_state_changed")
+            self.trigger_poll()
+            return []
+        for sid, wr_gen, removal_gen, bot_gens in observed_gens:
+            if (
+                self._live_watcher_removed_gen.get(sid, 0) != wr_gen
+                or self._live_removal_intents.get(sid, 0) != removal_gen
+                or any(
+                    self._live_bot_removed_gen.get((sid, bid), 0) != gen
+                    for bid, gen in bot_gens.items()
+                )
+            ):
+                logger.info("poll_aborted reason=live_removal")
+                self.trigger_poll()
+                return []
+
+        def _commit_posts(posts: list[IncidentPost]) -> None:
+            self._emit_incident_posts(
+                posts, discord_status=discord_status, status_cache=status_cache
+            )
+
+        # State changes and outbox inserts commit together; a failed enqueue rolls both back.
         posts = self._tracker.process_poll(
-            PollObservation(servers=tuple(server_obs)),
-            now=self._mono_clock(),
+            observation,
+            now=now,
             utc_now=utc_now,
+            on_posts=_commit_posts,
         )
-        await self._emit_incident_posts(posts, generation=generation)
         self._store.purge_expired(utc_now)
         if self._on_poll_complete is not None:
             await self._on_poll_complete()
         return posts
+
+
+def _note_gateway_state_change(runtime: WatcherRuntime | None) -> None:
+    if runtime is not None:
+        note = getattr(runtime, "note_gateway_state_change", None)
+        if callable(note):
+            note()
 
 
 def _map_channel_kind(channel: discord.abc.GuildChannel) -> ChannelKind:
@@ -3296,6 +3460,7 @@ class DiscordPyClient(discord.Client):
 
     async def on_ready(self) -> None:
         self._gateway_connected = True
+        _note_gateway_state_change(self.runtime)
         logger.info("gateway_ready user_id=%s guilds=%d", self.watcher_user_id, len(self.guilds))
         if self._setup_controller is not None and (
             not self.operator_ids or self._operator_team_refresh_due()
@@ -3387,6 +3552,7 @@ class DiscordPyClient(discord.Client):
     async def on_resumed(self) -> None:
         self._gateway_connected = True
         logger.info("gateway_resumed user_id=%s", self.watcher_user_id)
+        _note_gateway_state_change(self.runtime)
         if self.runtime is not None:
             self.runtime.mark_catchup_pending()
             for srv in self._config.servers:
@@ -3398,16 +3564,20 @@ class DiscordPyClient(discord.Client):
         if self.runtime is not None:
             self.runtime.clear_readable_channels()
             self.runtime.mark_catchup_pending()
+        _note_gateway_state_change(self.runtime)
         logger.warning("gateway_disconnected")
 
     async def on_guild_unavailable(self, guild: discord.Guild) -> None:
         if self.runtime is not None:
             self.runtime.clear_readable_channels(str(guild.id))
             self.runtime.mark_catchup_pending((str(guild.id),))
+        _note_gateway_state_change(self.runtime)
 
     async def on_guild_available(self, guild: discord.Guild) -> None:
         if self.runtime is not None:
             self.runtime.mark_catchup_pending((str(guild.id),))
+        _note_gateway_state_change(self.runtime)
+        if self.runtime is not None:
             await self.runtime.handle_guild_available(str(guild.id))
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:
