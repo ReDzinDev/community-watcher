@@ -1660,6 +1660,7 @@ class WatcherRuntime:
         *,
         utc_now: dt.datetime,
         generation: int,
+        gateway_epoch: int,
     ) -> ServerPollObservation | None:
         if not self._config_is_current(generation):
             return None
@@ -1879,6 +1880,8 @@ class WatcherRuntime:
                         ch.channel_id,
                         type(exc.__cause__).__name__ if exc.__cause__ is not None else "error",
                     )
+                    channels_ok.append(ch.channel_id)
+                    continue
                 except _PollConfigChanged:
                     return None
                 except Exception as exc:
@@ -1900,7 +1903,10 @@ class WatcherRuntime:
                 readable_now.add(ch.channel_id)
                 channels_ok.append(ch.channel_id)
 
-            self._readable_channel_ids[srv.id] = readable_now
+            if self._gateway_epoch == gateway_epoch:
+                self._readable_channel_ids[srv.id] = readable_now
+            else:
+                self._readable_channel_ids.pop(srv.id, None)
 
             still_tracked_ids = active_ch_ids | set(watched_res.invalid_included)
             for rec in self._tracker.active_records():
@@ -1958,7 +1964,9 @@ class WatcherRuntime:
             if not self._config_is_current(generation):
                 logger.info("poll_aborted reason=config_changed")
                 return []
-            obs = await self._poll_server(srv, utc_now=utc_now, generation=generation)
+            obs = await self._poll_server(
+                srv, utc_now=utc_now, generation=generation, gateway_epoch=gateway_epoch
+            )
             if obs is None or not self._config_is_current(generation):
                 logger.info("poll_aborted reason=config_changed")
                 return []

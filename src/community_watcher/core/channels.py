@@ -663,8 +663,7 @@ class ChannelWatcher:
             commit: FindingsCommit | None = None
             if prepare_alerts is not None:
                 candidates = self._preview_first_read_candidates(channel, history, now=now)
-                if candidates:
-                    commit = await prepare_alerts(candidates)
+                commit = await prepare_alerts(candidates)
             return self.process_first_read(channel, history, now=now, commit_findings=commit)
 
     async def handle_sweep(
@@ -686,8 +685,7 @@ class ChannelWatcher:
                 candidates = self._preview_new_messages_candidates(
                     channel.channel_id, messages, now=now
                 )
-                if candidates:
-                    commit = await prepare_alerts(candidates)
+                commit = await prepare_alerts(candidates)
             return self.process_new_messages(
                 channel.channel_id, messages, now=now, commit_findings=commit
             )
@@ -716,8 +714,7 @@ class ChannelWatcher:
                     candidates = self._preview_new_messages_candidates(
                         msg.channel_id, messages, now=now
                     )
-                    if candidates:
-                        commit = await prepare_alerts(candidates)
+                    commit = await prepare_alerts(candidates)
                 findings = self.process_new_messages(
                     msg.channel_id, messages, now=now, commit_findings=commit
                 )

@@ -6,6 +6,7 @@ import asyncio
 import datetime as dt
 import tempfile
 from pathlib import Path
+from typing import Any, cast
 
 import discord
 import pytest
@@ -742,3 +743,70 @@ def test_hypothesis_no_duplicate_handling_post_watermark_checked_and_gap_checked
         assert {f.sender.key for f in gap_findings} == distinct_gap_senders
         assert len(gap_findings) == len(distinct_gap_senders)
         assert watcher.process_new_messages("12", [*initial_msgs, *gap_msgs], now=recover_now) == ()
+
+
+def test_prepare_alerts_awaited_even_with_empty_preview_in_all_handles(tmp_path: Path) -> None:
+    async def _run() -> None:
+        now = dt.datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
+        with Store(tmp_path / "preview_mismatch.db") as store:
+            watcher = ChannelWatcher(store=store, watcher_user_id=WATCHER_ID)
+
+            def _empty_preview(*_args: object, **_kwargs: object) -> tuple[Any, ...]:
+                return ()
+
+            cast(Any, watcher)._preview_first_read_candidates = _empty_preview
+            cast(Any, watcher)._preview_new_messages_candidates = _empty_preview
+            called: list[tuple[object, ...]] = []
+            committed: list[tuple[str, ...]] = []
+
+            async def prepare(candidates: tuple[object, ...]) -> Any:
+                called.append(tuple(candidates))
+
+                def _commit(findings: tuple[Any, ...]) -> None:
+                    committed.append(tuple(f.message.message_id for f in findings))
+
+                return _commit
+
+            ch_first = ChannelSnapshot(
+                "13", "111", "new-channel", ChannelKind.ANNOUNCEMENT, (), last_message_id="300"
+            )
+            first_msg = _msg(
+                300,
+                created_at=now - dt.timedelta(hours=1),
+                author_id="88",
+                channel_id="13",
+            )
+
+            async def fetch_history() -> list[ChannelMessage]:
+                return [first_msg]
+
+            first_out = await watcher.handle_first_read(
+                ch_first, fetch_history, now=now, prepare_alerts=prepare
+            )
+            assert [f.message.message_id for f in first_out.findings] == ["300"]
+
+            store.upsert_channel("12", "111", "100", first_watched_at=now - dt.timedelta(days=1))
+            ch = ChannelSnapshot(
+                "12", "111", "ann", ChannelKind.ANNOUNCEMENT, (), last_message_id="200"
+            )
+            sweep_msg = _msg(200, created_at=now, author_id="77", channel_id="12")
+
+            async def fetch_after(wm: str) -> list[ChannelMessage]:
+                assert wm == "100"
+                return [sweep_msg]
+
+            sweep_findings = await watcher.handle_sweep(
+                ch, fetch_after, now=now, prepare_alerts=prepare
+            )
+            assert [f.message.message_id for f in sweep_findings] == ["200"]
+
+            live_msg = _msg(201, created_at=now, author_id="78", channel_id="12")
+            live_findings = await watcher.handle_live_message(
+                live_msg, now=now, prepare_alerts=prepare
+            )
+            assert [f.message.message_id for f in live_findings] == ["201"]
+
+            assert called == [(), (), ()]
+            assert committed == [("300",), ("200",), ("201",)]
+
+    asyncio.run(_run())
