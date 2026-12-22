@@ -4679,6 +4679,18 @@ def _channel_message(
     )
 
 
+def _outbox_payloads(store: Store, destination: str = "test") -> list[str]:
+    rows = (
+        cast(Any, store)
+        ._conn.execute(
+            "SELECT payload_json FROM outbox WHERE destination = ? ORDER BY id ASC",
+            (destination,),
+        )
+        .fetchall()
+    )
+    return [str(row[0]) for row in rows]
+
+
 def test_first_read_enqueue_failure_rolls_back_state_and_retries_once(tmp_path: Path) -> None:
     async def _run() -> None:
         clock = _FakeClock()
@@ -4740,7 +4752,7 @@ def test_first_read_enqueue_failure_rolls_back_state_and_retries_once(tmp_path: 
             assert fail is False
             assert store.get_channel(ch_id) is None
             assert store.get_usual_senders(ch_id) == set()
-            assert store.list_outbox("test") == []
+            assert _outbox_payloads(store) == []
             assert emitted == []
 
             await rt.run_poll()
@@ -4757,11 +4769,11 @@ def test_first_read_enqueue_failure_rolls_back_state_and_retries_once(tmp_path: 
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == new_id
             assert store.get_usual_senders(ch_id) == {"user:55", "user:66"}
-            assert len(store.list_outbox("test")) == 1
+            assert len(_outbox_payloads(store)) == 1
 
             await rt.run_poll()
             assert len(emitted) == 1
-            assert len(store.list_outbox("test")) == 1
+            assert len(_outbox_payloads(store)) == 1
 
     asyncio.run(_run())
 
@@ -4816,7 +4828,7 @@ def test_sweep_enqueue_failure_rolls_back_state_and_retries_once(tmp_path: Path)
             assert row is not None and row.watermark == old_id
             assert store.get_usual_senders(ch_id, now=clock.utc) == {"user:111"}
             assert store.get_usual_senders(ch_id, now=clock.utc + dt.timedelta(days=2)) == set()
-            assert store.list_outbox("test") == []
+            assert _outbox_payloads(store) == []
             assert emitted == []
 
             await rt.run_poll()
@@ -4829,11 +4841,11 @@ def test_sweep_enqueue_failure_rolls_back_state_and_retries_once(tmp_path: Path)
                 "user:111",
                 "user:222",
             }
-            assert len(store.list_outbox("test")) == 1
+            assert len(_outbox_payloads(store)) == 1
 
             await rt.run_poll()
             assert len(emitted) == 1
-            assert len(store.list_outbox("test")) == 1
+            assert len(_outbox_payloads(store)) == 1
 
     asyncio.run(_run())
 
@@ -4887,7 +4899,7 @@ def test_live_enqueue_failure_rolls_back_state_and_next_poll_retries_once(
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == old_id
             assert store.get_usual_senders(ch_id) == set()
-            assert store.list_outbox("test") == []
+            assert _outbox_payloads(store) == []
             assert emitted == []
 
             await rt.run_poll()
@@ -4896,11 +4908,11 @@ def test_live_enqueue_failure_rolls_back_state_and_next_poll_retries_once(
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == msg_id
             assert store.get_usual_senders(ch_id) == {"user:333"}
-            assert len(store.list_outbox("test")) == 1
+            assert len(_outbox_payloads(store)) == 1
 
             await rt.run_poll()
             assert len(emitted) == 1
-            assert len(store.list_outbox("test")) == 1
+            assert len(_outbox_payloads(store)) == 1
 
     asyncio.run(_run())
 
@@ -4964,7 +4976,7 @@ def test_cancellation_during_member_lookup_leaves_state_unchanged_and_retries_on
             assert isinstance(results[0], asyncio.CancelledError)
             assert store.get_channel(ch_id) is None
             assert store.get_usual_senders(ch_id) == set()
-            assert store.list_outbox("test") == []
+            assert _outbox_payloads(store) == []
             assert emitted == []
 
             backend.blocked_uid = None
@@ -4975,11 +4987,11 @@ def test_cancellation_during_member_lookup_leaves_state_unchanged_and_retries_on
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == msg_id
             assert store.get_usual_senders(ch_id) == {"user:66"}
-            assert len(store.list_outbox("test")) == 1
+            assert len(_outbox_payloads(store)) == 1
 
             await rt.run_poll()
             assert len(emitted) == 1
-            assert len(store.list_outbox("test")) == 1
+            assert len(_outbox_payloads(store)) == 1
 
     asyncio.run(_run())
 
@@ -5042,7 +5054,7 @@ def test_live_cancellation_during_member_lookup_keeps_message_pending(tmp_path: 
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == old_id
             assert store.get_usual_senders(ch_id) == set()
-            assert store.list_outbox("test") == []
+            assert _outbox_payloads(store) == []
             assert emitted == []
 
             backend.blocked_uid = None
@@ -5053,7 +5065,7 @@ def test_live_cancellation_during_member_lookup_keeps_message_pending(tmp_path: 
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == msg_id
             assert store.get_usual_senders(ch_id) == {"user:444"}
-            assert len(store.list_outbox("test")) == 1
+            assert len(_outbox_payloads(store)) == 1
 
     asyncio.run(_run())
 
@@ -5103,7 +5115,7 @@ def test_live_failure_then_later_live_message_preserves_first_alert(tmp_path: Pa
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == old_id
             assert store.get_usual_senders(ch_id) == set()
-            assert store.list_outbox("test") == []
+            assert _outbox_payloads(store) == []
             assert emitted == []
 
             await rt.handle_live_message(m2)
@@ -5114,7 +5126,7 @@ def test_live_failure_then_later_live_message_preserves_first_alert(tmp_path: Pa
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == m2_id
             assert store.get_usual_senders(ch_id) == {"user:555", "user:666"}
-            assert len(store.list_outbox("test")) == 2
+            assert len(_outbox_payloads(store)) == 2
 
     asyncio.run(_run())
 
@@ -5242,7 +5254,7 @@ def test_failed_member_lookup_still_alerts_after_atomic_retry(tmp_path: Path) ->
             assert fail is False
             assert store.get_channel(ch_id) is None
             assert store.get_usual_senders(ch_id) == set()
-            assert store.list_outbox("test") == []
+            assert _outbox_payloads(store) == []
             assert emitted == []
 
             await rt.run_poll()
@@ -5252,11 +5264,11 @@ def test_failed_member_lookup_still_alerts_after_atomic_retry(tmp_path: Path) ->
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == msg_id
             assert store.get_usual_senders(ch_id) == {"user:66"}
-            assert len(store.list_outbox("test")) == 1
+            assert len(_outbox_payloads(store)) == 1
 
             await rt.run_poll()
             assert len(emitted) == 1
-            assert len(store.list_outbox("test")) == 1
+            assert len(_outbox_payloads(store)) == 1
 
     asyncio.run(_run())
 
@@ -5363,7 +5375,7 @@ def test_channel_alert_enqueue_failure_spares_other_channels_servers_and_heartbe
             assert all(ch1 not in url for url in urls)
             assert any(f"/{SERVER_ID}/{ch2}/" in url for url in urls)
             assert any(f"/{other_id}/{ch3}/" in url for url in urls)
-            assert len(store.list_outbox("test")) == 2
+            assert len(_outbox_payloads(store)) == 2
             assert store.get_channel(ch1) is None
             assert store.get_channel(ch2) is not None
             assert store.get_channel(ch3) is not None
@@ -5388,7 +5400,7 @@ def test_channel_alert_enqueue_failure_spares_other_channels_servers_and_heartbe
             assert row is not None and row.watermark == msg1
             assert store.get_channel(ch2) is not None
             assert store.get_channel(ch3) is not None
-            assert len(store.list_outbox("test")) == 3
+            assert len(_outbox_payloads(store)) == 3
 
     asyncio.run(_run())
 
@@ -5445,7 +5457,7 @@ def test_failed_sweep_excludes_channel_from_live_until_poll_retries(tmp_path: Pa
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == old_id
             assert store.get_usual_senders(ch_id) == set()
-            assert store.list_outbox("test") == []
+            assert _outbox_payloads(store) == []
             assert emitted == []
             assert ch_id not in cast(Any, rt)._readable_channel_ids.get(SERVER_ID, set())
             assert [
@@ -5467,11 +5479,11 @@ def test_failed_sweep_excludes_channel_from_live_until_poll_retries(tmp_path: Pa
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == live_id
             assert store.get_usual_senders(ch_id) == {"user:222", "user:333"}
-            assert len(store.list_outbox("test")) == 2
+            assert len(_outbox_payloads(store)) == 2
 
             await rt.run_poll()
             assert len(emitted) == 2
-            assert len(store.list_outbox("test")) == 2
+            assert len(_outbox_payloads(store)) == 2
 
     asyncio.run(_run())
 
@@ -5567,6 +5579,6 @@ def test_stale_poll_does_not_repopulate_readables_after_disconnect(tmp_path: Pat
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == live_id
             assert store.get_usual_senders(ch_id) == {"user:222", "user:333"}
-            assert len(store.list_outbox("test")) == 2
+            assert len(_outbox_payloads(store)) == 2
 
     asyncio.run(_run())
