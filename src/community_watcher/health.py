@@ -8,7 +8,6 @@ import logging
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import cast
-from urllib.parse import urlparse
 
 import aiohttp
 
@@ -23,31 +22,12 @@ from community_watcher.config import (
 )
 from community_watcher.delivery.base import HTTP_TIMEOUT_SECONDS, MAX_RESPONSE_BYTES, read_capped
 from community_watcher.store import Store, StoreError, format_utc, parse_utc
+from community_watcher.validation import is_valid_https_url
 
 logger = logging.getLogger(__name__)
 
 EX_CONFIG = 78
 FATAL_COOLDOWN = dt.timedelta(hours=24)
-
-
-def _is_valid_https_url(url: str) -> bool:
-    if not url or any(
-        ch.isspace() or ch == "\ufeff" or ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in url
-    ):
-        return False
-    try:
-        parsed = urlparse(url)
-        port = parsed.port
-    except ValueError:
-        return False
-    return (
-        parsed.scheme == "https"
-        and bool(parsed.hostname)
-        and "\\" not in parsed.netloc
-        and parsed.username is None
-        and parsed.password is None
-        and (port is None or (1 <= port <= 65535))
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,7 +76,7 @@ class HeartbeatPinger:
             self._endpoint: str | None = endpoint_override
         elif heartbeat_url is not None:
             url = heartbeat_url.get_secret_value()
-            if not _is_valid_https_url(url):
+            if not is_valid_https_url(url):
                 raise ValueError("heartbeat URL must be a valid https:// URL")
             self._endpoint = url
         else:
@@ -163,8 +143,6 @@ def handle_fatal_error(
                 return False, EX_CONFIG
 
         store.set_meta(meta_key, ts)
-        store.set_meta("last_fatal_reason", reason)
-        store.set_meta("last_fatal_at", ts)
         enqueue_alert(alert)
 
     logger.error("fatal_alert_queued reason=%s exit_code=%d", reason, EX_CONFIG)

@@ -649,7 +649,8 @@ def test_discover_prints_starter_config_accepted_by_check_unchanged(tmp_path: Pa
         "536991182035746816",
         "888888888888888888",
     ]
-    assert "888888888888888888" in parsed.custom_bots
+    custom_bot = next(b for b in parsed.servers[0].bots if b.user_id == "888888888888888888")
+    assert custom_bot.name == 'Custom: "Mod" Bot'
 
     # Case B: Slack + Discord webhook + Heartbeat env vars set -> emits env var refs, zero secrets.
     env_full = _dummy_env()
@@ -1091,7 +1092,7 @@ heartbeat_url_env: HEARTBEAT_URL
 
             store = Store(data_dir / "watcher.db")
             try:
-                assert store.get_meta("last_fatal_reason") == "privileged_intent_refused"
+                assert store.get_meta("last_fatal:privileged_intent_refused") is not None
             finally:
                 store.close()
         finally:

@@ -885,7 +885,7 @@ def test_hot_reload_disabled_destination_enqueues_notice_once(tmp_path: Path) ->
                 )
                 await mgr.wait_until_drained(timeout=2.0)
                 assert mgr.is_destination_failing("disabled") is True
-                assert store.list_outbox("disabled") == []
+                assert store.peek_oldest_outbox("disabled") is None
                 assert len(delivered) == 1
                 assert "Telegram destination not started" in delivered[0]
                 assert "disabled" in delivered[0]
@@ -926,8 +926,13 @@ def test_test_alert_batch_counts_only_destinations_actually_enqueued(tmp_path: P
         count, dest_count = cli.enqueue_test_alert_batch(mgr, samples)
         assert count == len(samples)
         assert dest_count == 1
-        assert len(store.list_outbox("slack")) == len(samples)
-        assert store.list_outbox("disabled") == []
+        slack_rows = (
+            cast(Any, store)
+            ._conn.execute("SELECT COUNT(*) FROM outbox WHERE destination = 'slack'")
+            .fetchone()
+        )
+        assert slack_rows is not None and slack_rows[0] == len(samples)
+        assert store.peek_oldest_outbox("disabled") is None
 
 
 def test_old_worker_outcome_cannot_mark_replacement_destination_failing(tmp_path: Path) -> None:
