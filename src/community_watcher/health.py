@@ -5,10 +5,9 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import cast
-from urllib.parse import urlparse
 
 import aiohttp
 
@@ -20,34 +19,16 @@ from community_watcher.config import (
     DiscordWebhookAlertConfig,
     SecretStr,
     Severity,
+    TelegramAlertConfig,
 )
 from community_watcher.delivery.base import HTTP_TIMEOUT_SECONDS, MAX_RESPONSE_BYTES, read_capped
 from community_watcher.store import Store, StoreError, format_utc, parse_utc
+from community_watcher.validation import is_valid_https_url
 
 logger = logging.getLogger(__name__)
 
 EX_CONFIG = 78
 FATAL_COOLDOWN = dt.timedelta(hours=24)
-
-
-def _is_valid_https_url(url: str) -> bool:
-    if not url or any(
-        ch.isspace() or ch == "\ufeff" or ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in url
-    ):
-        return False
-    try:
-        parsed = urlparse(url)
-        port = parsed.port
-    except ValueError:
-        return False
-    return (
-        parsed.scheme == "https"
-        and bool(parsed.hostname)
-        and "\\" not in parsed.netloc
-        and parsed.username is None
-        and parsed.password is None
-        and (port is None or (1 <= port <= 65535))
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,7 +77,7 @@ class HeartbeatPinger:
             self._endpoint: str | None = endpoint_override
         elif heartbeat_url is not None:
             url = heartbeat_url.get_secret_value()
-            if not _is_valid_https_url(url):
+            if not is_valid_https_url(url):
                 raise ValueError("heartbeat URL must be a valid https:// URL")
             self._endpoint = url
         else:
@@ -163,17 +144,21 @@ def handle_fatal_error(
                 return False, EX_CONFIG
 
         store.set_meta(meta_key, ts)
-        store.set_meta("last_fatal_reason", reason)
-        store.set_meta("last_fatal_at", ts)
         enqueue_alert(alert)
 
     logger.error("fatal_alert_queued reason=%s exit_code=%d", reason, EX_CONFIG)
     return True, EX_CONFIG
 
 
-def collect_static_startup_warnings(config: AppConfig) -> tuple[StartupWarning, ...]:
+def collect_static_startup_warnings(
+    config: AppConfig, *, env: Mapping[str, str] | None = None
+) -> tuple[StartupWarning, ...]:
     """Return startup warnings derivable solely from config (safe for offline `check`)."""
     warnings: list[StartupWarning] = []
+    if not config.alerts:
+        warnings.append(
+            StartupWarning("no_alert_destinations", "No alert destinations configured.")
+        )
     if config.alerts and all(
         isinstance(dest, (DiscordWebhookAlertConfig, DiscordDmAlertConfig))
         for dest in config.alerts
@@ -187,6 +172,19 @@ def collect_static_startup_warnings(config: AppConfig) -> tuple[StartupWarning, 
                 ),
             )
         )
+    if env is not None and not any(isinstance(d, TelegramAlertConfig) for d in config.alerts):
+        token_set = bool(env.get("TELEGRAM_BOT_TOKEN", "").strip(" \t\r\n\ufeff"))
+        chat_set = bool(
+            env.get("TELEGRAM_CHAT_ID", "").strip(" \t\r\n\ufeff") or config.telegram_chat_id
+        )
+        if token_set != chat_set:
+            missing = "TELEGRAM_CHAT_ID" if token_set else "TELEGRAM_BOT_TOKEN"
+            warnings.append(
+                StartupWarning(
+                    "telegram_half_configured",
+                    f"Telegram is not active: {missing} is not set (set it or use /setup alerts).",
+                )
+            )
     return tuple(warnings)
 
 

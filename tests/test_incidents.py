@@ -506,6 +506,13 @@ class IncidentStateMachine(RuleBasedStateMachine):
         self.open_posted: set[IncidentKey] = set()
         self.total_opened: dict[IncidentKey, int] = {}
         self.total_resolved: dict[IncidentKey, int] = {}
+        self.total_dropped: dict[IncidentKey, int] = {}
+
+    def _drop_offline_for_removed_bot(self, server_id: str, bot_id: str) -> None:
+        key = IncidentKey(IncidentKind.BOT_OFFLINE, server_id, bot_id)
+        if key in self.open_posted:
+            self.open_posted.remove(key)
+            self.total_dropped[key] = self.total_dropped.get(key, 0) + 1
 
     def _record_posts(self, posts: list[IncidentPost]) -> None:
         seen_kinds: set[tuple[IncidentKind, bool]] = set()
@@ -581,6 +588,12 @@ class IncidentStateMachine(RuleBasedStateMachine):
             )
         )
         posts = self.tracker.process_poll(obs, now=self.clock.mono, utc_now=self.clock.utc)
+        if not s1_watcher_removed and not s1_cant_check:
+            for bot_id in s1_rem:
+                self._drop_offline_for_removed_bot("111", bot_id)
+        if not s2_cant_check:
+            for bot_id in ("301",) if s2_bot1 == "removed" else ():
+                self._drop_offline_for_removed_bot("222", bot_id)
         for post in posts:
             if post.resolved:
                 continue
@@ -609,6 +622,7 @@ class IncidentStateMachine(RuleBasedStateMachine):
             now=self.clock.mono,
             utc_now=self.clock.utc,
         )
+        self._drop_offline_for_removed_bot(server_id, bot_id)
         self._record_posts(posts)
 
     @rule(server_id=st.sampled_from(["111", "222"]))
@@ -662,7 +676,9 @@ class IncidentStateMachine(RuleBasedStateMachine):
                 )
                 self._record_posts(posts)
             assert self.open_posted == set(), f"unclosed posted incidents: {self.open_posted}"
-            assert self.total_opened == self.total_resolved
+            assert sum(self.total_opened.values()) == (
+                sum(self.total_resolved.values()) + sum(self.total_dropped.values())
+            )
         finally:
             self.store.close()
             self._tmpdir.cleanup()
@@ -670,3 +686,129 @@ class IncidentStateMachine(RuleBasedStateMachine):
 
 TestIncidentStateMachine = IncidentStateMachine.TestCase
 TestIncidentStateMachine.settings = settings(stateful_step_count=30)
+
+
+def test_watcher_removed_is_not_resolved_by_a_cant_check_poll() -> None:
+    clock = FakeClock()
+    tracker = IncidentTracker(offline_after_seconds=600)
+    removed = tracker.record_live_watcher_removed(
+        server_id="111", now=clock.mono, utc_now=clock.utc
+    )
+    assert len(removed) == 1
+    assert removed[0].kind is IncidentKind.WATCHER_REMOVED
+    assert removed[0].resolved is False
+
+    clock.advance(120)
+    cant_check = PollObservation(
+        servers=(
+            ServerPollObservation(server_id="111", cant_check_reason="Not connected to Discord"),
+        )
+    )
+    assert tracker.process_poll(cant_check, now=clock.mono, utc_now=clock.utc) == []
+    active = {rec.key: rec for rec in tracker.active_records()}
+    wr_key = IncidentKey(IncidentKind.WATCHER_REMOVED, "111", "111")
+    assert active[wr_key].state is IncidentState.OPEN
+    assert active[wr_key].posted is True
+
+    clock.advance(120)
+    still_removed = PollObservation(
+        servers=(ServerPollObservation(server_id="111", watcher_removed=True),)
+    )
+    assert tracker.process_poll(still_removed, now=clock.mono, utc_now=clock.utc) == []
+
+    clock.advance(120)
+    present = PollObservation(servers=(ServerPollObservation(server_id="111"),))
+    assert tracker.process_poll(present, now=clock.mono, utc_now=clock.utc) == []
+    clock.advance(120)
+    resolved = tracker.process_poll(present, now=clock.mono, utc_now=clock.utc)
+    assert len(resolved) == 1
+    assert resolved[0].kind is IncidentKind.WATCHER_REMOVED
+    assert resolved[0].resolved is True
+
+
+def test_held_medium_incident_that_starts_clearing_is_discarded_not_posted_open() -> None:
+    clock = FakeClock()
+    tracker = IncidentTracker(offline_after_seconds=240)
+    offline = PollObservation(
+        servers=(ServerPollObservation(server_id="111", bots_offline=("222",)),)
+    )
+    online = PollObservation(
+        servers=(ServerPollObservation(server_id="111", bots_online=("222",)),)
+    )
+    assert tracker.process_poll(offline, now=clock.mono, utc_now=clock.utc) == []
+    clock.advance(240)
+    assert tracker.process_poll(offline, now=clock.mono, utc_now=clock.utc) == []
+    clock.advance(120)
+    # The bot is back online on the poll that would have flushed the held open incident.
+    assert tracker.process_poll(online, now=clock.mono, utc_now=clock.utc) == []
+    assert tracker.active_records() == ()
+
+    # A later real episode still opens and posts normally once.
+    clock.advance(120)
+    assert tracker.process_poll(offline, now=clock.mono, utc_now=clock.utc) == []
+    clock.advance(240)
+    assert tracker.process_poll(offline, now=clock.mono, utc_now=clock.utc) == []
+    clock.advance(120)
+    opened = tracker.process_poll(offline, now=clock.mono, utc_now=clock.utc)
+    assert len(opened) == 1
+    assert opened[0].kind is IncidentKind.BOT_OFFLINE
+    assert opened[0].resolved is False
+
+
+def test_removed_bot_drops_offline_incident_and_never_emits_back_online(tmp_path: Path) -> None:
+    clock = FakeClock()
+    offline = PollObservation(
+        servers=(ServerPollObservation(server_id="111", bots_offline=("222",)),)
+    )
+    online = PollObservation(
+        servers=(ServerPollObservation(server_id="111", bots_online=("222",)),)
+    )
+    with Store(tmp_path / "offline_live.db") as store:
+        tracker = IncidentTracker(offline_after_seconds=240, store=store)
+        tracker.process_poll(offline, now=clock.mono, utc_now=clock.utc)
+        clock.advance(240)
+        tracker.process_poll(offline, now=clock.mono, utc_now=clock.utc)
+        clock.advance(120)
+        opened = tracker.process_poll(offline, now=clock.mono, utc_now=clock.utc)
+        assert len(opened) == 1
+        assert any(row.kind == "bot_offline" for row in store.list_incidents())
+
+        clock.advance(5)
+        removed = tracker.record_live_bot_removed(
+            server_id="111",
+            bot_id="222",
+            detail="kicked by mod",
+            now=clock.mono,
+            utc_now=clock.utc,
+        )
+        assert [p.kind for p in removed] == [IncidentKind.BOT_REMOVED]
+        assert all(row.kind != "bot_offline" for row in store.list_incidents())
+        assert all(
+            rec.key.kind is not IncidentKind.BOT_OFFLINE for rec in tracker.carried_over_incidents()
+        )
+
+        clock.advance(120)
+        tracker.process_poll(online, now=clock.mono, utc_now=clock.utc)
+        clock.advance(120)
+        resolved = tracker.process_poll(online, now=clock.mono, utc_now=clock.utc)
+        assert [(p.kind, p.resolved) for p in resolved] == [(IncidentKind.BOT_REMOVED, True)]
+
+    clock2 = FakeClock()
+    with Store(tmp_path / "offline_poll.db") as store:
+        tracker2 = IncidentTracker(offline_after_seconds=240, store=store)
+        tracker2.process_poll(offline, now=clock2.mono, utc_now=clock2.utc)
+        clock2.advance(240)
+        tracker2.process_poll(offline, now=clock2.mono, utc_now=clock2.utc)
+        clock2.advance(120)
+        tracker2.process_poll(offline, now=clock2.mono, utc_now=clock2.utc)
+        clock2.advance(120)
+        removed_obs = PollObservation(
+            servers=(ServerPollObservation(server_id="111", bots_removed=("222",)),)
+        )
+        posts = tracker2.process_poll(removed_obs, now=clock2.mono, utc_now=clock2.utc)
+        assert [(p.kind, p.resolved) for p in posts] == [(IncidentKind.BOT_REMOVED, False)]
+        assert all(row.kind != "bot_offline" for row in store.list_incidents())
+        assert all(
+            rec.key.kind is not IncidentKind.BOT_OFFLINE
+            for rec in tracker2.carried_over_incidents()
+        )

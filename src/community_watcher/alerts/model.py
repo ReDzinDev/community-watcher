@@ -28,7 +28,6 @@ class Alert:
     is_test: bool = False
     bypass_min_severity: bool = False
     exclude_destination: str | None = None
-    silent: bool = False
 
     @property
     def effective_mention(self) -> bool:
@@ -43,4 +42,4 @@ class Alert:
     @property
     def telegram_disable_notification(self) -> bool:
         """HIGH and MEDIUM notify; LOW and resolved are sent silently on Telegram."""
-        return self.silent or self.is_resolved or self.severity is Severity.LOW
+        return self.is_resolved or self.severity is Severity.LOW

@@ -163,13 +163,7 @@ class DeliveryManager:
 
         self._states: dict[str, _DestinationState] = {}
         for dest in destinations:
-            if senders is not None and dest.name in senders:
-                sender = senders[dest.name]
-            else:
-                sender = self._build_sender(dest, dm_transport=dm_transport)
-            if isinstance(sender, TelegramSender):
-                sender.set_chat_migrated_callback(self._handle_telegram_chat_migrated)
-            self._states[dest.name] = _DestinationState(config=dest, sender=sender)
+            self._states[dest.name] = self._new_state(dest, senders)
 
     @staticmethod
     def _build_sender(
@@ -184,6 +178,17 @@ class DeliveryManager:
         if isinstance(dest, DiscordWebhookAlertConfig):
             return DiscordWebhookSender(dest)
         return DiscordDmSender(dest, transport=dm_transport)
+
+    def _new_state(
+        self, dest: AlertDestinationConfig, senders: Mapping[str, DestinationSender] | None
+    ) -> _DestinationState:
+        if senders is not None and dest.name in senders:
+            sender = senders[dest.name]
+        else:
+            sender = self._build_sender(dest, dm_transport=self._dm_transport)
+        if isinstance(sender, TelegramSender):
+            sender.set_chat_migrated_callback(self._handle_telegram_chat_migrated)
+        return _DestinationState(config=dest, sender=sender)
 
     def set_dm_transport(self, transport: DmTransportFn) -> None:
         """Attach the live Discord DM transport to all discord_dm senders."""
@@ -217,28 +222,14 @@ class DeliveryManager:
                 elif existing.config != desired[name]:
                     to_stop.append(existing)
                     dest = desired[name]
-                    sender = (
-                        senders[dest.name]
-                        if senders is not None and dest.name in senders
-                        else self._build_sender(dest, dm_transport=self._dm_transport)
-                    )
-                    if isinstance(sender, TelegramSender):
-                        sender.set_chat_migrated_callback(self._handle_telegram_chat_migrated)
-                    replacement = _DestinationState(config=dest, sender=sender)
+                    replacement = self._new_state(dest, senders)
                     self._states[dest.name] = replacement
                     to_start.append(replacement)
 
             for dest in destinations:
                 if dest.name in self._states:
                     continue
-                sender = (
-                    senders[dest.name]
-                    if senders is not None and dest.name in senders
-                    else self._build_sender(dest, dm_transport=self._dm_transport)
-                )
-                if isinstance(sender, TelegramSender):
-                    sender.set_chat_migrated_callback(self._handle_telegram_chat_migrated)
-                added = _DestinationState(config=dest, sender=sender)
+                added = self._new_state(dest, senders)
                 self._states[dest.name] = added
                 to_start.append(added)
 
@@ -259,11 +250,6 @@ class DeliveryManager:
                         st.task = asyncio.create_task(
                             self._worker_loop(st), name=f"delivery-{st.config.name}"
                         )
-
-    def is_destination_failing(self, name: str) -> bool:
-        """Return True if destination `name` is currently in a failing or disabled state."""
-        st = self._states.get(name)
-        return False if st is None else st.failing
 
     def destination_had_failure(self, name: str) -> bool:
         """Return True if destination `name` was disabled, refused, or stalled during this run."""

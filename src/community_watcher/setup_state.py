@@ -5,10 +5,10 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Generator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import cast
-from urllib.parse import urlparse
 
 from community_watcher.alerts.render import escape_discord
 from community_watcher.config import (
@@ -33,9 +33,14 @@ from community_watcher.config import (
     TelegramAlertConfig,
     WatchedBotConfig,
 )
-from community_watcher.mentions import validate_slack_mention, validate_telegram_mention
 from community_watcher.presets import SNOWFLAKE_RE, load_presets, preset_by_user_id
 from community_watcher.store import Store
+from community_watcher.validation import (
+    has_control_or_space,
+    is_valid_https_url,
+    validate_slack_mention,
+    validate_telegram_mention,
+)
 
 _STRIP_CHARS = " \t\r\n\ufeff"
 _VALID_DEST_TYPES = frozenset({"slack", "telegram", "discord_webhook", "discord_dm"})
@@ -69,12 +74,6 @@ def is_server_owner(actor_id: str, guild_owner_id: str | None) -> bool:
     return bool(actor_id) and guild_owner_id is not None and actor_id == guild_owner_id
 
 
-def _has_control_or_space(value: str) -> bool:
-    return any(
-        ch.isspace() or ch == "\ufeff" or ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in value
-    )
-
-
 def _sanitize_label(text: str, *, max_len: int = 80) -> str:
     cleaned = "".join(
         " "
@@ -86,21 +85,9 @@ def _sanitize_label(text: str, *, max_len: int = 80) -> str:
 
 
 def _validate_https_url(value: str, field_name: str) -> None:
-    if not value or _has_control_or_space(value):
+    if not value or has_control_or_space(value):
         raise ConfigError(f"{field_name}: must be a valid https:// URL without whitespace")
-    try:
-        parsed = urlparse(value)
-        port = parsed.port
-    except ValueError:
-        raise ConfigError(f"{field_name}: must be a valid https:// URL") from None
-    if (
-        parsed.scheme != "https"
-        or not parsed.hostname
-        or "\\" in parsed.netloc
-        or parsed.username is not None
-        or parsed.password is not None
-        or (port is not None and not (1 <= port <= 65535))
-    ):
+    if not is_valid_https_url(value):
         raise ConfigError(f"{field_name}: must be a valid https:// URL with no credentials")
 
 
@@ -163,7 +150,7 @@ def _parse_env_secret(
             raise ConfigError(f"{key}: environment variable is missing or empty")
         return None
     stripped = raw.strip(_STRIP_CHARS)
-    if not allow_internal_control and _has_control_or_space(stripped):
+    if not allow_internal_control and has_control_or_space(stripped):
         raise ConfigError(f"{key}: contains invalid whitespace or control characters")
     return SecretStr(stripped, raw=raw)
 
@@ -547,13 +534,6 @@ def load_zero_yaml_config(
             if parsed_gs is not None:
                 guild_states[sid] = parsed_gs
 
-    custom_bots: dict[str, CustomBotConfig] = {}
-    for _sid, gs in sorted(guild_states.items()):
-        if not gs.enabled:
-            continue
-        for bid, bname in gs.custom_bot_names.items():
-            custom_bots[bid] = CustomBotConfig(user_id=bid, name=bname)
-
     def _guild_custom_bots(gs: SetupGuildState) -> dict[str, CustomBotConfig]:
         return {
             bid: CustomBotConfig(user_id=bid, name=bname)
@@ -709,11 +689,10 @@ def load_zero_yaml_config(
         discord_token_env=_ENV_DISCORD_KEY,
         discord_token=discord_token,
         modules=modules,
-        custom_bots=custom_bots,
         servers=tuple(servers),
         alerts=tuple(alerts),
-        heartbeat_url_env="HEARTBEAT_URL" if hb_url is not None else None,
         heartbeat_url=hb_url,
+        telegram_chat_id=global_state.telegram_chat_id,
     )
 
 
@@ -726,6 +705,12 @@ class SetupController:
 
     def current_config(self) -> AppConfig:
         return load_zero_yaml_config(env=self._env, store=self._store)
+
+    @contextmanager
+    def transaction(self) -> Generator[None, None, None]:
+        """Make several `/setup` mutations atomic so a later validation error rolls back."""
+        with self._store.transaction():
+            yield
 
     def has_guild_setup(self, server_id: str) -> bool:
         """Return True if `server_id` has persisted /setup state in SQLite."""
@@ -1129,10 +1114,13 @@ class SetupController:
             min_severity_by_type=sev_map,
         )
         self._store.set_setup_global(updated.to_json())
+        message = "Alert destination settings updated"
         if changes:
-            detail = ", ".join(changes)
-            return self.current_config(), f"Alert destination settings updated ({detail})."
-        return self.current_config(), "Alert destination settings updated."
+            message += f" ({', '.join(changes)})"
+        token_missing = not self._env.get("TELEGRAM_BOT_TOKEN", "").strip(_STRIP_CHARS)
+        if next_tg_chat is not None and token_missing:
+            message += ". TELEGRAM_BOT_TOKEN is not set; Telegram stays inactive until it is set"
+        return self.current_config(), f"{message}."
 
     def format_status_summary(
         self,
@@ -1141,6 +1129,7 @@ class SetupController:
         guild_name: str,
         watched_channel_count: int,
         catchup_failing: Sequence[tuple[str, dt.datetime]] = (),
+        active_modules: ModulesConfig | None = None,
     ) -> str:
         """Render a concise, secret-free status overview for `/setup status`."""
         cfg = self.current_config()
@@ -1153,6 +1142,7 @@ class SetupController:
             yaml_mode=False,
             telegram_token_present=tg_tok_set,
             catchup_failing=catchup_failing,
+            active_modules=active_modules,
         )
 
 
@@ -1168,6 +1158,14 @@ def _format_catchup_health(catchup_failing: Sequence[tuple[str, dt.datetime]]) -
     return f"Audit-log catch-up: **failing in {len(catchup_failing)} server(s)**: {shown}{more}"
 
 
+def _module_state(saved: bool, active: bool | None) -> str:
+    saved_label = "on" if saved else "off"
+    if active is None or active == saved:
+        return saved_label
+    active_label = "on" if active else "off"
+    return f"{saved_label} (restart pending; {active_label} now)"
+
+
 def format_config_status_summary(
     cfg: AppConfig,
     *,
@@ -1177,12 +1175,19 @@ def format_config_status_summary(
     yaml_mode: bool = False,
     telegram_token_present: bool = False,
     catchup_failing: Sequence[tuple[str, dt.datetime]] = (),
+    active_modules: ModulesConfig | None = None,
 ) -> str:
     """Render a secret-free status overview from any `AppConfig` (Zero-YAML or YAML mode)."""
     m = cfg.modules
     srv = next((s for s in cfg.servers if s.id == server_id), None)
     mode_label = "YAML config (read-only)" if yaml_mode else "Zero-YAML + /setup"
 
+    bot_watch_active = active_modules.bot_watch.enabled if active_modules is not None else None
+    offline_active = (
+        active_modules.bot_watch.offline_enabled if active_modules is not None else None
+    )
+    bot_added_active = active_modules.bot_added if active_modules is not None else None
+    channel_watch_active = active_modules.channel_watch if active_modules is not None else None
     safe_guild = escape_discord(_sanitize_label(guild_name))
     lines: list[str] = [
         f"**community-watcher setup — {safe_guild}** (`{server_id}`)",
@@ -1191,12 +1196,12 @@ def format_config_status_summary(
         "",
         "**Modules**",
         (
-            f"- `bot_watch`: {'on' if m.bot_watch.enabled else 'off'} "
-            f"(offline: {'on' if m.bot_watch.offline_enabled else 'off'}, "
+            f"- `bot_watch`: {_module_state(m.bot_watch.enabled, bot_watch_active)} "
+            f"(offline: {_module_state(m.bot_watch.offline_enabled, offline_active)}, "
             f"after: {m.bot_watch.offline_after_seconds // 60}m)"
         ),
-        f"- `bot_added`: {'on' if m.bot_added else 'off'}",
-        f"- `channel_watch`: {'on' if m.channel_watch else 'off'}",
+        f"- `bot_added`: {_module_state(m.bot_added, bot_added_active)}",
+        f"- `channel_watch`: {_module_state(m.channel_watch, channel_watch_active)}",
         "",
         "**Watched bots in this server**",
     ]

@@ -148,7 +148,7 @@ def test_setup_controller_persists_mutations_across_reopen_and_never_stores_secr
             "carl-bot",
             CUSTOM_BOT_ID,
         ]
-        assert cfg.custom_bots[CUSTOM_BOT_ID].name == "HouseMod"
+        assert next(b.name for b in cfg.servers[0].bots if b.user_id == CUSTOM_BOT_ID) == "HouseMod"
 
         cfg, _ = ctrl.update_channels(
             SERVER_1,
@@ -435,4 +435,3 @@ def test_setup_escapes_markdown_links_and_isolates_custom_bot_names_per_guild(
         cfg, _ = ctrl.set_server_enabled(SERVER_1, enabled=False)
         assert [s.id for s in cfg.servers] == [server_2]
         assert cfg.servers[0].bots[0].name == "GuildTwoBot"
-        assert cfg.custom_bots[CUSTOM_BOT_ID].name == "GuildTwoBot"

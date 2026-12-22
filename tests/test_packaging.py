@@ -71,9 +71,16 @@ def test_docker_compose_enforces_read_only_volume_and_restart_policy() -> None:
     assert "no-new-privileges:true" in cast(list[object], svc["security_opt"])
     assert "ALL" in cast(list[object], svc["cap_drop"])
 
-    volumes = cast(list[str], svc["volumes"])
-    assert any(v.endswith(":/data") for v in volumes)
-    assert any(v.endswith(":/app/config.yaml:ro") for v in volumes)
+    volumes = cast(list[object], svc["volumes"])
+    assert any(isinstance(v, str) and v.endswith(":/data") for v in volumes)
+    bind = next(
+        cast(dict[str, object], v)
+        for v in volumes
+        if isinstance(v, dict) and cast(dict[str, object], v).get("target") == "/app/config.yaml"
+    )
+    assert bind.get("read_only") is True
+    bind_opts = cast(dict[str, object], bind.get("bind") or {})
+    assert bind_opts.get("create_host_path") is False
 
     top_volumes = cast(dict[str, object], doc["volumes"])
     assert top_volumes, "docker-compose.yml must declare a named volume for /data"
