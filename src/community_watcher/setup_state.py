@@ -712,6 +712,26 @@ class SetupController:
         with self._store.transaction():
             yield
 
+    def snapshot_state(self) -> tuple[str | None, dict[str, str]]:
+        """Capture raw saved `/setup` state for rollback if a hot reload fails."""
+        return self._store.get_setup_global(), self._store.list_guild_setups()
+
+    def max_audit_outbox_id(self) -> int:
+        return self._store.max_outbox_id()
+
+    def rollback_state(
+        self,
+        snapshot: tuple[str | None, dict[str, str]],
+        *,
+        outbox_after: int,
+        outbox_through: int,
+    ) -> None:
+        """Undo a saved change and any audit alert written for it."""
+        global_raw, guild_setups = snapshot
+        with self._store.transaction():
+            self._store.delete_outbox_range(after_id=outbox_after, through_id=outbox_through)
+            self._store.restore_setup_state(global_raw, guild_setups)
+
     def has_guild_setup(self, server_id: str) -> bool:
         """Return True if `server_id` has persisted /setup state in SQLite."""
         return self._store.get_guild_setup(server_id) is not None
@@ -916,24 +936,25 @@ class SetupController:
         preset_keys: Sequence[str],
         other_bots: Sequence[tuple[str, str]] = (),
     ) -> tuple[AppConfig, str]:
-        added_labels: list[str] = []
-        cfg = self.current_config()
-        before_ids = {b.user_id for s in cfg.servers if s.id == server_id for b in s.bots}
-        for key in preset_keys:
-            presets = load_presets()
-            if key in presets and presets[key].user_id not in before_ids:
-                cfg, _ = self.add_bot(server_id, ref=key)
-                before_ids.add(presets[key].user_id)
-                added_labels.append(f"{presets[key].name} ({key})")
-        for uid, name in other_bots:
-            if SNOWFLAKE_RE.fullmatch(uid) and uid not in before_ids:
-                cfg, _ = self.add_bot(server_id, ref=uid, custom_name=name)
-                before_ids.add(uid)
-                safe_name = _sanitize_label(name) or uid
-                added_labels.append(f"{escape_discord(safe_name)} ({uid})")
-        if not added_labels:
-            return cfg, "No new bots found to add (all detected bots are already watched)."
-        return cfg, f"Added {len(added_labels)} detected bot(s): {', '.join(added_labels)}."
+        with self._store.transaction():
+            added_labels: list[str] = []
+            cfg = self.current_config()
+            before_ids = {b.user_id for s in cfg.servers if s.id == server_id for b in s.bots}
+            for key in preset_keys:
+                presets = load_presets()
+                if key in presets and presets[key].user_id not in before_ids:
+                    cfg, _ = self.add_bot(server_id, ref=key)
+                    before_ids.add(presets[key].user_id)
+                    added_labels.append(f"{presets[key].name} ({key})")
+            for uid, name in other_bots:
+                if SNOWFLAKE_RE.fullmatch(uid) and uid not in before_ids:
+                    cfg, _ = self.add_bot(server_id, ref=uid, custom_name=name)
+                    before_ids.add(uid)
+                    safe_name = _sanitize_label(name) or uid
+                    added_labels.append(f"{escape_discord(safe_name)} ({uid})")
+            if not added_labels:
+                return cfg, "No new bots found to add (all detected bots are already watched)."
+            return cfg, f"Added {len(added_labels)} detected bot(s): {', '.join(added_labels)}."
 
     def update_channels(
         self,

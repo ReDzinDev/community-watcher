@@ -6343,9 +6343,10 @@ def test_setup_alerts_rolls_back_dm_change_when_a_later_option_is_invalid(tmp_pa
                 await grp.alerts.callback(
                     grp, bad_inter, dm_add=dm_user, slack_mention="<https://evil.example|click>"
                 )
-                assert len(bad_inter.response.messages) == 1
-                assert "Invalid alert option" in bad_inter.response.messages[0]["content"]
-                assert bad_inter.response.messages[0]["ephemeral"] is True
+                assert bad_inter.response.deferred is True
+                assert len(bad_inter.followup.messages) == 1
+                assert "Invalid alert option" in bad_inter.followup.messages[0]["content"]
+                assert bad_inter.followup.messages[0]["ephemeral"] is True
                 assert not any(
                     isinstance(d, DiscordDmAlertConfig) for d in ctrl.current_config().alerts
                 )
@@ -6502,6 +6503,410 @@ def test_setup_modules_defers_enabling_modules_until_restart_when_intents_missin
                 assert ctrl.current_config().servers == ()
                 assert reloaded[-1].modules.bot_watch.offline is False
                 assert client.current_config.modules.bot_watch.offline is False
+            finally:
+                await client.close()
+
+    asyncio.run(_run())
+
+
+def test_setup_discord_defer_failure_leaves_no_changes_for_every_write_command(
+    tmp_path: Path,
+) -> None:
+    from community_watcher.setup_state import SetupController
+
+    class _FailDeferResp:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, Any]] = []
+
+        def is_done(self) -> bool:
+            return bool(self.messages)
+
+        async def send_message(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+        async def defer(self, **kwargs: Any) -> None:
+            raise RuntimeError("Unknown Interaction")
+
+    class _Followup:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, Any]] = []
+
+        async def send(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+    class _Inter:
+        def __init__(self, guild: Any) -> None:
+            self.user = SimpleNamespace(id=int(OPERATOR_ID))
+            self.guild = guild
+            self.response = _FailDeferResp()
+            self.followup = _Followup()
+
+    class _FakeGuild:
+        id = int(SERVER_ID)
+        name = "Owner Server"
+        owner_id = int(OPERATOR_ID)
+        unavailable = False
+        roles: tuple[Any, ...] = ()
+
+        async def fetch_member(self, uid: int) -> Any:
+            raise discord.NotFound(
+                SimpleNamespace(status=404, reason="Not Found"),  # type: ignore[arg-type]
+                "not found",
+            )
+
+    async def _run() -> None:
+        env = {"DISCORD_TOKEN": "FAKE_DEFER_SETUP_TOKEN", "WATCH_SERVERS": SERVER_ID}
+        cases: list[tuple[str, str, dict[str, Any], str]] = [
+            ("modules", "modules", {"bot_watch": False, "this_server": False}, ""),
+            ("bot-add", "bot_add", {"preset": "wick"}, ""),
+            ("bot-remove", "bot_remove", {"bot": "wick"}, "seed-wick"),
+            ("channels", "channels", {"auto": False}, ""),
+            (
+                "alerts",
+                "alerts",
+                {"dm_add": SimpleNamespace(id=444444444444444444)},
+                "",
+            ),
+            ("bot-detect", "bot_detect", {"include_other_bots": False}, ""),
+        ]
+        for name, attr, kwargs, seed in cases:
+            with Store(tmp_path / f"defer_{name}.db") as store:
+                ctrl = SetupController(store=store, env=env)
+                if seed == "seed-wick":
+                    ctrl.add_bot(SERVER_ID, ref="wick")
+                reloaded: list[AppConfig] = []
+                audit: list[Alert] = []
+
+                async def _on_updated(
+                    new_cfg: AppConfig, _reloaded: list[AppConfig] = reloaded
+                ) -> None:
+                    _reloaded.append(new_cfg)
+
+                client = DiscordPyClient(
+                    config=ctrl.current_config(),
+                    setup_controller=ctrl,
+                    on_config_updated=_on_updated,
+                    enqueue_audit_alert=audit.append,
+                )
+                try:
+                    grp = cast(Any, client.tree.get_command("setup"))
+                    guild = _FakeGuild()
+                    inter = _Inter(guild)
+                    before_global = store.get_setup_global()
+                    before_guilds = store.list_guild_setups()
+                    before_cfg = ctrl.current_config()
+                    before_running = client.current_config
+                    with pytest.raises(RuntimeError, match="Unknown Interaction"):
+                        await getattr(grp, attr).callback(grp, inter, **kwargs)
+                    assert inter.response.messages == []
+                    assert store.get_setup_global() == before_global, name
+                    assert store.list_guild_setups() == before_guilds, name
+                    assert ctrl.current_config() == before_cfg, name
+                    assert client.current_config == before_running, name
+                    assert reloaded == [], name
+                    assert audit == [], name
+                finally:
+                    await client.close()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("failure", ["first_write", "second_write", "audit"])
+def test_setup_modules_database_failure_at_each_step_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from community_watcher.setup_state import SetupController
+
+    class _Resp:
+        def __init__(self) -> None:
+            self.deferred = False
+            self.messages: list[dict[str, Any]] = []
+
+        def is_done(self) -> bool:
+            return self.deferred or bool(self.messages)
+
+        async def send_message(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+        async def defer(self, **kwargs: Any) -> None:
+            self.deferred = True
+
+    class _Followup:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, Any]] = []
+
+        async def send(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+    class _Inter:
+        def __init__(self) -> None:
+            self.user = SimpleNamespace(id=int(OPERATOR_ID))
+            self.guild = SimpleNamespace(
+                id=int(SERVER_ID), name="Owner Server", owner_id=int(OPERATOR_ID)
+            )
+            self.response = _Resp()
+            self.followup = _Followup()
+
+    async def _run() -> None:
+        env = {"DISCORD_TOKEN": "FAKE_SETUP_DB_TOKEN", "WATCH_SERVERS": SERVER_ID}
+        with Store(tmp_path / f"modules_{failure}.db") as store:
+            ctrl = SetupController(store=store, env=env)
+            reloaded: list[AppConfig] = []
+            notified: list[str] = []
+
+            async def _on_updated(new_cfg: AppConfig) -> None:
+                reloaded.append(new_cfg)
+
+            def _enqueue_audit(alert: Alert) -> None:
+                store.enqueue_outbox(
+                    "test",
+                    alert.title,
+                    created_at=dt.datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC),
+                )
+                if failure == "audit":
+                    raise RuntimeError("outbox write failed")
+                notified.append(alert.title)
+
+            client = DiscordPyClient(
+                config=ctrl.current_config(),
+                setup_controller=ctrl,
+                on_config_updated=_on_updated,
+                enqueue_audit_alert=_enqueue_audit,
+            )
+            try:
+                if failure == "first_write":
+                    original = store.set_setup_global
+
+                    def _fail_first(_payload: str) -> None:
+                        raise RuntimeError("db down")
+
+                    monkeypatch.setattr(store, "set_setup_global", _fail_first)
+                    _ = original
+                elif failure == "second_write":
+                    original_guild = store.set_guild_setup
+
+                    def _fail_second(_sid: str, _payload: str) -> None:
+                        raise RuntimeError("db down")
+
+                    monkeypatch.setattr(store, "set_guild_setup", _fail_second)
+                    _ = original_guild
+
+                grp = cast(Any, client.tree.get_command("setup"))
+                inter = _Inter()
+                before_global = store.get_setup_global()
+                before_guilds = store.list_guild_setups()
+                before_cfg = ctrl.current_config()
+                before_running = client.current_config
+                expected_error = "outbox write failed" if failure == "audit" else "db down"
+                with pytest.raises(RuntimeError, match=expected_error):
+                    await grp.modules.callback(grp, inter, bot_watch=False, this_server=False)
+                assert inter.response.deferred is True
+                assert store.get_setup_global() == before_global
+                assert store.list_guild_setups() == before_guilds
+                assert ctrl.current_config() == before_cfg
+                assert client.current_config == before_running
+                assert reloaded == []
+                assert notified == []
+                assert _outbox_payloads(store) == []
+            finally:
+                await client.close()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("failure", ["second_write", "audit"])
+def test_setup_bot_detect_database_and_audit_failures_roll_back_all_added_bots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from community_watcher.setup_state import SetupController
+
+    custom_bot_id = 444444444444444444
+
+    class _Resp:
+        def __init__(self) -> None:
+            self.deferred = False
+            self.messages: list[dict[str, Any]] = []
+
+        def is_done(self) -> bool:
+            return self.deferred or bool(self.messages)
+
+        async def send_message(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+        async def defer(self, **kwargs: Any) -> None:
+            self.deferred = True
+
+    class _Followup:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, Any]] = []
+
+        async def send(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+    class _Inter:
+        def __init__(self, guild: Any) -> None:
+            self.user = SimpleNamespace(id=int(OPERATOR_ID))
+            self.guild = guild
+            self.response = _Resp()
+            self.followup = _Followup()
+
+    class _DetectGuild:
+        id = int(SERVER_ID)
+        name = "Owner Server"
+        owner_id = int(OPERATOR_ID)
+        unavailable = False
+        roles: tuple[Any, ...] = (
+            SimpleNamespace(id=777, tags=SimpleNamespace(bot_id=custom_bot_id)),
+        )
+
+        async def fetch_member(self, uid: int) -> Any:
+            if uid == int(WICK_ID):
+                return SimpleNamespace(id=uid, bot=True, name="Wick", display_name="Wick")
+            if uid == int(BEEMO_ID):
+                return SimpleNamespace(id=uid, bot=True, name="Beemo", display_name="Beemo")
+            if uid == custom_bot_id:
+                return SimpleNamespace(id=uid, bot=True, name="HouseBot", display_name="HouseBot")
+            raise discord.NotFound(
+                SimpleNamespace(status=404, reason="Not Found"),  # type: ignore[arg-type]
+                "not found",
+            )
+
+    async def _run() -> None:
+        env = {"DISCORD_TOKEN": "FAKE_DETECT_DB_TOKEN", "WATCH_SERVERS": SERVER_ID}
+        with Store(tmp_path / f"detect_{failure}.db") as store:
+            ctrl = SetupController(store=store, env=env)
+            reloaded: list[AppConfig] = []
+            notified: list[str] = []
+
+            async def _on_updated(new_cfg: AppConfig) -> None:
+                reloaded.append(new_cfg)
+
+            def _enqueue_audit(alert: Alert) -> None:
+                store.enqueue_outbox(
+                    "test",
+                    alert.title,
+                    created_at=dt.datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC),
+                )
+                if failure == "audit":
+                    raise RuntimeError("outbox write failed")
+                notified.append(alert.title)
+
+            client = DiscordPyClient(
+                config=ctrl.current_config(),
+                setup_controller=ctrl,
+                on_config_updated=_on_updated,
+                enqueue_audit_alert=_enqueue_audit,
+            )
+            try:
+                if failure == "second_write":
+                    original = store.set_guild_setup
+                    calls = {"n": 0}
+
+                    def _flaky(sid: str, payload: str) -> None:
+                        calls["n"] += 1
+                        if calls["n"] == 2:
+                            raise RuntimeError("db down")
+                        original(sid, payload)
+
+                    monkeypatch.setattr(store, "set_guild_setup", _flaky)
+
+                grp = cast(Any, client.tree.get_command("setup"))
+                inter = _Inter(_DetectGuild())
+                before_global = store.get_setup_global()
+                before_guilds = store.list_guild_setups()
+                before_cfg = ctrl.current_config()
+                before_running = client.current_config
+                expected_error = "outbox write failed" if failure == "audit" else "db down"
+                with pytest.raises(RuntimeError, match=expected_error):
+                    await grp.bot_detect.callback(grp, inter, include_other_bots=False)
+                assert inter.response.deferred is True
+                assert store.get_setup_global() == before_global
+                assert store.list_guild_setups() == before_guilds
+                assert ctrl.current_config() == before_cfg
+                assert client.current_config == before_running
+                assert reloaded == []
+                assert notified == []
+                assert _outbox_payloads(store) == []
+            finally:
+                await client.close()
+
+    asyncio.run(_run())
+
+
+def test_setup_failed_hot_reload_restores_saved_state_and_removes_audit_alert(
+    tmp_path: Path,
+) -> None:
+    from community_watcher.setup_state import SetupController
+
+    class _Resp:
+        def __init__(self) -> None:
+            self.deferred = False
+            self.messages: list[dict[str, Any]] = []
+
+        def is_done(self) -> bool:
+            return self.deferred or bool(self.messages)
+
+        async def send_message(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+        async def defer(self, **kwargs: Any) -> None:
+            self.deferred = True
+
+    class _Followup:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, Any]] = []
+
+        async def send(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+    class _Inter:
+        def __init__(self) -> None:
+            self.user = SimpleNamespace(id=int(OPERATOR_ID))
+            self.guild = SimpleNamespace(
+                id=int(SERVER_ID), name="Owner Server", owner_id=int(OPERATOR_ID)
+            )
+            self.response = _Resp()
+            self.followup = _Followup()
+
+    async def _run() -> None:
+        env = {"DISCORD_TOKEN": "FAKE_APPLY_ROLLBACK_TOKEN", "WATCH_SERVERS": SERVER_ID}
+        with Store(tmp_path / "apply_rollback.db") as store:
+            ctrl = SetupController(store=store, env=env)
+            seen: list[AppConfig] = []
+
+            async def _on_updated(new_cfg: AppConfig) -> None:
+                seen.append(new_cfg)
+                if len(seen) == 1:
+                    raise RuntimeError("hot reload failed")
+
+            def _enqueue_audit(alert: Alert) -> None:
+                store.enqueue_outbox(
+                    "test",
+                    alert.title,
+                    created_at=dt.datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC),
+                )
+
+            client = DiscordPyClient(
+                config=ctrl.current_config(),
+                setup_controller=ctrl,
+                on_config_updated=_on_updated,
+                enqueue_audit_alert=_enqueue_audit,
+            )
+            try:
+                grp = cast(Any, client.tree.get_command("setup"))
+                inter = _Inter()
+                before_global = store.get_setup_global()
+                before_guilds = store.list_guild_setups()
+                before_cfg = ctrl.current_config()
+                with pytest.raises(RuntimeError, match="hot reload failed"):
+                    await grp.modules.callback(grp, inter, bot_watch=False, this_server=False)
+                assert inter.response.deferred is True
+                assert store.get_setup_global() == before_global
+                assert store.list_guild_setups() == before_guilds
+                assert ctrl.current_config() == before_cfg
+                assert client.current_config == before_cfg
+                assert _outbox_payloads(store) == []
+                assert seen[-1] == before_cfg
             finally:
                 await client.close()
 

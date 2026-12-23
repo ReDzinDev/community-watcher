@@ -6,7 +6,7 @@ import datetime as dt
 import os
 import sqlite3
 import threading
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -395,6 +395,25 @@ class Store:
                 if str(r["key"]).startswith(prefix)
             }
 
+    def restore_setup_state(self, global_raw: str | None, guild_setups: Mapping[str, str]) -> None:
+        """Restore raw `/setup` meta rows (used when a hot reload fails after saving)."""
+        prefix = "setup:guild:"
+        with self.transaction() as conn:
+            conn.execute(
+                "DELETE FROM meta WHERE key = 'setup:global' OR substr(key, 1, ?) = ?",
+                (len(prefix), prefix),
+            )
+            if global_raw is not None:
+                conn.execute(
+                    "INSERT INTO meta (key, value) VALUES ('setup:global', ?)",
+                    (global_raw,),
+                )
+            for server_id, raw in guild_setups.items():
+                conn.execute(
+                    "INSERT INTO meta (key, value) VALUES (?, ?)",
+                    (f"{prefix}{server_id}", raw),
+                )
+
     # --- Incidents ---
 
     def list_incidents(self) -> list[IncidentRow]:
@@ -705,6 +724,22 @@ class Store:
     def delete_outbox(self, row_id: int) -> None:
         with self.transaction() as conn:
             conn.execute("DELETE FROM outbox WHERE id = ?", (row_id,))
+
+    def max_outbox_id(self) -> int:
+        with self._lock:
+            self._ensure_open()
+            row = self._conn.execute("SELECT COALESCE(MAX(id), 0) FROM outbox").fetchone()
+            return int(row[0]) if row is not None else 0
+
+    def delete_outbox_range(self, *, after_id: int, through_id: int) -> int:
+        if through_id <= after_id:
+            return 0
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM outbox WHERE id > ? AND id <= ?",
+                (after_id, through_id),
+            )
+            return int(cur.rowcount)
 
     # --- Retention purges ---
 

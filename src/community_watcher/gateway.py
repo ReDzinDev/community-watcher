@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as dt
 import json
 import logging
@@ -2310,12 +2311,14 @@ class _SetupStatusView(discord.ui.View):
         await interaction.response.defer(ephemeral=True, thinking=True)
         preset_bots, _ = await _detect_guild_bots(guild, self._client.watcher_user_id)
         preset_keys = tuple(b.preset_key for b in preset_bots if b.preset_key is not None)
-        new_cfg, summary = ctrl.apply_detected_bots(str(guild.id), preset_keys=preset_keys)
-        await self._client.apply_setup_change(
+
+        def _mutate(controller: SetupController) -> tuple[AppConfig, str]:
+            return controller.apply_detected_bots(str(guild.id), preset_keys=preset_keys)
+
+        summary = await self._client.apply_setup_mutation(
             guild=guild,
             actor_id=str(interaction.user.id),
-            new_config=new_cfg,
-            summary=summary,
+            mutate=_mutate,
         )
         await interaction.followup.send(
             summary[:1950],
@@ -2384,6 +2387,37 @@ class _SetupGroup(app_commands.Group):
             )
             return None
         return guild
+
+    async def _run_setup_change(
+        self,
+        interaction: discord.Interaction,
+        guild: discord.Guild,
+        mutate: Callable[[SetupController], tuple[AppConfig, str]],
+        *,
+        invalid_prefix: str | None = None,
+    ) -> None:
+        """Defer, then commit mutation + audit atomically and hot-reload the running config."""
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            summary = await self._client.apply_setup_mutation(
+                guild=guild,
+                actor_id=str(interaction.user.id),
+                mutate=mutate,
+            )
+        except ValueError as exc:
+            if invalid_prefix is None:
+                raise
+            await interaction.followup.send(
+                f"{invalid_prefix}: {exc}",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        await interaction.followup.send(
+            summary[:1950],
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     async def _require_writable(
         self, interaction: discord.Interaction
@@ -2470,7 +2504,7 @@ class _SetupGroup(app_commands.Group):
         ctx = await self._require_writable(interaction)
         if ctx is None:
             return
-        guild, ctrl = ctx
+        guild, _ = ctx
         if all(
             v is None
             for v in (
@@ -2489,14 +2523,15 @@ class _SetupGroup(app_commands.Group):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        summaries: list[str] = []
-        new_cfg = ctrl.current_config()
-        try:
+
+        def _mutate(controller: SetupController) -> tuple[AppConfig, str]:
+            summaries: list[str] = []
+            new_cfg = controller.current_config()
             if any(
                 v is not None
                 for v in (bot_watch, offline, offline_after_minutes, bot_added, channel_watch)
             ):
-                new_cfg, msg = ctrl.update_modules(
+                new_cfg, msg = controller.update_modules(
                     bot_watch=bot_watch,
                     offline=offline,
                     offline_after_minutes=offline_after_minutes,
@@ -2505,34 +2540,18 @@ class _SetupGroup(app_commands.Group):
                 )
                 summaries.append(msg)
             if this_server is not None:
-                new_cfg, msg = ctrl.set_server_enabled(str(guild.id), enabled=this_server)
+                new_cfg, msg = controller.set_server_enabled(str(guild.id), enabled=this_server)
                 summaries.append(msg)
-        except ValueError as exc:
-            await interaction.response.send_message(
-                f"Invalid option: {exc}",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        summary = " ".join(summaries)
-        needs_restart = bool(build_intents(new_cfg.modules).value & ~self._client.intents.value)
-        if needs_restart:
-            summary += (
-                "\nSaved. Restart the watcher to apply: a saved module needs a gateway intent "
-                "this running client did not connect with, so it stays off until restart."
-            )
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        await self._client.apply_setup_change(
-            guild=guild,
-            actor_id=str(interaction.user.id),
-            new_config=new_cfg,
-            summary=summary,
-        )
-        await interaction.followup.send(
-            summary[:1950],
-            ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+            summary = " ".join(summaries)
+            needs_restart = bool(build_intents(new_cfg.modules).value & ~self._client.intents.value)
+            if needs_restart:
+                summary += (
+                    "\nSaved. Restart the watcher to apply: a saved module needs a gateway intent "
+                    "this running client did not connect with, so it stays off until restart."
+                )
+            return new_cfg, summary
+
+        await self._run_setup_change(interaction, guild, _mutate, invalid_prefix="Invalid option")
 
     @app_commands.command(name="bot-add", description="Add a security bot to watch in this server")
     @app_commands.describe(
@@ -2552,7 +2571,7 @@ class _SetupGroup(app_commands.Group):
         ctx = await self._require_writable(interaction)
         if ctx is None:
             return
-        guild, ctrl = ctx
+        guild, _ = ctx
 
         ref: str | None = None
         custom_name = name
@@ -2593,27 +2612,11 @@ class _SetupGroup(app_commands.Group):
             )
             return
 
-        try:
-            new_cfg, summary = ctrl.add_bot(str(guild.id), ref=ref, custom_name=custom_name)
-        except ValueError as exc:
-            await interaction.response.send_message(
-                f"Could not add bot: {exc}",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
+        def _mutate(controller: SetupController) -> tuple[AppConfig, str]:
+            return controller.add_bot(str(guild.id), ref=ref, custom_name=custom_name)
 
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        await self._client.apply_setup_change(
-            guild=guild,
-            actor_id=str(interaction.user.id),
-            new_config=new_cfg,
-            summary=summary,
-        )
-        await interaction.followup.send(
-            summary[:1950],
-            ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
+        await self._run_setup_change(
+            interaction, guild, _mutate, invalid_prefix="Could not add bot"
         )
 
     @bot_add.autocomplete("preset")
@@ -2647,20 +2650,12 @@ class _SetupGroup(app_commands.Group):
         ctx = await self._require_writable(interaction)
         if ctx is None:
             return
-        guild, ctrl = ctx
-        new_cfg, summary = ctrl.remove_bot(str(guild.id), ref=bot)
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        await self._client.apply_setup_change(
-            guild=guild,
-            actor_id=str(interaction.user.id),
-            new_config=new_cfg,
-            summary=summary,
-        )
-        await interaction.followup.send(
-            summary[:1950],
-            ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        guild, _ = ctx
+
+        def _mutate(controller: SetupController) -> tuple[AppConfig, str]:
+            return controller.remove_bot(str(guild.id), ref=bot)
+
+        await self._run_setup_change(interaction, guild, _mutate)
 
     @bot_remove.autocomplete("bot")
     async def _watched_bot_autocomplete(
@@ -2703,21 +2698,23 @@ class _SetupGroup(app_commands.Group):
         ctx = await self._require_writable(interaction)
         if ctx is None:
             return
-        guild, ctrl = ctx
+        guild, _ = ctx
         await interaction.response.defer(ephemeral=True, thinking=True)
         preset_bots, other_bots = await _detect_guild_bots(guild, self._client.watcher_user_id)
         preset_keys = tuple(b.preset_key for b in preset_bots if b.preset_key is not None)
         extra_pairs = tuple((b.user_id, b.name) for b in other_bots) if include_other_bots else ()
-        new_cfg, summary = ctrl.apply_detected_bots(
-            str(guild.id),
-            preset_keys=preset_keys,
-            other_bots=extra_pairs,
-        )
-        await self._client.apply_setup_change(
+
+        def _mutate(controller: SetupController) -> tuple[AppConfig, str]:
+            return controller.apply_detected_bots(
+                str(guild.id),
+                preset_keys=preset_keys,
+                other_bots=extra_pairs,
+            )
+
+        summary = await self._client.apply_setup_mutation(
             guild=guild,
             actor_id=str(interaction.user.id),
-            new_config=new_cfg,
-            summary=summary,
+            mutate=_mutate,
         )
         await interaction.followup.send(
             summary[:1950],
@@ -2750,7 +2747,7 @@ class _SetupGroup(app_commands.Group):
         ctx = await self._require_writable(interaction)
         if ctx is None:
             return
-        guild, ctrl = ctx
+        guild, _ = ctx
         if (
             auto is None
             and member_role is None
@@ -2766,8 +2763,9 @@ class _SetupGroup(app_commands.Group):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        try:
-            new_cfg, summary = ctrl.update_channels(
+
+        def _mutate(controller: SetupController) -> tuple[AppConfig, str]:
+            return controller.update_channels(
                 str(guild.id),
                 auto=auto,
                 member_role=str(member_role.id) if member_role is not None else None,
@@ -2776,25 +2774,9 @@ class _SetupGroup(app_commands.Group):
                 exclude_add=str(exclude_channel.id) if exclude_channel is not None else None,
                 remove_override=str(remove_override.id) if remove_override is not None else None,
             )
-        except ValueError as exc:
-            await interaction.response.send_message(
-                f"Invalid channel option: {exc}",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
 
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        await self._client.apply_setup_change(
-            guild=guild,
-            actor_id=str(interaction.user.id),
-            new_config=new_cfg,
-            summary=summary,
-        )
-        await interaction.followup.send(
-            summary[:1950],
-            ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
+        await self._run_setup_change(
+            interaction, guild, _mutate, invalid_prefix="Invalid channel option"
         )
 
     @app_commands.command(
@@ -2828,7 +2810,7 @@ class _SetupGroup(app_commands.Group):
         ctx = await self._require_writable(interaction)
         if ctx is None:
             return
-        guild, ctrl = ctx
+        guild, _ = ctx
         if (
             all(
                 v is None
@@ -2854,58 +2836,39 @@ class _SetupGroup(app_commands.Group):
             )
             return
 
-        summaries: list[str] = []
-        new_cfg = ctrl.current_config()
-        try:
-            with ctrl.transaction():
-                if dm_add is not None:
-                    new_cfg, msg = ctrl.add_dm_user(str(dm_add.id))
-                    summaries.append(msg)
-                if dm_remove is not None:
-                    new_cfg, msg = ctrl.remove_dm_user(str(dm_remove.id))
-                    summaries.append(msg)
-                if (
-                    telegram_chat_id is not None
-                    or webhook_mention_role is not None
-                    or clear_webhook_mention_role
-                    or slack_mention is not None
-                    or telegram_mention is not None
-                    or min_severity is not None
-                ):
-                    new_cfg, msg = ctrl.update_alert_options(
-                        telegram_chat_id=telegram_chat_id,
-                        discord_mention_role=(
-                            str(webhook_mention_role.id)
-                            if webhook_mention_role is not None
-                            else None
-                        ),
-                        clear_discord_mention_role=clear_webhook_mention_role,
-                        slack_mention=slack_mention,
-                        telegram_mention=telegram_mention,
-                        dest_type=destination,
-                        min_severity=min_severity,
-                    )
-                    summaries.append(msg)
-        except ValueError as exc:
-            await interaction.response.send_message(
-                f"Invalid alert option: {exc}",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
+        def _mutate(controller: SetupController) -> tuple[AppConfig, str]:
+            summaries: list[str] = []
+            new_cfg = controller.current_config()
+            if dm_add is not None:
+                new_cfg, msg = controller.add_dm_user(str(dm_add.id))
+                summaries.append(msg)
+            if dm_remove is not None:
+                new_cfg, msg = controller.remove_dm_user(str(dm_remove.id))
+                summaries.append(msg)
+            if (
+                telegram_chat_id is not None
+                or webhook_mention_role is not None
+                or clear_webhook_mention_role
+                or slack_mention is not None
+                or telegram_mention is not None
+                or min_severity is not None
+            ):
+                new_cfg, msg = controller.update_alert_options(
+                    telegram_chat_id=telegram_chat_id,
+                    discord_mention_role=(
+                        str(webhook_mention_role.id) if webhook_mention_role is not None else None
+                    ),
+                    clear_discord_mention_role=clear_webhook_mention_role,
+                    slack_mention=slack_mention,
+                    telegram_mention=telegram_mention,
+                    dest_type=destination,
+                    min_severity=min_severity,
+                )
+                summaries.append(msg)
+            return new_cfg, " ".join(summaries)
 
-        combined = " ".join(summaries)
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        await self._client.apply_setup_change(
-            guild=guild,
-            actor_id=str(interaction.user.id),
-            new_config=new_cfg,
-            summary=combined,
-        )
-        await interaction.followup.send(
-            combined[:1950],
-            ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
+        await self._run_setup_change(
+            interaction, guild, _mutate, invalid_prefix="Invalid alert option"
         )
 
     @app_commands.command(
@@ -3143,6 +3106,24 @@ class DiscordPyClient(discord.Client):
         except Exception:
             return
 
+    def _enqueue_setup_alert(self, *, guild: discord.Guild, actor_id: str, summary: str) -> None:
+        if self._enqueue_audit_alert is None:
+            return
+        # Enqueue BEFORE swapping destinations/min_severity so a change that disables
+        # destinations or raises min_severity still alerts the pre-change destinations.
+        self._enqueue_audit_alert(
+            Alert(
+                severity=Severity.LOW,
+                title=f"Watcher setup updated in {guild.name}",
+                lines=(
+                    f"Updated by server owner ({actor_id}).",
+                    summary,
+                ),
+                mention=False,
+                bypass_min_severity=True,
+            )
+        )
+
     async def apply_setup_change(
         self,
         *,
@@ -3157,24 +3138,54 @@ class DiscordPyClient(discord.Client):
             if self._setup_controller is not None:
                 new_config = self._setup_controller.current_config()
             new_config = mask_config_for_intents(new_config, self.intents)
-            # Enqueue BEFORE swapping destinations/min_severity so a change that disables
-            # destinations or raises min_severity still alerts the pre-change destinations.
-            if self._enqueue_audit_alert is not None:
-                self._enqueue_audit_alert(
-                    Alert(
-                        severity=Severity.LOW,
-                        title=f"Watcher setup updated in {guild.name}",
-                        lines=(
-                            f"Updated by server owner ({actor_id}).",
-                            summary,
-                        ),
-                        mention=False,
-                        bypass_min_severity=True,
-                    )
-                )
+            self._enqueue_setup_alert(guild=guild, actor_id=actor_id, summary=summary)
             self._config = new_config
             if self._on_config_updated is not None:
                 await self._on_config_updated(new_config)
+
+    async def apply_setup_mutation(
+        self,
+        *,
+        guild: discord.Guild,
+        actor_id: str,
+        mutate: Callable[[SetupController], tuple[AppConfig, str]],
+    ) -> str:
+        """Commit a `/setup` mutation and its audit alert atomically, then hot-reload.
+
+        A failed mutation or audit write rolls back the transaction before anything is
+        reloaded. If the running hot reload fails after commit, restore the saved state,
+        remove the audit alert written for it, and restore the previous running config.
+        """
+        controller = self._setup_controller
+        if controller is None:
+            raise RuntimeError("Setup is unavailable in YAML config mode")
+        async with self._apply_lock:
+            logger.info("setup_updated server=%s actor=%s", guild.id, actor_id)
+            old_config = self._config
+            saved_snapshot = controller.snapshot_state()
+            outbox_before = controller.max_audit_outbox_id()
+            with controller.transaction():
+                new_config, summary = mutate(controller)
+                new_config = mask_config_for_intents(new_config, self.intents)
+                self._enqueue_setup_alert(guild=guild, actor_id=actor_id, summary=summary)
+            outbox_through = controller.max_audit_outbox_id()
+            try:
+                self._config = new_config
+                if self._on_config_updated is not None:
+                    await self._on_config_updated(new_config)
+            except BaseException:
+                self._config = old_config
+                with contextlib.suppress(Exception):
+                    controller.rollback_state(
+                        saved_snapshot,
+                        outbox_after=outbox_before,
+                        outbox_through=outbox_through,
+                    )
+                if self._on_config_updated is not None:
+                    with contextlib.suppress(Exception):
+                        await self._on_config_updated(old_config)
+                raise
+            return summary
 
     def trigger_setup_test_alerts(self) -> str:
         """Queue `[TEST]` sample alerts and return a short ephemeral status message."""
