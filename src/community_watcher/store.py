@@ -368,6 +368,10 @@ class Store:
                 (key, value),
             )
 
+    def delete_meta(self, key: str) -> None:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+
     # --- Setup state (non-secret /setup configuration persisted in meta) ---
 
     def get_setup_global(self) -> str | None:
