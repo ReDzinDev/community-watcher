@@ -58,7 +58,7 @@ The fastest way to deploy is **Zero-YAML mode**: provide only environment variab
 | `TELEGRAM_MENTION` | Optional | Strict `@username` mention handles for real HIGH alerts (e.g. `@oncall_ops`); arbitrary markup is rejected |
 | `DISCORD_WEBHOOK_MENTION_ROLE` | Optional | 15–21 digit Discord role ID to ping on real HIGH alerts via the alert webhook |
 | `SLACK_MIN_SEVERITY`, `TELEGRAM_MIN_SEVERITY`, `DISCORD_WEBHOOK_MIN_SEVERITY`, `DISCORD_DM_MIN_SEVERITY` | Optional | Per-destination minimum alert severity (`low`, `medium`, or `high`; default `low`), collectively `*_MIN_SEVERITY` |
-| `HEARTBEAT_URL` | Optional | External dead-man's-switch `https://...` ping URL (Healthchecks.io, Better Stack, etc.); pings stop automatically if every alert destination is failing |
+| `HEARTBEAT_URL` | Optional | External dead-man's-switch `https://...` ping URL (Healthchecks.io, Better Stack, etc.); pings stop if every alert destination is failing, if no server is watched, or if a server can't be checked and no destination accepts that MEDIUM alert |
 
 > **`/setup` vs env precedence:** Values saved via `/setup` are stored in SQLite and take precedence over the corresponding `WATCH_*` and alert-option env vars on later starts. Change them via `/setup` (or use a fresh `DATA_DIR`) rather than relying on editing those env vars once `/setup` has written them.
 
@@ -80,37 +80,50 @@ In any host-trusted server, the **server owner** can run:
 
 ## Classic setup: YAML + Docker Compose (VPS / self-hosted)
 
-If you prefer declarative, read-only configuration checked into a private ops repo (in YAML mode, `/setup status` and `/setup test-alerts` remain available read-only for configured servers):
+If you prefer declarative, read-only configuration checked into a private ops repo (in YAML mode, `/setup status` and `/setup test-alerts` remain available read-only for configured servers). Run these steps from the repository root:
 
-1. **Check required intents and invite URL:**
+1. **Install the CLI** (Python 3.12+):
+   ```bash
+   python3 -m venv .venv
+   source .venv/bin/activate
+   pip install --require-hashes -r requirements.lock -r requirements-build.lock
+   pip install --no-build-isolation --no-deps -e .
+   ```
+2. **Check required intents and invite URL:**
    ```bash
    community-watcher permissions
    ```
-2. **Generate a draft `config.yaml` from your live servers:**
-   ```bash
-   export DISCORD_TOKEN="..."
-   community-watcher discover > config.yaml
-   ```
-   Or copy [`config.example.yaml`](config.example.yaml) and edit it.
-3. **Create `.env` (never commit it):**
+3. **Create `.env` (never commit it), then load it into your shell:**
    ```env
    DISCORD_TOKEN=...
    SLACK_WEBHOOK_URL=https://hooks.slack.com/services/...
    TELEGRAM_BOT_TOKEN=...
+   TELEGRAM_CHAT_ID=-100...
    DISCORD_ALERT_WEBHOOK=https://discord.com/api/webhooks/.../...
    HEARTBEAT_URL=https://hc-ping.com/...
    ```
-   (For Telegram, you can find your group chat ID with `community-watcher telegram-chats`.)
-4. **Validate config and permissions:**
+   Fill in the destinations you use and omit the rest, then load the file into your shell:
+   ```bash
+   set -a
+   . ./.env
+   set +a
+   ```
+   The CLI reads secrets from the process environment only and does not open `.env` itself (Docker Compose loads `.env` through `env_file`). Run the CLI commands below in this shell, or repeat the three lines above in a new shell. For Telegram, you can find your group chat ID with `community-watcher telegram-chats`.
+4. **Generate a draft `config.yaml` from your live servers:**
+   ```bash
+   community-watcher discover > config.yaml
+   ```
+   Or copy [`config.example.yaml`](config.example.yaml) and edit it.
+5. **Validate config and permissions (with `.env` loaded):**
    ```bash
    community-watcher check --offline --config config.yaml
    community-watcher check --config config.yaml
    ```
-5. **Send test alerts to verify every destination:**
+6. **Send test alerts to verify every destination (with `.env` loaded):**
    ```bash
    community-watcher test-alerts --config config.yaml
    ```
-6. **Start with hardened Docker Compose (read-only rootfs, `cap_drop: ALL`, `no-new-privileges`, non-root UID `10001`):**
+7. **Start with hardened Docker Compose (read-only rootfs, `cap_drop: ALL`, `no-new-privileges`, non-root UID `10001`):**
    ```bash
    docker compose up -d
    ```

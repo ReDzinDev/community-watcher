@@ -21,6 +21,7 @@ from community_watcher.config import (
     Severity,
     TelegramAlertConfig,
 )
+from community_watcher.core.incidents import IncidentKind, IncidentRecord, IncidentState
 from community_watcher.delivery.base import HTTP_TIMEOUT_SECONDS, MAX_RESPONSE_BYTES, read_capped
 from community_watcher.store import Store, StoreError, format_utc, parse_utc
 from community_watcher.validation import is_valid_https_url
@@ -60,8 +61,32 @@ def build_startup_notice(
     )
 
 
+def watcher_unhealthy_reason(
+    *,
+    watched_server_count: int,
+    active_incidents: Sequence[IncidentRecord],
+    any_destination_accepts: Callable[[Severity], bool],
+) -> str | None:
+    """Return why the watcher is not healthy enough to ping its heartbeat, else None.
+
+    Only a server the watcher can't check counts. A bot that is offline or a channel it can't
+    read is not the watcher failing, and `min_severity` may mute those on purpose.
+    """
+    if watched_server_count <= 0:
+        return "no_servers_watched"
+    for record in active_incidents:
+        if (
+            record.key.kind is IncidentKind.CANT_CHECK_SERVER
+            and record.posted
+            and record.state in {IncidentState.OPEN, IncidentState.CLEARING}
+            and not any_destination_accepts(record.severity)
+        ):
+            return "cant_check_alert_undeliverable"
+    return None
+
+
 class HeartbeatPinger:
-    """Pings an external dead-man's-switch URL after each poll unless every destination fails."""
+    """Pings an external dead-man's-switch URL after each poll unless the watcher is unhealthy."""
 
     def __init__(
         self,
@@ -70,8 +95,10 @@ class HeartbeatPinger:
         all_destinations_failing: Callable[[], bool],
         endpoint_override: str | None = None,
         timeout_seconds: float = HTTP_TIMEOUT_SECONDS,
+        unhealthy_reason: Callable[[], str | None] | None = None,
     ) -> None:
         self._all_destinations_failing = all_destinations_failing
+        self._unhealthy_reason = unhealthy_reason
         self._timeout_seconds = timeout_seconds
         if endpoint_override is not None:
             self._endpoint: str | None = endpoint_override
@@ -94,6 +121,11 @@ class HeartbeatPinger:
         if self._all_destinations_failing():
             logger.warning("heartbeat_skipped reason=all_destinations_failing")
             return False
+        if self._unhealthy_reason is not None:
+            reason = self._unhealthy_reason()
+            if reason is not None:
+                logger.warning("heartbeat_skipped reason=%s", reason)
+                return False
 
         timeout = aiohttp.ClientTimeout(total=self._timeout_seconds)
         try:

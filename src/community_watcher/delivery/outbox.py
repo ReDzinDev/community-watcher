@@ -262,6 +262,13 @@ class DeliveryManager:
             return True
         return all(st.failing for st in self._states.values())
 
+    def any_destination_accepts(self, severity: Severity) -> bool:
+        """Return True if an enabled destination's min_severity admits `severity`."""
+        return any(
+            st.sender.is_enabled and severity.meets(st.config.min_severity)
+            for st in self._states.values()
+        )
+
     def enqueue(self, alert: Alert, *, now: dt.datetime | None = None) -> int:
         """Render `alert` for each eligible enabled destination and persist to SQLite outbox."""
         ts = self._clock() if now is None else now

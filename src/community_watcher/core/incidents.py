@@ -730,14 +730,16 @@ class IncidentTracker:
                 continue
 
             if srv.cant_check_reason is not None:
-                self._apply_event(
-                    cc_key,
-                    IncidentEvent.OBSERVED,
-                    now=now,
-                    utc_now=utc_now,
-                    detail=srv.cant_check_reason or None,
-                    immediate_posts=immediate,
-                )
+                # A server the watcher was removed from is not also "can't check".
+                if wr_key not in self._active:
+                    self._apply_event(
+                        cc_key,
+                        IncidentEvent.OBSERVED,
+                        now=now,
+                        utc_now=utc_now,
+                        detail=srv.cant_check_reason or None,
+                        immediate_posts=immediate,
+                    )
                 for key in list(self._active):
                     if key.server_id == sid and key.kind not in {
                         IncidentKind.WATCHER_REMOVED,
