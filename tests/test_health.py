@@ -174,6 +174,12 @@ def test_heartbeat_pings_stops_when_all_failing_and_never_leaks_secret_across_er
                 heartbeat_url=None,
                 all_destinations_failing=lambda: all_failing,
                 endpoint_override=f"{base}/{secret_tok}",
+                timeout_seconds=5.0,
+            )
+            slow_pinger = HeartbeatPinger(
+                heartbeat_url=None,
+                all_destinations_failing=lambda: False,
+                endpoint_override=f"{base}/{secret_tok}",
                 timeout_seconds=0.1,
             )
             dead_port = _unused_port()
@@ -208,7 +214,7 @@ def test_heartbeat_pings_stops_when_all_failing_and_never_leaks_secret_across_er
 
                 # Timeout -> caught, logged without URL, returns False
                 mode = "slow"
-                assert await pinger.ping(session) is False
+                assert await slow_pinger.ping(session) is False
 
                 # Connection refused -> ClientConnectorError caught, logged without URL
                 assert await dead_pinger.ping(session) is False
@@ -553,7 +559,7 @@ def test_fetch_discord_webhook_guild_id_validation_errors_and_secret_safety(capl
                 ep = f"{base}/{secret_tok}"
                 assert (
                     await fetch_discord_webhook_guild_id(
-                        wh_cfg, session=session, endpoint_override=ep, timeout_seconds=0.1
+                        wh_cfg, session=session, endpoint_override=ep, timeout_seconds=5.0
                     )
                     == WATCHED_SERVER
                 )
@@ -562,7 +568,10 @@ def test_fetch_discord_webhook_guild_id_validation_errors_and_secret_safety(capl
                     mode = err_mode
                     assert (
                         await fetch_discord_webhook_guild_id(
-                            wh_cfg, session=session, endpoint_override=ep, timeout_seconds=0.1
+                            wh_cfg,
+                            session=session,
+                            endpoint_override=ep,
+                            timeout_seconds=0.1 if err_mode == "slow" else 5.0,
                         )
                         is None
                     )
