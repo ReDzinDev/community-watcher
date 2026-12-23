@@ -1353,7 +1353,8 @@ class WatcherRuntime:
         inflight.add(eid)
         completed = False
         if (
-            entry.action in _REMOVAL_ACTIONS
+            not catchup
+            and entry.action in _REMOVAL_ACTIONS
             and self._config.modules.bot_watch.enabled
             and (
                 entry.action == "integration_delete"

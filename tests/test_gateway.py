@@ -76,6 +76,7 @@ UTC = dt.UTC
 SERVER_ID = "111111111111111111"
 WATCHER_ID = "999000000000000001"
 WICK_ID = "536991182035746816"
+BEEMO_ID = "515067662028636170"
 DYNO_USER_ID = "155149108183695360"
 DYNO_APP_ID = "161660517914509312"
 
@@ -6122,6 +6123,56 @@ def test_member_lookup_timeout_falls_back_and_does_not_block_poll_or_live(
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == msg2_id
             assert len(_outbox_payloads(store)) == 2
+
+    asyncio.run(_run())
+
+
+def test_catchup_inside_poll_does_not_drop_another_bot_removal_found_same_poll(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend()
+        guild = _make_guild(include_wick=False)
+        entry_ts = clock.utc - dt.timedelta(minutes=1)
+        guild.audit_log = [
+            AuditEntry(
+                entry_id=utc_to_snowflake(entry_ts),
+                action="kick",
+                target_id=WICK_ID,
+                target_name="Wick",
+                actor_id="777000000000000001",
+                actor_name="Mod",
+                created_at=entry_ts,
+            )
+        ]
+        backend.guilds[SERVER_ID] = guild
+        cfg = _make_config(
+            bot_watch=True,
+            offline=False,
+            bot_added=False,
+            channel_watch=False,
+            bots=(
+                WatchedBotConfig(user_id=WICK_ID, name="Wick", preset_key="wick"),
+                WatchedBotConfig(user_id=BEEMO_ID, name="Beemo", preset_key="beemo"),
+            ),
+        )
+        emitted: list[Alert] = []
+        with Store(tmp_path / "catchup_in_poll.db") as store:
+            rt = WatcherRuntime(
+                config=cfg,
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            rt.mark_catchup_pending((SERVER_ID,))
+            await rt.run_poll()
+            titles = [alert.title for alert in emitted]
+            assert any("Wick" in title for title in titles)
+            assert any("Beemo" in title for title in titles)
 
     asyncio.run(_run())
 
