@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
-import hashlib
 import json
 import logging
 import traceback
@@ -52,59 +51,14 @@ def compute_backoff_seconds(attempts: int) -> float:
     return min(BACKOFF_INITIAL_SECONDS * (2**exp), BACKOFF_MAX_SECONDS)
 
 
-def _destination_fingerprint(dest: AlertDestinationConfig) -> str:
-    """Identify a destination config without storing its URL, token, or error text."""
-    if isinstance(dest, SlackAlertConfig):
-        payload: object = (
-            "slack",
-            dest.name,
-            dest.webhook_env,
-            dest.webhook_url.get_secret_value(),
-            dest.mention,
-            dest.min_severity.value,
-        )
-    elif isinstance(dest, TelegramAlertConfig):
-        payload = (
-            "telegram",
-            dest.name,
-            dest.token_env,
-            dest.token.get_secret_value(),
-            dest.chat_id,
-            dest.mention,
-            dest.min_severity.value,
-        )
-    elif isinstance(dest, DiscordWebhookAlertConfig):
-        payload = (
-            "discord_webhook",
-            dest.name,
-            dest.url_env,
-            dest.webhook_url.get_secret_value(),
-            dest.webhook_id,
-            dest.mention_role,
-            dest.mention_users,
-            dest.min_severity.value,
-        )
-    else:
-        payload = ("discord_dm", dest.name, dest.users, dest.min_severity.value)
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _parse_failing_state(raw: str | None) -> dict[str, str] | None:
-    if raw is None:
-        return None
+def _parse_failing_names(raw: str) -> set[str]:
     try:
         parsed: object = json.loads(raw)
     except json.JSONDecodeError:
-        return None
-    if not isinstance(parsed, dict):
-        return None
-    state: dict[str, str] = {}
-    for key, value in cast(dict[object, object], parsed).items():
-        if not isinstance(key, str) or not isinstance(value, str):
-            return None
-        state[key] = value
-    return state
+        return set()
+    if not isinstance(parsed, list):
+        return set()
+    return {name for name in cast(list[object], parsed) if isinstance(name, str)}
 
 
 def _expand_redaction_variants(secrets: Sequence[str]) -> set[str]:
@@ -222,35 +176,25 @@ class DeliveryManager:
         self._states: dict[str, _DestinationState] = {}
         for dest in destinations:
             self._states[dest.name] = self._new_state(dest, senders)
-        self._persisted_failing: dict[str, str] = {}
+        self._persisted_failing: set[str] = set()
         self._load_failing_state()
 
     def _load_failing_state(self) -> None:
+        """Restore which destinations were failing: a restart proves nothing until one delivers."""
         raw = self._store.get_meta(_FAILING_META_KEY)
         if raw is None:
             return
-        parsed = _parse_failing_state(raw)
-        if not parsed:
-            self._store.delete_meta(_FAILING_META_KEY)
-            return
-        self._persisted_failing = parsed
-        for name, st in self._states.items():
-            if parsed.get(name) == _destination_fingerprint(st.config):
-                st.failing = True
-                st.ever_failed = True
+        self._persisted_failing = _parse_failing_names(raw)
+        for name in self._persisted_failing & self._states.keys():
+            self._states[name].failing = True
         self._persist_failing_state()
 
     def _persist_failing_state(self) -> None:
-        failing = {
-            name: _destination_fingerprint(st.config)
-            for name, st in self._states.items()
-            if st.failing
-        }
-        if failing == self._persisted_failing:
-            return
+        failing = {name for name, st in self._states.items() if st.failing}
         if failing:
-            self._store.set_meta(_FAILING_META_KEY, json.dumps(failing, sort_keys=True))
-        else:
+            if failing != self._persisted_failing:
+                self._store.set_meta(_FAILING_META_KEY, json.dumps(sorted(failing)))
+        elif self._store.get_meta(_FAILING_META_KEY) is not None:
             self._store.delete_meta(_FAILING_META_KEY)
         self._persisted_failing = failing
 

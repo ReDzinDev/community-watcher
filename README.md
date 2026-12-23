@@ -58,7 +58,7 @@ The fastest way to deploy is **Zero-YAML mode**: provide only environment variab
 | `TELEGRAM_MENTION` | Optional | Strict `@username` mention handles for real HIGH alerts (e.g. `@oncall_ops`); arbitrary markup is rejected |
 | `DISCORD_WEBHOOK_MENTION_ROLE` | Optional | 15–21 digit Discord role ID to ping on real HIGH alerts via the alert webhook |
 | `SLACK_MIN_SEVERITY`, `TELEGRAM_MIN_SEVERITY`, `DISCORD_WEBHOOK_MIN_SEVERITY`, `DISCORD_DM_MIN_SEVERITY` | Optional | Per-destination minimum alert severity (`low`, `medium`, or `high`; default `low`), collectively `*_MIN_SEVERITY` |
-| `HEARTBEAT_URL` | Optional | External dead-man's-switch `https://...` ping URL (Healthchecks.io, Better Stack, etc.); pings stop if every alert destination is failing, if no server is watched, or if a server can't be checked and no destination accepts that MEDIUM alert |
+| `HEARTBEAT_URL` | Optional | External dead-man's-switch `https://...` ping URL (Healthchecks.io, Better Stack, etc.); pings stop if every alert destination is failing, if no server is watched, or if a server can't be checked and no destination accepts that MEDIUM alert. A failing destination counts as fixed once something is delivered to it, also after a restart: run `/setup test-alerts` to send one |
 
 > **`/setup` vs env precedence:** Values saved via `/setup` are stored in SQLite and take precedence over the corresponding `WATCH_*` and alert-option env vars on later starts. Change them via `/setup` (or use a fresh `DATA_DIR`) rather than relying on editing those env vars once `/setup` has written them.
 

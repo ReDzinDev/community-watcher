@@ -53,7 +53,7 @@ All notable changes to this project will be documented in this file.
 - A channel sweep that reads the full 5,000-message page now keeps its pending-sweep flag set until a later poll reads less than a page, so a live message cannot advance the watermark past the unread backlog and the flag survives restarts. Each poll still reads at most 5,000 messages per readable watched channel.
 - Audit catch-up running inside a poll no longer increments the live-removal guard, so the poll keeps its own REST bot-removal findings and another watched bot's removal alert is not delayed when a catch-up removal happens in the same poll.
 - `/setup` write commands now defer before touching SQLite, commit all controller writes together with the "setup updated" audit alert in one transaction, and roll back the saved state, audit alert, and running config if the hot reload fails; `apply_detected_bots` also applies all its bot additions atomically. Invalid options after defer are answered as ephemeral followups.
-- A refused alert destination stays marked failing across a restart until its first successful delivery or until its configuration changes, so heartbeat pings stay stopped; the marker stores only destination names and config fingerprints in the existing `meta` table, never a URL, token, or error text.
+- A refused alert destination stays marked failing across a restart until something is delivered to it, so heartbeat pings stay stopped while every destination is failing. Only the destination names are stored, in the existing `meta` table.
 
 ### Added
 - `requirements-dev.in` / `requirements-dev.lock` pin exact development, lint, and type-check tools with hashes for CI and local checks.

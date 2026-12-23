@@ -544,7 +544,7 @@ def test_refused_destination_stays_failing_after_restart_until_first_success(
     asyncio.run(_run())
 
 
-def test_refused_destination_failure_marker_clears_on_config_change(tmp_path: Path) -> None:
+def test_refused_destination_failure_marker_after_config_change(tmp_path: Path) -> None:
     async def _run() -> None:
         class _RefusingSender:
             name = "slack"
@@ -554,6 +554,15 @@ def test_refused_destination_failure_marker_clears_on_config_change(tmp_path: Pa
             async def send(self, payload_json: str, *, session: aiohttp.ClientSession) -> Any:
                 _ = (payload_json, session)
                 return Refused(error_type="HttpRefused", status=403)
+
+        class _DeliveringSender:
+            name = "slack"
+            is_enabled = True
+            startup_disabled_reason = None
+
+            async def send(self, payload_json: str, *, session: aiohttp.ClientSession) -> Any:
+                _ = (payload_json, session)
+                return Delivered()
 
         original_cfg = SlackAlertConfig(
             name="slack",
@@ -585,7 +594,8 @@ def test_refused_destination_failure_marker_clears_on_config_change(tmp_path: Pa
             finally:
                 await dm.stop()
 
-        # A changed destination across a restart must not inherit the old failure marker.
+        # Across a restart a changed destination stays failing until something is delivered:
+        # the marker holds names only, and a new URL is not proof that it works.
         db_restart = tmp_path / "changed_restart.db"
         with Store(db_restart) as store:
             first = DeliveryManager(
@@ -598,7 +608,7 @@ def test_refused_destination_failure_marker_clears_on_config_change(tmp_path: Pa
                 first.enqueue(Alert(severity=Severity.HIGH, title="Refused", lines=("x",)))
                 await first.wait_until_drained(timeout=3.0)
                 assert first.all_destinations_failing() is True
-                assert len(_meta_rows(store)) == 2
+                assert ("delivery_failing", '["slack"]') in _meta_rows(store)
             finally:
                 await first.stop()
 
@@ -606,10 +616,29 @@ def test_refused_destination_failure_marker_clears_on_config_change(tmp_path: Pa
             dm_restart = DeliveryManager(
                 store=store,
                 destinations=(changed_cfg,),
-                senders={"slack": _RefusingSender()},
+                senders={"slack": _DeliveringSender()},
             )
-            assert dm_restart.all_destinations_failing() is False
-            assert _meta_rows(store) == [("schema_version", "1")]
+            assert dm_restart.all_destinations_failing() is True
+            await dm_restart.start()
+            try:
+                dm_restart.enqueue(Alert(severity=Severity.HIGH, title="Works", lines=("x",)))
+                await dm_restart.wait_until_drained(timeout=3.0)
+                assert dm_restart.all_destinations_failing() is False
+                assert _meta_rows(store) == [("schema_version", "1")]
+            finally:
+                await dm_restart.stop()
+
+        # A destination that no longer exists leaves nothing behind, nor does an unreadable marker.
+        for stale in ('["gone"]', "not json", '{"slack": 1}'):
+            with Store(db_restart) as store:
+                store.set_meta("delivery_failing", stale)
+                dm_stale = DeliveryManager(
+                    store=store,
+                    destinations=(changed_cfg,),
+                    senders={"slack": _DeliveringSender()},
+                )
+                assert dm_stale.all_destinations_failing() is False
+                assert _meta_rows(store) == [("schema_version", "1")]
 
     asyncio.run(_run())
 
