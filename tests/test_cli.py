@@ -36,6 +36,7 @@ from community_watcher.gateway import (
     MemberLookupOutcome,
     MemberLookupStatus,
     SelfMemberSnapshot,
+    WatcherRuntime,
 )
 from community_watcher.health import EX_CONFIG
 from community_watcher.store import Store
@@ -1223,6 +1224,189 @@ heartbeat_url_env: HEARTBEAT_URL
             assert heartbeat_evt.is_set()
             assert len(received_slack) == 1
             assert "Watching 1 bots and 0 channels in 1 servers" in received_slack[0]["text"]
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(_exercise())
+
+
+def test_run_heartbeat_skips_when_cant_check_incident_cannot_reach_high_only_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _exercise() -> None:
+        heartbeat_hits: list[str] = []
+
+        async def _hb(req: web.Request) -> web.Response:
+            heartbeat_hits.append(req.path)
+            return web.Response(text="ok")
+
+        app = web.Application()
+        app.router.add_get("/hb", _hb)
+        runner, base_url = await _start_server(app)
+        try:
+            cfg_path = tmp_path / "heartbeat_undeliverable.yaml"
+            cfg_path.write_text(
+                """
+modules:
+  bot_watch: {offline: false}
+  bot_added: false
+  channel_watch: false
+servers:
+  - id: "111111111111111111"
+    bots: []
+alerts:
+  - {type: slack, name: staff, webhook_env: SLACK_WEBHOOK_URL, min_severity: high}
+heartbeat_url_env: HEARTBEAT_URL
+""",
+                encoding="utf-8",
+            )
+            mono = [1000.0]
+            utc = [dt.datetime(2026, 12, 7, 12, 0, 0, tzinfo=dt.UTC)]
+            polls_done = asyncio.Event()
+            poll_count = {"n": 0}
+
+            class _FastRuntime(WatcherRuntime):
+                def __init__(self, **kwargs: Any) -> None:
+                    kwargs["mono_clock"] = lambda: mono[0]
+                    kwargs["utc_clock"] = lambda: utc[0]
+                    kwargs["startup_grace_seconds"] = 0.0
+                    super().__init__(**kwargs)
+
+                async def _wait_poll_interval(self, seconds: float) -> None:
+                    _ = seconds
+                    poll_count["n"] += 1
+                    if poll_count["n"] >= 10:
+                        polls_done.set()
+                        await asyncio.Event().wait()
+                    mono[0] += 120.0
+                    utc[0] += dt.timedelta(seconds=120)
+                    await asyncio.sleep(0)
+
+            monkeypatch.setattr(cli, "WatcherRuntime", _FastRuntime)
+
+            async def _no_status(_url: str, *, session: Any) -> str | None:
+                _ = session
+                return None
+
+            monkeypatch.setattr(cli, "fetch_statuspage_summary", _no_status)
+
+            class _DisconnectedClient:
+                runtime: Any = None
+                watcher_user_id: str = "999999999999999999"
+
+                def __init__(self, cfg: AppConfig, cb: Any) -> None:
+                    self._cfg = cfg
+                    self._cb = cb
+
+                def is_connected(self) -> bool:
+                    return False
+
+                def get_guild(self, server_id: str) -> GuildSnapshot | None:
+                    _ = server_id
+                    return None
+
+                async def start(self, _token: str) -> None:
+                    await asyncio.wait_for(polls_done.wait(), timeout=5.0)
+                    raise asyncio.CancelledError()
+
+                async def close(self) -> None:
+                    return None
+
+            def _make_client(cfg: AppConfig, cb: Any) -> _DisconnectedClient:
+                return _DisconnectedClient(cfg, cb)
+
+            code, _, err = await _run_cli_async(
+                ["run", "--config", str(cfg_path), "--data-dir", str(tmp_path / "data")],
+                env=_dummy_env(),
+                deps=cli.CliDeps(
+                    client_factory=_make_client,
+                    heartbeat_endpoint_override=f"{base_url}/hb",
+                ),
+            )
+            assert code == 0, err
+            assert poll_count["n"] == 10
+            assert len(heartbeat_hits) == 9
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(_exercise())
+
+
+def test_run_heartbeat_skips_when_no_servers_are_watched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _exercise() -> None:
+        heartbeat_hits: list[str] = []
+
+        async def _hb(req: web.Request) -> web.Response:
+            heartbeat_hits.append(req.path)
+            return web.Response(text="ok")
+
+        app = web.Application()
+        app.router.add_get("/hb", _hb)
+        runner, base_url = await _start_server(app)
+        try:
+            monkeypatch.chdir(tmp_path)
+            polls_done = asyncio.Event()
+            poll_count = {"n": 0}
+
+            class _FastRuntime(WatcherRuntime):
+                def __init__(self, **kwargs: Any) -> None:
+                    kwargs["mono_clock"] = lambda: 1000.0
+                    kwargs["utc_clock"] = lambda: dt.datetime(2026, 12, 7, 12, 0, 0, tzinfo=dt.UTC)
+                    kwargs["startup_grace_seconds"] = 0.0
+                    super().__init__(**kwargs)
+
+                async def _wait_poll_interval(self, seconds: float) -> None:
+                    _ = seconds
+                    poll_count["n"] += 1
+                    if poll_count["n"] >= 2:
+                        polls_done.set()
+                        await asyncio.Event().wait()
+                    await asyncio.sleep(0)
+
+            monkeypatch.setattr(cli, "WatcherRuntime", _FastRuntime)
+
+            class _DisconnectedClient:
+                runtime: Any = None
+                watcher_user_id: str = "999999999999999999"
+
+                def __init__(self, cfg: AppConfig, cb: Any) -> None:
+                    self._cfg = cfg
+                    self._cb = cb
+
+                def is_connected(self) -> bool:
+                    return False
+
+                def get_guild(self, server_id: str) -> GuildSnapshot | None:
+                    _ = server_id
+                    return None
+
+                async def start(self, _token: str) -> None:
+                    await asyncio.wait_for(polls_done.wait(), timeout=5.0)
+                    raise asyncio.CancelledError()
+
+                async def close(self) -> None:
+                    return None
+
+            def _make_client(cfg: AppConfig, cb: Any) -> _DisconnectedClient:
+                return _DisconnectedClient(cfg, cb)
+
+            code, _, err = await _run_cli_async(
+                ["run", "--data-dir", str(tmp_path / "zero_data")],
+                env={
+                    "DISCORD_TOKEN": "FAKE_ZERO_YAML_HEARTBEAT_TOKEN",
+                    "SLACK_WEBHOOK_URL": _DEFAULT_SLACK_URL,
+                    "HEARTBEAT_URL": _DEFAULT_HEARTBEAT_URL,
+                },
+                deps=cli.CliDeps(
+                    client_factory=_make_client,
+                    heartbeat_endpoint_override=f"{base_url}/hb",
+                ),
+            )
+            assert code == 0, err
+            assert poll_count["n"] == 2
+            assert heartbeat_hits == []
         finally:
             await runner.cleanup()
 

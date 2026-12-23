@@ -26,6 +26,12 @@ from community_watcher.config import (
     Severity,
     SlackAlertConfig,
 )
+from community_watcher.core.incidents import (
+    IncidentKey,
+    IncidentKind,
+    IncidentRecord,
+    IncidentState,
+)
 from community_watcher.delivery.base import MAX_RESPONSE_BYTES
 from community_watcher.health import (
     EX_CONFIG,
@@ -35,6 +41,7 @@ from community_watcher.health import (
     collect_static_startup_warnings,
     fetch_discord_webhook_guild_id,
     handle_fatal_error,
+    watcher_unhealthy_reason,
 )
 from community_watcher.store import Store, StoreError
 
@@ -213,6 +220,123 @@ def test_heartbeat_pings_stops_when_all_failing_and_never_leaks_secret_across_er
     assert len(health_records) >= 4
     for rec in caplog.records:
         assert secret_tok not in rec.getMessage()
+
+
+def test_heartbeat_skips_when_watcher_unhealthy_and_resumes_when_healthy(caplog: Any) -> None:
+    async def _run() -> None:
+        hits = 0
+
+        async def handle_ping(request: web.Request) -> web.Response:
+            nonlocal hits
+            hits += 1
+            return web.Response(text="ok")
+
+        app = web.Application()
+        app.router.add_get("/hb", handle_ping)
+        runner, base = await _start_server(app)
+        try:
+            reason: str | None = "no_servers_watched"
+            pinger = HeartbeatPinger(
+                heartbeat_url=None,
+                all_destinations_failing=lambda: False,
+                endpoint_override=f"{base}/hb",
+                unhealthy_reason=lambda: reason,
+            )
+            async with aiohttp.ClientSession() as session:
+                assert await pinger.ping(session) is False
+                assert hits == 0
+                reason = None
+                assert await pinger.ping(session) is True
+                assert hits == 1
+        finally:
+            await runner.cleanup()
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(_run())
+    assert any(
+        "heartbeat_skipped reason=no_servers_watched" in rec.getMessage() for rec in caplog.records
+    )
+
+
+def test_watcher_unhealthy_reason_covers_zero_servers_and_undeliverable_incidents() -> None:
+    def _record(
+        kind: IncidentKind,
+        severity: Severity,
+        *,
+        posted: bool = True,
+        state: IncidentState = IncidentState.OPEN,
+    ) -> IncidentRecord:
+        return IncidentRecord(
+            key=IncidentKey(kind, WATCHED_SERVER, WATCHED_SERVER),
+            severity=severity,
+            state=state,
+            first_seen=0.0,
+            posted=posted,
+        )
+
+    def accepts_all(_severity: Severity) -> bool:
+        return True
+
+    def accepts_high_only(severity: Severity) -> bool:
+        return severity is Severity.HIGH
+
+    def accepts_none(_severity: Severity) -> bool:
+        return False
+
+    assert (
+        watcher_unhealthy_reason(
+            watched_server_count=0,
+            active_incidents=(),
+            any_destination_accepts=accepts_all,
+        )
+        == "no_servers_watched"
+    )
+    cant_check = _record(IncidentKind.CANT_CHECK_SERVER, Severity.MEDIUM)
+    assert (
+        watcher_unhealthy_reason(
+            watched_server_count=1,
+            active_incidents=(cant_check,),
+            any_destination_accepts=accepts_high_only,
+        )
+        == "active_incident_undeliverable"
+    )
+    assert (
+        watcher_unhealthy_reason(
+            watched_server_count=1,
+            active_incidents=(cant_check,),
+            any_destination_accepts=accepts_all,
+        )
+        is None
+    )
+    pending = _record(IncidentKind.CANT_CHECK_SERVER, Severity.MEDIUM, posted=False)
+    assert (
+        watcher_unhealthy_reason(
+            watched_server_count=1,
+            active_incidents=(pending,),
+            any_destination_accepts=accepts_none,
+        )
+        is None
+    )
+    clearing = _record(
+        IncidentKind.CANT_CHECK_SERVER, Severity.MEDIUM, state=IncidentState.CLEARING
+    )
+    assert (
+        watcher_unhealthy_reason(
+            watched_server_count=1,
+            active_incidents=(clearing,),
+            any_destination_accepts=accepts_high_only,
+        )
+        == "active_incident_undeliverable"
+    )
+    watcher_removed = _record(IncidentKind.WATCHER_REMOVED, Severity.HIGH)
+    assert (
+        watcher_unhealthy_reason(
+            watched_server_count=1,
+            active_incidents=(watcher_removed,),
+            any_destination_accepts=accepts_high_only,
+        )
+        is None
+    )
 
 
 def test_fatal_crash_loop_posts_once_per_reason_per_24h_persists_and_rolls_back(

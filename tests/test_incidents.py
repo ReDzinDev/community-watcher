@@ -726,6 +726,44 @@ def test_watcher_removed_is_not_resolved_by_a_cant_check_poll() -> None:
     assert resolved[0].resolved is True
 
 
+def test_watcher_removed_does_not_open_cant_check_after_disconnect(tmp_path: Path) -> None:
+    clock = FakeClock()
+    with Store(tmp_path / "removed_cant_check.db") as store:
+        tracker = IncidentTracker(offline_after_seconds=600, store=store)
+        removed = tracker.record_live_watcher_removed(
+            server_id="111", now=clock.mono, utc_now=clock.utc
+        )
+        assert [post.kind for post in removed] == [IncidentKind.WATCHER_REMOVED]
+
+        cant_check = PollObservation(
+            servers=(
+                ServerPollObservation(
+                    server_id="111", cant_check_reason="Not connected to Discord"
+                ),
+            )
+        )
+        posts: list[IncidentPost] = []
+        for _ in range(10):
+            clock.advance(120)
+            posts.extend(tracker.process_poll(cant_check, now=clock.mono, utc_now=clock.utc))
+        assert posts == []
+        assert [(row.kind, row.state) for row in store.list_incidents()] == [
+            ("watcher_removed", "open")
+        ]
+        assert {rec.key.kind for rec in tracker.active_records()} == {IncidentKind.WATCHER_REMOVED}
+
+        # Still removed once Discord is reachable again: no extra can't-check incident.
+        still_removed = PollObservation(
+            servers=(ServerPollObservation(server_id="111", watcher_removed=True),)
+        )
+        for _ in range(10):
+            clock.advance(120)
+            assert tracker.process_poll(still_removed, now=clock.mono, utc_now=clock.utc) == []
+        assert [(row.kind, row.state) for row in store.list_incidents()] == [
+            ("watcher_removed", "open")
+        ]
+
+
 def test_held_medium_incident_that_starts_clearing_is_discarded_not_posted_open() -> None:
     clock = FakeClock()
     tracker = IncidentTracker(offline_after_seconds=240)

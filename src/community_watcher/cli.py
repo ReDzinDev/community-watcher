@@ -86,6 +86,7 @@ from community_watcher.health import (
     collect_static_startup_warnings,
     fetch_discord_webhook_guild_id,
     handle_fatal_error,
+    watcher_unhealthy_reason,
 )
 from community_watcher.presets import SNOWFLAKE_RE
 from community_watcher.setup_state import (
@@ -1201,10 +1202,19 @@ async def _cmd_run(
         delivery = active_delivery
         active_session = aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar())
         http_session = active_session
+
+        def _heartbeat_unhealthy_reason() -> str | None:
+            return watcher_unhealthy_reason(
+                watched_server_count=len(config.servers),
+                active_incidents=() if runtime is None else runtime.tracker.active_records(),
+                any_destination_accepts=active_delivery.any_destination_accepts,
+            )
+
         heartbeat = HeartbeatPinger(
             heartbeat_url=config.heartbeat_url,
             all_destinations_failing=active_delivery.all_destinations_failing,
             endpoint_override=deps.heartbeat_endpoint_override,
+            unhealthy_reason=_heartbeat_unhealthy_reason,
         )
 
         carried_over: list[str] = []

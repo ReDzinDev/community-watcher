@@ -428,6 +428,34 @@ def test_refusal_50007_partial_retry_and_recovery(tmp_path: Path, caplog: Any) -
         assert "SECRET_SLACK_2" not in rec.getMessage()
 
 
+def test_destination_accepts_severity_respects_min_severity_and_enabled_sender(
+    tmp_path: Path,
+) -> None:
+    slack_high = SlackAlertConfig(
+        name="high-slack",
+        webhook_env="SLACK",
+        webhook_url=SecretStr("https://hooks.slack.com/services/T1/B1/tok"),
+        min_severity=Severity.HIGH,
+    )
+    bad_tg = TelegramAlertConfig(
+        name="bad-tg",
+        token_env="TG",
+        token=SecretStr("not-a-valid-token"),
+        chat_id="-100111",
+    )
+    with Store(tmp_path / "accepts.db") as store:
+        mgr = DeliveryManager(store=store, destinations=(slack_high,))
+        assert mgr.any_destination_accepts(Severity.HIGH) is True
+        assert mgr.any_destination_accepts(Severity.MEDIUM) is False
+
+        # The disabled Telegram sender does not count even though its min_severity is LOW.
+        mgr_with_disabled = DeliveryManager(store=store, destinations=(slack_high, bad_tg))
+        assert mgr_with_disabled.any_destination_accepts(Severity.MEDIUM) is False
+
+        empty = DeliveryManager(store=store, destinations=())
+        assert empty.any_destination_accepts(Severity.HIGH) is False
+
+
 def test_http_safety_redirect_refused_4xx_not_retried_1mb_cap_timeout_and_all_failing(
     tmp_path: Path,
 ) -> None:
