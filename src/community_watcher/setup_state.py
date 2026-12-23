@@ -997,10 +997,18 @@ class SetupController:
             if exclude_add in inc:
                 inc.remove(exclude_add)
         if remove_override is not None:
-            if remove_override in inc:
-                inc.remove(remove_override)
-            if remove_override in exc:
-                exc.remove(remove_override)
+            cleaned_remove = remove_override.strip(_STRIP_CHARS)
+            if not SNOWFLAKE_RE.fullmatch(cleaned_remove):
+                raise ValueError("remove_override must be a valid Discord channel ID")
+            if cleaned_remove not in inc and cleaned_remove not in exc:
+                raise ValueError(
+                    f"remove_override: channel {cleaned_remove} is not in this server's "
+                    "include or exclude overrides"
+                )
+            if cleaned_remove in inc:
+                inc.remove(cleaned_remove)
+            if cleaned_remove in exc:
+                exc.remove(cleaned_remove)
 
         updated = replace(
             gs,
@@ -1057,6 +1065,7 @@ class SetupController:
         telegram_mention: str | None = None,
         dest_type: str | None = None,
         min_severity: str | None = None,
+        server_id: str | None = None,
     ) -> tuple[AppConfig, str]:
         g_state = self._load_global()
         changes: list[str] = []
@@ -1076,11 +1085,14 @@ class SetupController:
             next_wh_role_override = True
             changes.append("webhook_mention_role=cleared")
         elif discord_mention_role is not None:
-            if not SNOWFLAKE_RE.fullmatch(discord_mention_role):
+            cleaned_role = discord_mention_role.strip(_STRIP_CHARS)
+            if not SNOWFLAKE_RE.fullmatch(cleaned_role):
                 raise ValueError("discord_mention_role must be a valid Discord role ID")
-            next_wh_role = discord_mention_role
+            if server_id is not None and cleaned_role == server_id.strip(_STRIP_CHARS):
+                raise ValueError("discord_mention_role cannot be this server's @everyone role ID")
+            next_wh_role = cleaned_role
             next_wh_role_override = True
-            changes.append(f"webhook_mention_role=`{discord_mention_role}`")
+            changes.append(f"webhook_mention_role=`{cleaned_role}`")
 
         next_slack_mention = g_state.slack_mention
         next_slack_mention_override = g_state.slack_mention_override

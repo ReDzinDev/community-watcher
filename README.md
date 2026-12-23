@@ -71,9 +71,9 @@ In any host-trusted server, the **server owner** can run:
 - `/setup status` — View active modules, watched bots, watched channels, alert destinations, and audit-log catch-up health (with quick buttons to auto-detect bots or send `[TEST]` alerts).
 - `/setup bot-detect` — Scan the server for installed preset security bots and add them automatically.
 - `/setup bot-add` / `/setup bot-remove` — Add or remove preset or custom bots.
-- `/setup channels` — Toggle automatic read-only/announcement detection, set `member_role`, or force-include/exclude channels.
+- `/setup channels` — Toggle automatic read-only/announcement detection, set `member_role`, or force-include/exclude channels. `remove_override` suggests this server's saved include/exclude channels (including deleted ones, marked with their IDs) and accepts a typed channel ID.
 - `/setup modules` — Toggle `bot_watch`, `offline`, `offline_after_minutes` (4–60), `bot_added`, `channel_watch`, or disable monitoring for a backup DM-only server (`this_server: false`).
-- `/setup alerts` — Configure non-secret alert options (`dm_add`, `dm_remove`, `telegram_chat_id`, `webhook_mention_role`, `slack_mention`, `telegram_mention`, `min_severity`). Secrets stay strictly in host environment variables.
+- `/setup alerts` — Configure non-secret alert options (`dm_add`, `dm_remove`, `telegram_chat_id`, `webhook_mention_role`, `slack_mention`, `telegram_mention`, `min_severity`). `webhook_mention_role` suggests this server's roles and accepts a typed role ID from the alert webhook's server; an ID from outside this server can't be checked here, and `/setup test-alerts` samples omit mentions so they don't show the ping. Secrets stay strictly in host environment variables.
 - `/setup test-alerts` — Queue marked `[TEST]` sample alerts (no mentions/pings; rate-limited to once per 60 seconds).
 
 ---

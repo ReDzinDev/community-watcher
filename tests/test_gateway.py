@@ -6913,6 +6913,616 @@ def test_setup_failed_hot_reload_restores_saved_state_and_removes_audit_alert(
     asyncio.run(_run())
 
 
+def test_setup_channels_remove_deleted_override_suggested_removed_saved_and_running(
+    tmp_path: Path,
+) -> None:
+    from community_watcher.setup_state import SetupController
+
+    existing_ch = "600000000000000001"
+    deleted_inc = "600000000000000002"
+    deleted_exc = "600000000000000003"
+
+    class _Resp:
+        def __init__(self) -> None:
+            self.deferred = False
+            self.messages: list[dict[str, Any]] = []
+
+        def is_done(self) -> bool:
+            return self.deferred or bool(self.messages)
+
+        async def send_message(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+        async def defer(self, **kwargs: Any) -> None:
+            self.deferred = True
+
+    class _Followup:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, Any]] = []
+
+        async def send(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+    class _Inter:
+        def __init__(self, guild: Any) -> None:
+            self.user = SimpleNamespace(id=int(OPERATOR_ID))
+            self.guild = guild
+            self.response = _Resp()
+            self.followup = _Followup()
+
+    class _Guild:
+        id = int(SERVER_ID)
+        name = "Owner Server"
+        owner_id = int(OPERATOR_ID)
+        unavailable = False
+        roles = (SimpleNamespace(id=int(SERVER_ID), name="@everyone"),)
+        channels = (SimpleNamespace(id=int(existing_ch), name="announcements"),)
+
+    async def _run() -> None:
+        env = {
+            "DISCORD_TOKEN": "FAKE_CHANNEL_OVERRIDE_TOKEN",
+            "WATCH_SERVERS": SERVER_ID,
+        }
+        with Store(tmp_path / "channel_override.db") as store:
+            ctrl = SetupController(store=store, env=env)
+            ctrl.update_channels(SERVER_ID, auto=False, include_add=existing_ch)
+            ctrl.update_channels(SERVER_ID, auto=False, include_add=deleted_inc)
+            ctrl.update_channels(SERVER_ID, auto=False, exclude_add=deleted_exc)
+            reloaded: list[AppConfig] = []
+            audit: list[Alert] = []
+
+            async def _on_updated(new_cfg: AppConfig) -> None:
+                reloaded.append(new_cfg)
+
+            client = DiscordPyClient(
+                config=ctrl.current_config(),
+                setup_controller=ctrl,
+                on_config_updated=_on_updated,
+                enqueue_audit_alert=audit.append,
+            )
+            try:
+                grp = cast(Any, client.tree.get_command("setup"))
+                guild = _Guild()
+                owner_inter = _Inter(guild)
+                choices = await grp._channel_override_autocomplete(owner_inter, "")
+                by_value = {choice.value: choice.name for choice in choices}
+                assert set(by_value) == {existing_ch, deleted_inc, deleted_exc}
+                assert "announcements" in by_value[existing_ch]
+                assert existing_ch in by_value[existing_ch]
+                assert "deleted" in by_value[deleted_inc].lower()
+                assert deleted_inc in by_value[deleted_inc]
+                assert "deleted" in by_value[deleted_exc].lower()
+                assert deleted_exc in by_value[deleted_exc]
+
+                filtered = await grp._channel_override_autocomplete(owner_inter, "deleted")
+                assert {choice.value for choice in filtered} == {deleted_inc, deleted_exc}
+
+                for removed_id in (deleted_inc, deleted_exc):
+                    inter = _Inter(guild)
+                    await grp.channels.callback(grp, inter, remove_override=removed_id)
+                    assert inter.response.deferred is True
+                    assert len(inter.followup.messages) == 1
+                    message = inter.followup.messages[0]
+                    assert inter.followup.messages[0]["ephemeral"] is True
+                    assert message["allowed_mentions"].to_dict() == {"parse": []}
+                    assert removed_id in message["content"]
+                    assert "deleted" in message["content"].lower()
+
+                    saved = ctrl.current_config()
+                    srv = next(s for s in saved.servers if s.id == SERVER_ID)
+                    assert removed_id not in srv.channels.include
+                    assert removed_id not in srv.channels.exclude
+                    running = client.current_config
+                    run_srv = next(s for s in running.servers if s.id == SERVER_ID)
+                    assert removed_id not in run_srv.channels.include
+                    assert removed_id not in run_srv.channels.exclude
+                    assert reloaded[-1] == running
+
+                assert len(audit) == 2
+                after = await grp._channel_override_autocomplete(owner_inter, "")
+                assert {choice.value for choice in after} == {existing_ch}
+            finally:
+                await client.close()
+
+    asyncio.run(_run())
+
+
+def test_setup_removing_deleted_channel_override_clears_channel_missing_incident(
+    tmp_path: Path,
+) -> None:
+    from community_watcher.core.incidents import IncidentState
+    from community_watcher.setup_state import SetupController
+
+    deleted_id = "600000000000000011"
+
+    class _Resp:
+        def __init__(self) -> None:
+            self.deferred = False
+            self.messages: list[dict[str, Any]] = []
+
+        def is_done(self) -> bool:
+            return self.deferred or bool(self.messages)
+
+        async def send_message(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+        async def defer(self, **kwargs: Any) -> None:
+            self.deferred = True
+
+    class _Followup:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, Any]] = []
+
+        async def send(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+    class _Inter:
+        def __init__(self, guild: Any) -> None:
+            self.user = SimpleNamespace(id=int(OPERATOR_ID))
+            self.guild = guild
+            self.response = _Resp()
+            self.followup = _Followup()
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend(watcher_user_id=WATCHER_ID)
+        guild = _make_guild(include_wick=False)
+        backend.guilds[SERVER_ID] = guild
+        env = {
+            "DISCORD_TOKEN": "FAKE_CHANNEL_INCIDENT_TOKEN",
+            "WATCH_SERVERS": SERVER_ID,
+            "WATCH_BOT_WATCH": "false",
+            "WATCH_BOT_ADDED": "false",
+            "WATCH_CHANNEL_WATCH": "true",
+        }
+        with Store(tmp_path / "channel_incident.db") as store:
+            ctrl = SetupController(store=store, env=env)
+            ctrl.update_channels(SERVER_ID, auto=False, include_add=deleted_id)
+            emitted: list[Alert] = []
+            audit: list[Alert] = []
+            applied: list[AppConfig] = []
+            runtime = WatcherRuntime(
+                config=ctrl.current_config(),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+
+            async def _on_updated(new_cfg: AppConfig) -> None:
+                applied.append(new_cfg)
+                runtime.update_config(new_cfg)
+
+            client = DiscordPyClient(
+                config=ctrl.current_config(),
+                setup_controller=ctrl,
+                on_config_updated=_on_updated,
+                enqueue_audit_alert=audit.append,
+            )
+            try:
+                await runtime.run_poll()
+                clock.advance(300)
+                await runtime.run_poll()
+                clock.advance(120)
+                await runtime.run_poll()
+                open_records = [
+                    rec
+                    for rec in runtime.tracker.active_records()
+                    if rec.key.kind is IncidentKind.CHANNEL_UNWATCHABLE
+                    and rec.key.target_id == deleted_id
+                ]
+                assert len(open_records) == 1
+                assert open_records[0].state is IncidentState.OPEN
+                assert open_records[0].posted is True
+
+                grp = cast(Any, client.tree.get_command("setup"))
+                command_guild = SimpleNamespace(
+                    id=int(SERVER_ID),
+                    name="Owner Server",
+                    owner_id=int(OPERATOR_ID),
+                    unavailable=False,
+                    roles=(),
+                    channels=(),
+                )
+                inter = _Inter(command_guild)
+                await grp.channels.callback(grp, inter, remove_override=deleted_id)
+                assert inter.response.deferred is True
+                saved_srv = next(s for s in ctrl.current_config().servers if s.id == SERVER_ID)
+                assert deleted_id not in saved_srv.channels.include
+                assert applied and deleted_id not in (
+                    next(s for s in applied[-1].servers if s.id == SERVER_ID).channels.include
+                )
+
+                # Next poll observes the removed override as okay and starts clearing the incident.
+                clock.advance(120)
+                await runtime.run_poll()
+                clearing = [
+                    rec
+                    for rec in runtime.tracker.active_records()
+                    if rec.key.kind is IncidentKind.CHANNEL_UNWATCHABLE
+                    and rec.key.target_id == deleted_id
+                ]
+                assert len(clearing) == 1
+                assert clearing[0].state is IncidentState.CLEARING
+
+                # After the clear grace and a quiet poll the resolved alert goes out and stays gone.
+                clock.advance(300)
+                await runtime.run_poll()
+                clock.advance(120)
+                await runtime.run_poll()
+                assert not [
+                    rec
+                    for rec in runtime.tracker.active_records()
+                    if rec.key.kind is IncidentKind.CHANNEL_UNWATCHABLE
+                    and rec.key.target_id == deleted_id
+                ]
+                resolved = [
+                    alert
+                    for alert in emitted
+                    if alert.is_resolved and any(deleted_id in line for line in alert.lines)
+                ]
+                assert len(resolved) == 1
+
+                clock.advance(300)
+                await runtime.run_poll()
+                clock.advance(120)
+                await runtime.run_poll()
+                assert not [
+                    rec
+                    for rec in runtime.tracker.active_records()
+                    if rec.key.kind is IncidentKind.CHANNEL_UNWATCHABLE
+                    and rec.key.target_id == deleted_id
+                ]
+                assert (
+                    len(
+                        [
+                            alert
+                            for alert in emitted
+                            if alert.is_resolved and any(deleted_id in line for line in alert.lines)
+                        ]
+                    )
+                    == 1
+                )
+            finally:
+                await client.close()
+
+    asyncio.run(_run())
+
+
+def test_setup_remove_override_not_saved_errors_without_write_or_audit(
+    tmp_path: Path,
+) -> None:
+    from community_watcher.setup_state import SetupController
+
+    class _Resp:
+        def __init__(self) -> None:
+            self.deferred = False
+            self.messages: list[dict[str, Any]] = []
+
+        def is_done(self) -> bool:
+            return self.deferred or bool(self.messages)
+
+        async def send_message(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+        async def defer(self, **kwargs: Any) -> None:
+            self.deferred = True
+
+    class _Followup:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, Any]] = []
+
+        async def send(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+    class _Inter:
+        def __init__(self, guild: Any) -> None:
+            self.user = SimpleNamespace(id=int(OPERATOR_ID))
+            self.guild = guild
+            self.response = _Resp()
+            self.followup = _Followup()
+
+    async def _run() -> None:
+        env = {"DISCORD_TOKEN": "FAKE_REMOVE_OVERRIDE_TOKEN", "WATCH_SERVERS": SERVER_ID}
+        with Store(tmp_path / "remove_override_error.db") as store:
+            ctrl = SetupController(store=store, env=env)
+            reloaded: list[AppConfig] = []
+            audit: list[Alert] = []
+
+            async def _on_updated(cfg: AppConfig) -> None:
+                reloaded.append(cfg)
+
+            client = DiscordPyClient(
+                config=ctrl.current_config(),
+                setup_controller=ctrl,
+                on_config_updated=_on_updated,
+                enqueue_audit_alert=audit.append,
+            )
+            try:
+                grp = cast(Any, client.tree.get_command("setup"))
+                guild = SimpleNamespace(
+                    id=int(SERVER_ID),
+                    name="Owner Server",
+                    owner_id=int(OPERATOR_ID),
+                    unavailable=False,
+                    roles=(),
+                    channels=(),
+                )
+                before_global = store.get_setup_global()
+                before_guilds = store.list_guild_setups()
+                before_cfg = ctrl.current_config()
+                before_running = client.current_config
+
+                for bad_id in ("600000000000000099", "not-a-channel"):
+                    inter = _Inter(guild)
+                    await grp.channels.callback(grp, inter, remove_override=bad_id)
+                    assert inter.response.deferred is True
+                    assert len(inter.followup.messages) == 1
+                    message = inter.followup.messages[0]
+                    assert message["ephemeral"] is True
+                    assert message["allowed_mentions"].to_dict() == {"parse": []}
+                    assert "Invalid channel option" in message["content"]
+                    if bad_id.isdigit():
+                        assert bad_id in message["content"]
+                        assert "not in" in message["content"]
+                    assert store.get_setup_global() == before_global
+                    assert store.list_guild_setups() == before_guilds
+                    assert ctrl.current_config() == before_cfg
+                    assert client.current_config == before_running
+                    assert audit == []
+                    assert reloaded == []
+            finally:
+                await client.close()
+
+    asyncio.run(_run())
+
+
+def test_setup_alerts_external_role_saved_rendered_and_bad_inputs_refused(
+    tmp_path: Path,
+) -> None:
+    from community_watcher.alerts.render import render_discord_webhook
+    from community_watcher.setup_state import SetupController
+
+    external_role = "222222222222222222"
+    local_role = "555555555555555555"
+    local_role_name = "Staff\n<@&222222222222222222> [click](https://evil.example) " + "R" * 120
+
+    class _Resp:
+        def __init__(self) -> None:
+            self.deferred = False
+            self.messages: list[dict[str, Any]] = []
+
+        def is_done(self) -> bool:
+            return self.deferred or bool(self.messages)
+
+        async def send_message(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+        async def defer(self, **kwargs: Any) -> None:
+            self.deferred = True
+
+    class _Followup:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, Any]] = []
+
+        async def send(self, content: str = "", **kwargs: Any) -> None:
+            self.messages.append({"content": content, **kwargs})
+
+    class _Inter:
+        def __init__(self, guild: Any) -> None:
+            self.user = SimpleNamespace(id=int(OPERATOR_ID))
+            self.guild = guild
+            self.response = _Resp()
+            self.followup = _Followup()
+
+    class _Guild:
+        id = int(SERVER_ID)
+        name = "Owner Server"
+        owner_id = int(OPERATOR_ID)
+        unavailable = False
+        roles = (
+            SimpleNamespace(id=int(SERVER_ID), name="@everyone"),
+            SimpleNamespace(id=int(local_role), name=local_role_name),
+        )
+        channels = ()
+
+    async def _run() -> None:
+        env = {
+            "DISCORD_TOKEN": "FAKE_ALERT_ROLE_TOKEN",
+            "WATCH_SERVERS": SERVER_ID,
+            "DISCORD_ALERT_WEBHOOK": (
+                "https://discord.com/api/webhooks/111111111111111111/SECRET_ALERT_HOOK"
+            ),
+        }
+        with Store(tmp_path / "alert_role.db") as store:
+            ctrl = SetupController(store=store, env=env)
+            reloaded: list[AppConfig] = []
+            audit: list[Alert] = []
+
+            async def _on_updated(new_cfg: AppConfig) -> None:
+                reloaded.append(new_cfg)
+
+            client = DiscordPyClient(
+                config=ctrl.current_config(),
+                setup_controller=ctrl,
+                on_config_updated=_on_updated,
+                enqueue_audit_alert=audit.append,
+            )
+            try:
+                grp = cast(Any, client.tree.get_command("setup"))
+                guild = _Guild()
+                inter = _Inter(guild)
+                await grp.alerts.callback(grp, inter, webhook_mention_role=external_role)
+                assert inter.response.deferred is True
+                assert len(inter.followup.messages) == 1
+                first_reply = inter.followup.messages[0]
+                assert first_reply["ephemeral"] is True
+                assert first_reply["allowed_mentions"].to_dict() == {"parse": []}
+                reply_text = first_reply["content"]
+                assert "can't be checked from here" in reply_text
+                assert "/setup test-alerts" in reply_text
+                assert "without mentions" in reply_text
+
+                def _webhook_dest(cfg: AppConfig) -> DiscordWebhookAlertConfig:
+                    return next(d for d in cfg.alerts if isinstance(d, DiscordWebhookAlertConfig))
+
+                assert _webhook_dest(ctrl.current_config()).mention_role == external_role
+                assert _webhook_dest(client.current_config).mention_role == external_role
+                assert _webhook_dest(reloaded[-1]).mention_role == external_role
+                assert len(audit) == 1
+
+                payload = render_discord_webhook(
+                    Alert(
+                        severity=Severity.HIGH,
+                        title="Real alert",
+                        lines=("Details",),
+                        mention=True,
+                    ),
+                    _webhook_dest(client.current_config),
+                )
+                assert f"<@&{external_role}>" in payload.content
+                assert payload.allowed_mentions["roles"] == [external_role]
+
+                before_global = store.get_setup_global()
+                before_cfg = ctrl.current_config()
+                before_running = client.current_config
+                for bad_role in (
+                    "letters",
+                    "12345",
+                    f"<@&{external_role}>",
+                    "@everyone",
+                    SERVER_ID,
+                ):
+                    bad_inter = _Inter(guild)
+                    await grp.alerts.callback(grp, bad_inter, webhook_mention_role=bad_role)
+                    assert bad_inter.response.deferred is True
+                    assert len(bad_inter.followup.messages) == 1
+                    bad_reply = bad_inter.followup.messages[0]
+                    assert bad_reply["ephemeral"] is True
+                    assert bad_reply["allowed_mentions"].to_dict() == {"parse": []}
+                    assert "Invalid alert option" in bad_reply["content"]
+                    assert store.get_setup_global() == before_global
+                    assert ctrl.current_config() == before_cfg
+                    assert client.current_config == before_running
+                    assert len(audit) == 1
+                    assert len(reloaded) == 1
+
+                local_inter = _Inter(guild)
+                await grp.alerts.callback(grp, local_inter, webhook_mention_role=local_role)
+                assert local_inter.response.deferred is True
+                local_reply = local_inter.followup.messages[0]["content"]
+                assert local_role in local_reply
+                assert "\n" not in local_reply
+                assert "\r" not in local_reply
+                assert f"<@&{external_role}>" not in local_reply
+                assert "https://evil.example" not in local_reply
+                assert _webhook_dest(ctrl.current_config()).mention_role == local_role
+                assert "SECRET_ALERT_HOOK" not in local_reply
+            finally:
+                await client.close()
+
+    asyncio.run(_run())
+
+
+def test_setup_text_autocompletes_check_owner_trust_limits_and_long_names(
+    tmp_path: Path,
+) -> None:
+    from community_watcher.setup_state import SetupController
+
+    channel_ids = [str(600000000000001000 + idx) for idx in range(30)]
+    role_ids = [str(700000000000001000 + idx) for idx in range(30)]
+
+    class _Guild:
+        id = int(SERVER_ID)
+        name = "Owner Server"
+        owner_id = int(OPERATOR_ID)
+        unavailable = False
+        channels = tuple(
+            SimpleNamespace(
+                id=int(cid),
+                name=(
+                    "Long\nChannel <@123456789012345678> [x](https://evil.example) " + "C" * 140
+                    if idx == 0
+                    else f"chan-{idx}"
+                ),
+            )
+            for idx, cid in enumerate(channel_ids)
+        )
+        roles = (
+            SimpleNamespace(id=int(SERVER_ID), name="@everyone"),
+            *(
+                SimpleNamespace(
+                    id=int(rid),
+                    name=(
+                        "Long\nRole <@123456789012345678> [x](https://evil.example) " + "R" * 140
+                        if idx == 0
+                        else f"role-{idx}"
+                    ),
+                )
+                for idx, rid in enumerate(role_ids)
+            ),
+        )
+
+    async def _run() -> None:
+        env = {"DISCORD_TOKEN": "FAKE_AUTOCOMPLETE_TOKEN", "WATCH_SERVERS": SERVER_ID}
+        with Store(tmp_path / "text_autocomplete.db") as store:
+            ctrl = SetupController(store=store, env=env)
+            for idx, cid in enumerate(channel_ids):
+                if idx < 15:
+                    ctrl.update_channels(SERVER_ID, auto=False, include_add=cid)
+                else:
+                    ctrl.update_channels(SERVER_ID, auto=False, exclude_add=cid)
+            client = DiscordPyClient(config=ctrl.current_config(), setup_controller=ctrl)
+            try:
+                grp = cast(Any, client.tree.get_command("setup"))
+                guild = _Guild()
+                owner_inter = SimpleNamespace(
+                    user=SimpleNamespace(id=int(OPERATOR_ID)), guild=guild
+                )
+                channel_choices = await grp._channel_override_autocomplete(owner_inter, "")
+                assert len(channel_choices) == 25
+                assert all(len(choice.name) <= 100 for choice in channel_choices)
+                assert all("\n" not in choice.name for choice in channel_choices)
+                assert all(choice.value in channel_ids for choice in channel_choices)
+                assert "<@123456789012345678>" not in channel_choices[0].name
+                assert "https://evil.example" not in channel_choices[0].name
+
+                role_choices = await grp._webhook_mention_role_autocomplete(owner_inter, "")
+                assert len(role_choices) == 25
+                assert all(len(choice.name) <= 100 for choice in role_choices)
+                assert all("\n" not in choice.name for choice in role_choices)
+                assert all(choice.value in role_ids for choice in role_choices)
+                assert SERVER_ID not in {choice.value for choice in role_choices}
+                assert "<@123456789012345678>" not in role_choices[0].name
+                assert "https://evil.example" not in role_choices[0].name
+
+                non_owner = SimpleNamespace(
+                    user=SimpleNamespace(id=444444444444444444), guild=guild
+                )
+                assert await grp._channel_override_autocomplete(non_owner, "") == []
+                assert await grp._webhook_mention_role_autocomplete(non_owner, "") == []
+
+                untrusted_guild = SimpleNamespace(
+                    id=999999999999999999,
+                    name="Untrusted Server",
+                    owner_id=int(OPERATOR_ID),
+                    unavailable=False,
+                    channels=guild.channels,
+                    roles=guild.roles,
+                )
+                untrusted_owner = SimpleNamespace(
+                    user=SimpleNamespace(id=int(OPERATOR_ID)), guild=untrusted_guild
+                )
+                assert await grp._channel_override_autocomplete(untrusted_owner, "") == []
+                assert await grp._webhook_mention_role_autocomplete(untrusted_owner, "") == []
+            finally:
+                await client.close()
+
+    asyncio.run(_run())
+
+
 def test_fetch_statuspage_summary_validates_url_bounds_response_and_sanitizes() -> None:
     import aiohttp
 
