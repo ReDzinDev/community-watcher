@@ -798,7 +798,7 @@ class WatcherRuntime:
 
     def _server_label(self, server_id: str) -> str:
         guild = self._backend.get_guild(server_id)
-        if guild is not None:
+        if guild is not None and guild.name:
             self._guild_names[server_id] = guild.name
             return guild.name
         return self._guild_names.get(server_id, server_id)
@@ -1698,7 +1698,8 @@ class WatcherRuntime:
             self._readable_channel_ids.pop(srv.id, None)
             self.mark_catchup_pending((srv.id,))
             return ServerPollObservation(server_id=srv.id, watcher_removed=True)
-        self._guild_names[srv.id] = guild.name
+        if guild.name:
+            self._guild_names[srv.id] = guild.name
         if not guild.available:
             self._readable_channel_ids.pop(srv.id, None)
             return ServerPollObservation(server_id=srv.id, cant_check_reason="Server unavailable")
@@ -3253,7 +3254,8 @@ class DiscordPyClient(discord.Client):
             guild_id=str(guild.id),
             name=guild.name,
             available=not guild.unavailable,
-            everyone_role_id=str(guild.default_role.id),
+            # @everyone's role ID is always the guild ID; unavailable guilds carry no roles.
+            everyone_role_id=str(guild.id),
             role_permissions=role_perms,
             channels=_convert_channel_snapshots(str(guild.id), guild.channels),
         )
