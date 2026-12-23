@@ -1220,8 +1220,8 @@ class WatcherRuntime:
                 lines.append(line)
             elif item.detail == PERSON_LEFT_UNAVAILABLE_DETAIL:
                 lines.append(
-                    f"{display} in {srv_label}: is gone; the audit log couldn't be read, "
-                    "so it may be a kick or a ban."
+                    f"{display} in {srv_label}: gone. The audit log couldn't be read, "
+                    "so this may be a kick or a ban."
                 )
             else:
                 lines.append(
