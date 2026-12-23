@@ -853,6 +853,160 @@ def test_discord_py_client_is_connected_and_close_code_4004_4014() -> None:
     assert map_discord_fatal_error(exc_4014) == "privileged_intent_refused"
 
 
+def test_discord_py_unavailable_guild_does_not_crash_and_other_servers_still_poll(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        unavailable_id = "111111111111111111"
+        healthy_id = "222222222222222222"
+        cfg = AppConfig(
+            discord_token_env="DISCORD_TOKEN",
+            discord_token=SecretStr("fake-token"),
+            modules=ModulesConfig(
+                bot_watch=BotWatchModuleConfig(enabled=True, offline=False),
+                bot_added=False,
+                channel_watch=False,
+            ),
+            servers=(
+                ServerConfig(id=unavailable_id, bots=(), channels=ChannelWatchConfig()),
+                ServerConfig(id=healthy_id, bots=(), channels=ChannelWatchConfig()),
+            ),
+            alerts=(),
+        )
+        client = DiscordPyClient(config=cfg)
+        cast(Any, client)._gateway_connected = True
+        ready_ev = asyncio.Event()
+        ready_ev.set()
+        cast(Any, client)._ready = ready_ev
+        cast(Any, client).ws = SimpleNamespace(open=True)
+        # Build both guilds through discord.py's own payload path, as READY does.
+        cast(Any, client)._connection._add_guild_from_data(
+            {"id": unavailable_id, "unavailable": True}
+        )
+        cast(Any, client)._connection._add_guild_from_data(
+            {
+                "id": healthy_id,
+                "name": "Healthy Server",
+                "roles": [
+                    {
+                        "id": healthy_id,
+                        "name": "@everyone",
+                        "permissions": "128",
+                        "position": 0,
+                        "color": 0,
+                        "hoist": False,
+                        "managed": False,
+                        "mentionable": False,
+                    }
+                ],
+                "channels": [],
+                "unavailable": False,
+            }
+        )
+
+        async def _fake_fetch_self_member(server_id: str) -> SelfMemberSnapshot:
+            assert server_id == healthy_id
+            return SelfMemberSnapshot(user_id=WATCHER_ID, role_ids=())
+
+        cast(Any, client).fetch_self_member = _fake_fetch_self_member
+
+        snap = client.get_guild(unavailable_id)
+        assert snap is not None
+        assert snap.available is False
+        assert snap.name == ""
+        assert snap.everyone_role_id == unavailable_id
+        assert snap.role_permissions == {}
+        assert snap.channels == ()
+
+        poll_completed = False
+
+        async def _on_poll_complete() -> None:
+            nonlocal poll_completed
+            poll_completed = True
+
+        with Store(tmp_path / "unavailable.db") as store:
+            rt = WatcherRuntime(
+                config=cfg,
+                store=store,
+                backend=client,
+                enqueue_alert=lambda _a: None,
+                on_poll_complete=_on_poll_complete,
+            )
+            await rt.run_poll()
+            assert poll_completed is True
+            active = {(r.key.server_id, r.key.kind) for r in rt.tracker.active_records()}
+            assert active == {(unavailable_id, IncidentKind.CANT_CHECK_SERVER)}
+
+    asyncio.run(_run())
+
+
+def test_unavailable_guild_does_not_overwrite_stored_server_name(tmp_path: Path) -> None:
+    async def _run() -> None:
+        server_id = "222222222222222222"
+        cfg = AppConfig(
+            discord_token_env="DISCORD_TOKEN",
+            discord_token=SecretStr("fake-token"),
+            modules=ModulesConfig(
+                bot_watch=BotWatchModuleConfig(enabled=True, offline=False),
+                bot_added=False,
+                channel_watch=False,
+            ),
+            servers=(ServerConfig(id=server_id, bots=(), channels=ChannelWatchConfig()),),
+            alerts=(),
+        )
+        client = DiscordPyClient(config=cfg)
+        cast(Any, client)._gateway_connected = True
+        ready_ev = asyncio.Event()
+        ready_ev.set()
+        cast(Any, client)._ready = ready_ev
+        cast(Any, client).ws = SimpleNamespace(open=True)
+
+        def _add_guild(*, available: bool) -> None:
+            data: dict[str, Any] = {"id": server_id, "unavailable": not available}
+            if available:
+                data.update(
+                    name="Stored Server Name",
+                    roles=[
+                        {
+                            "id": server_id,
+                            "name": "@everyone",
+                            "permissions": "128",
+                            "position": 0,
+                            "color": 0,
+                            "hoist": False,
+                            "managed": False,
+                            "mentionable": False,
+                        }
+                    ],
+                    channels=[],
+                )
+            cast(Any, client)._connection._add_guild_from_data(data)
+
+        async def _fake_fetch_self_member(_server_id: str) -> SelfMemberSnapshot:
+            return SelfMemberSnapshot(user_id=WATCHER_ID, role_ids=())
+
+        cast(Any, client).fetch_self_member = _fake_fetch_self_member
+        _add_guild(available=True)
+        with Store(tmp_path / "unavailable_name.db") as store:
+            rt = WatcherRuntime(
+                config=cfg,
+                store=store,
+                backend=client,
+                enqueue_alert=lambda _a: None,
+            )
+            await rt.run_poll()
+            assert cast(Any, rt)._guild_names[server_id] == "Stored Server Name"
+
+            _add_guild(available=False)
+            snap = client.get_guild(server_id)
+            assert snap is not None and snap.available is False and snap.name == ""
+            await rt.run_poll()
+            assert cast(Any, rt)._guild_names[server_id] == "Stored Server Name"
+            assert cast(Any, rt)._server_label(server_id) == "Stored Server Name"
+
+    asyncio.run(_run())
+
+
 def test_audit_cursor_never_advances_past_inflight_bot_add_or_cancel(tmp_path: Path) -> None:
     async def _run() -> None:
         clock = _FakeClock()
