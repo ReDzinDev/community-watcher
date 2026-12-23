@@ -76,7 +76,7 @@ Alerts when someone who isn't a usual sender posts in an announcement or read-on
 | Fatal: token rejected, or Discord refuses a privileged intent that an enabled module needs | at once, then exit with code 78 | HIGH |
 
 - **Startup notice** (LOW): "Watching N bots and M channels in K servers", plus any incidents carried over from before the restart.
-- **Heartbeat** (optional): `heartbeat_url_env` names an environment variable holding a dead-man's-switch URL (healthchecks.io or similar). It's pinged with a GET after each poll, unless every destination is failing. A watcher that dies, hangs or can't alert anyone stops pinging, and the third party alerts.
+- **Heartbeat** (optional): `heartbeat_url_env` names an environment variable holding a dead-man's-switch URL (healthchecks.io or similar). It's pinged with a GET after each poll, unless every destination is failing, no server is watched, or a server can't be checked and no destination's `min_severity` lets that alert through. A watcher that dies, hangs or can't alert anyone stops pinging, and the third party alerts.
 
 ### Shared alert rules
 - Each problem posts once and clears with one "resolved" line.
@@ -321,7 +321,7 @@ A pure core and a thin I/O shell. Every decision is tested without Discord.
 ## 9. Failures and restarts
 
 - **Discord unreachable:** every server counts as can't-check, which posts MEDIUM after 15 min. Only a non-Discord destination can deliver that, which is why `check` warns when every destination runs through Discord.
-- **Every destination failing:** heartbeat pings stop, so the external monitor alerts.
+- **Every destination failing:** heartbeat pings stop, so the external monitor alerts. They also stop while no server is watched, and while a posted can't-check incident is below every destination's `min_severity`. Other incidents never stop them.
 - **Fatal:** HIGH once per reason per 24 hours (recorded in `meta`, so a crash loop under `restart: unless-stopped` doesn't spam), then exit with code 78. An invalid config can't alert anyone: it prints the error and exits with code 78.
 - **Restart:**
   - Open incidents load from SQLite, and the first poll reconciles them. A problem that's gone posts "resolved" after its clear grace; one that's still there isn't posted again.

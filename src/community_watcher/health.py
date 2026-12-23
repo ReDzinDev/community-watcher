@@ -21,7 +21,7 @@ from community_watcher.config import (
     Severity,
     TelegramAlertConfig,
 )
-from community_watcher.core.incidents import IncidentRecord, IncidentState
+from community_watcher.core.incidents import IncidentKind, IncidentRecord, IncidentState
 from community_watcher.delivery.base import HTTP_TIMEOUT_SECONDS, MAX_RESPONSE_BYTES, read_capped
 from community_watcher.store import Store, StoreError, format_utc, parse_utc
 from community_watcher.validation import is_valid_https_url
@@ -67,16 +67,21 @@ def watcher_unhealthy_reason(
     active_incidents: Sequence[IncidentRecord],
     any_destination_accepts: Callable[[Severity], bool],
 ) -> str | None:
-    """Return why the watcher is not healthy enough to ping its heartbeat, else None."""
+    """Return why the watcher is not healthy enough to ping its heartbeat, else None.
+
+    Only a server the watcher can't check counts. A bot that is offline or a channel it can't
+    read is not the watcher failing, and `min_severity` may mute those on purpose.
+    """
     if watched_server_count <= 0:
         return "no_servers_watched"
     for record in active_incidents:
         if (
-            record.posted
+            record.key.kind is IncidentKind.CANT_CHECK_SERVER
+            and record.posted
             and record.state in {IncidentState.OPEN, IncidentState.CLEARING}
             and not any_destination_accepts(record.severity)
         ):
-            return "active_incident_undeliverable"
+            return "cant_check_alert_undeliverable"
     return None
 
 

@@ -31,6 +31,7 @@ from community_watcher.core.incidents import (
     IncidentKind,
     IncidentRecord,
     IncidentState,
+    severity_for_kind,
 )
 from community_watcher.delivery.base import MAX_RESPONSE_BYTES
 from community_watcher.health import (
@@ -258,7 +259,7 @@ def test_heartbeat_skips_when_watcher_unhealthy_and_resumes_when_healthy(caplog:
     )
 
 
-def test_watcher_unhealthy_reason_covers_zero_servers_and_undeliverable_incidents() -> None:
+def test_watcher_unhealthy_reason_covers_zero_servers_and_undeliverable_cant_check() -> None:
     def _record(
         kind: IncidentKind,
         severity: Severity,
@@ -298,7 +299,7 @@ def test_watcher_unhealthy_reason_covers_zero_servers_and_undeliverable_incident
             active_incidents=(cant_check,),
             any_destination_accepts=accepts_high_only,
         )
-        == "active_incident_undeliverable"
+        == "cant_check_alert_undeliverable"
     )
     assert (
         watcher_unhealthy_reason(
@@ -326,17 +327,18 @@ def test_watcher_unhealthy_reason_covers_zero_servers_and_undeliverable_incident
             active_incidents=(clearing,),
             any_destination_accepts=accepts_high_only,
         )
-        == "active_incident_undeliverable"
+        == "cant_check_alert_undeliverable"
     )
-    watcher_removed = _record(IncidentKind.WATCHER_REMOVED, Severity.HIGH)
-    assert (
-        watcher_unhealthy_reason(
-            watched_server_count=1,
-            active_incidents=(watcher_removed,),
-            any_destination_accepts=accepts_high_only,
-        )
-        is None
-    )
+    # Everything else is about the server, not the watcher: muting it must not look like a crash.
+    for kind in set(IncidentKind) - {IncidentKind.CANT_CHECK_SERVER}:
+        assert (
+            watcher_unhealthy_reason(
+                watched_server_count=1,
+                active_incidents=(_record(kind, severity_for_kind(kind)),),
+                any_destination_accepts=accepts_high_only,
+            )
+            is None
+        ), kind
 
 
 def test_fatal_crash_loop_posts_once_per_reason_per_24h_persists_and_rolls_back(
