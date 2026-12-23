@@ -9,6 +9,7 @@ import logging
 import traceback
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import cast
 from urllib.parse import quote
 
 import aiohttp
@@ -41,12 +42,23 @@ logger = logging.getLogger(__name__)
 BACKOFF_INITIAL_SECONDS = 5.0
 BACKOFF_MAX_SECONDS = 300.0
 STALL_ALERT_DELAY = dt.timedelta(minutes=15)
+_FAILING_META_KEY = "delivery_failing"
 
 
 def compute_backoff_seconds(attempts: int) -> float:
     """Exponential backoff from 5s up to 5 min (300s)."""
     exp = min(max(0, attempts), 10)
     return min(BACKOFF_INITIAL_SECONDS * (2**exp), BACKOFF_MAX_SECONDS)
+
+
+def _parse_failing_names(raw: str) -> set[str]:
+    try:
+        parsed: object = json.loads(raw)
+    except json.JSONDecodeError:
+        return set()
+    if not isinstance(parsed, list):
+        return set()
+    return {name for name in cast(list[object], parsed) if isinstance(name, str)}
 
 
 def _expand_redaction_variants(secrets: Sequence[str]) -> set[str]:
@@ -164,6 +176,27 @@ class DeliveryManager:
         self._states: dict[str, _DestinationState] = {}
         for dest in destinations:
             self._states[dest.name] = self._new_state(dest, senders)
+        self._persisted_failing: set[str] = set()
+        self._load_failing_state()
+
+    def _load_failing_state(self) -> None:
+        """Restore which destinations were failing: a restart proves nothing until one delivers."""
+        raw = self._store.get_meta(_FAILING_META_KEY)
+        if raw is None:
+            return
+        self._persisted_failing = _parse_failing_names(raw)
+        for name in self._persisted_failing & self._states.keys():
+            self._states[name].failing = True
+        self._persist_failing_state()
+
+    def _persist_failing_state(self) -> None:
+        failing = {name for name, st in self._states.items() if st.failing}
+        if failing:
+            if failing != self._persisted_failing:
+                self._store.set_meta(_FAILING_META_KEY, json.dumps(sorted(failing)))
+        elif self._store.get_meta(_FAILING_META_KEY) is not None:
+            self._store.delete_meta(_FAILING_META_KEY)
+        self._persisted_failing = failing
 
     @staticmethod
     def _build_sender(
@@ -250,6 +283,7 @@ class DeliveryManager:
                         st.task = asyncio.create_task(
                             self._worker_loop(st), name=f"delivery-{st.config.name}"
                         )
+            self._persist_failing_state()
 
     def destination_had_failure(self, name: str) -> bool:
         """Return True if destination `name` was disabled, refused, or stalled during this run."""
@@ -312,6 +346,7 @@ class DeliveryManager:
         name = st.config.name
         st.failing = True
         st.ever_failed = True
+        self._persist_failing_state()
         reason = st.sender.startup_disabled_reason or f"{name} destination not started"
         logger.error("delivery destination=%s error=StartupDisabled", name)
         self.enqueue(
@@ -335,6 +370,7 @@ class DeliveryManager:
         if st.failing:
             return
         st.failing = True
+        self._persist_failing_state()
         self.enqueue(
             Alert(
                 severity=Severity.MEDIUM,
@@ -350,6 +386,7 @@ class DeliveryManager:
         if st is None or not st.failing:
             return
         st.failing = False
+        self._persist_failing_state()
         self.enqueue(
             Alert(
                 severity=Severity.MEDIUM,

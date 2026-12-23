@@ -6,7 +6,7 @@ import datetime as dt
 import os
 import sqlite3
 import threading
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +16,7 @@ SCHEMA_VERSION = 1
 USUAL_SENDER_RETENTION = dt.timedelta(days=183)
 UNWATCHED_CHANNEL_RETENTION = dt.timedelta(days=30)
 OUTBOX_RETENTION = dt.timedelta(hours=24)
+_CHANNEL_NEEDS_SWEEP_PREFIX = "channel_needs_sweep:"
 
 MigrationFn = Callable[[sqlite3.Connection], None]
 
@@ -367,6 +368,10 @@ class Store:
                 (key, value),
             )
 
+    def delete_meta(self, key: str) -> None:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+
     # --- Setup state (non-secret /setup configuration persisted in meta) ---
 
     def get_setup_global(self) -> str | None:
@@ -393,6 +398,25 @@ class Store:
                 for r in rows
                 if str(r["key"]).startswith(prefix)
             }
+
+    def restore_setup_state(self, global_raw: str | None, guild_setups: Mapping[str, str]) -> None:
+        """Restore raw `/setup` meta rows (used when a hot reload fails after saving)."""
+        prefix = "setup:guild:"
+        with self.transaction() as conn:
+            conn.execute(
+                "DELETE FROM meta WHERE key = 'setup:global' OR substr(key, 1, ?) = ?",
+                (len(prefix), prefix),
+            )
+            if global_raw is not None:
+                conn.execute(
+                    "INSERT INTO meta (key, value) VALUES ('setup:global', ?)",
+                    (global_raw,),
+                )
+            for server_id, raw in guild_setups.items():
+                conn.execute(
+                    "INSERT INTO meta (key, value) VALUES (?, ?)",
+                    (f"{prefix}{server_id}", raw),
+                )
 
     # --- Incidents ---
 
@@ -550,6 +574,28 @@ class Store:
                 (channel_id,),
             )
 
+    def set_channel_needs_sweep(self, channel_id: str, needed: bool) -> None:
+        key = f"{_CHANNEL_NEEDS_SWEEP_PREFIX}{channel_id}"
+        with self.transaction() as conn:
+            if needed:
+                conn.execute(
+                    "INSERT INTO meta (key, value) VALUES (?, '1') "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (key,),
+                )
+            else:
+                conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+
+    def list_channels_needing_sweep(self) -> set[str]:
+        prefix = _CHANNEL_NEEDS_SWEEP_PREFIX
+        with self._lock:
+            self._ensure_open()
+            rows = self._conn.execute(
+                "SELECT key FROM meta WHERE substr(key, 1, ?) = ?",
+                (len(prefix), prefix),
+            ).fetchall()
+            return {str(row["key"])[len(prefix) :] for row in rows}
+
     def upsert_usual_sender(
         self, channel_id: str, sender_key: str, last_post_at: dt.datetime
     ) -> None:
@@ -683,6 +729,22 @@ class Store:
         with self.transaction() as conn:
             conn.execute("DELETE FROM outbox WHERE id = ?", (row_id,))
 
+    def max_outbox_id(self) -> int:
+        with self._lock:
+            self._ensure_open()
+            row = self._conn.execute("SELECT COALESCE(MAX(id), 0) FROM outbox").fetchone()
+            return int(row[0]) if row is not None else 0
+
+    def delete_outbox_range(self, *, after_id: int, through_id: int) -> int:
+        if through_id <= after_id:
+            return 0
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM outbox WHERE id > ? AND id <= ?",
+                (after_id, through_id),
+            )
+            return int(cur.rowcount)
+
     # --- Retention purges ---
 
     def purge_expired(self, now: dt.datetime) -> PurgeResult:
@@ -702,6 +764,12 @@ class Store:
             cur_outbox = conn.execute(
                 "DELETE FROM outbox WHERE created_at <= ?",
                 (outbox_cutoff,),
+            )
+            sweep_prefix = _CHANNEL_NEEDS_SWEEP_PREFIX
+            conn.execute(
+                "DELETE FROM meta WHERE substr(key, 1, ?) = ? "
+                "AND substr(key, ?) NOT IN (SELECT channel_id FROM channels)",
+                (len(sweep_prefix), sweep_prefix, len(sweep_prefix) + 1),
             )
             return PurgeResult(
                 usual_senders=cur_senders.rowcount,

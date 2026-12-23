@@ -34,6 +34,7 @@ from community_watcher.core.channels import (
     watcher_has_audit_log,
 )
 from community_watcher.core.grading import ADMINISTRATOR_BIT
+from community_watcher.gateway import SWEEP_MAX_MESSAGES
 from community_watcher.store import Store
 
 UTC = dt.UTC
@@ -808,6 +809,74 @@ def test_prepare_alerts_awaited_even_with_empty_preview_in_all_handles(tmp_path:
 
             assert called == [(), (), ()]
             assert committed == [("300",), ("200",), ("201",)]
+
+    asyncio.run(_run())
+
+
+def test_sweep_cap_keeps_channel_pending_across_live_message_and_restart(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        now = dt.datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
+        db_path = tmp_path / "sweep_cap.db"
+        ch_id = "12"
+        old_id = "100"
+        full_page = [
+            _msg(msg_id, created_at=now, author_id="77", channel_id=ch_id)
+            for msg_id in range(101, 101 + SWEEP_MAX_MESSAGES)
+        ]
+        last_full_id = str(101 + SWEEP_MAX_MESSAGES - 1)
+        with Store(db_path) as store:
+            store.upsert_channel(ch_id, "111", old_id, first_watched_at=now - dt.timedelta(days=1))
+            watcher = ChannelWatcher(store=store, watcher_user_id=WATCHER_ID)
+            ch = ChannelSnapshot(
+                ch_id, "111", "ann", ChannelKind.ANNOUNCEMENT, (), last_message_id="5106"
+            )
+
+            async def fetch_full(after_id: str) -> list[ChannelMessage]:
+                assert after_id == old_id
+                return full_page
+
+            findings = await watcher.handle_sweep(ch, fetch_full, now=now)
+            assert [f.message.message_id for f in findings] == ["101"]
+            row = store.get_channel(ch_id)
+            assert row is not None and row.watermark == last_full_id
+
+            # Live traffic must not move the watermark while the backlog page is still unread.
+            live = _msg(5106, created_at=now, author_id="88", channel_id=ch_id)
+            assert await watcher.handle_live_message(live, now=now) == ()
+            row = store.get_channel(ch_id)
+            assert row is not None and row.watermark == last_full_id
+
+        # Restart: the pending-sweep flag survives, so live still waits for the rest of the log.
+        with Store(db_path) as store:
+            watcher2 = ChannelWatcher(store=store, watcher_user_id=WATCHER_ID)
+            assert await watcher2.handle_live_message(live, now=now) == ()
+            row = store.get_channel(ch_id)
+            assert row is not None and row.watermark == last_full_id
+
+            remainder = [
+                _msg(msg_id, created_at=now, author_id="99", channel_id=ch_id)
+                for msg_id in range(5101, 5106)
+            ]
+            remainder.append(live)
+            remainder[2] = _msg(5103, created_at=now, author_id="attacker", channel_id=ch_id)
+
+            async def fetch_rest(after_id: str) -> list[ChannelMessage]:
+                assert after_id == last_full_id
+                return remainder
+
+            rest = await watcher2.handle_sweep(ch, fetch_rest, now=now)
+            assert any(f.message.message_id == "5103" for f in rest)
+            row = store.get_channel(ch_id)
+            assert row is not None and row.watermark == "5106"
+
+            # Once the backlog is fully read, live handling resumes.
+            later = _msg(5107, created_at=now, author_id="100", channel_id=ch_id)
+            after = await watcher2.handle_live_message(later, now=now)
+            assert [f.message.message_id for f in after] == ["5107"]
+            row = store.get_channel(ch_id)
+            assert row is not None and row.watermark == "5107"
 
     asyncio.run(_run())
 

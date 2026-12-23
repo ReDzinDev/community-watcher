@@ -24,6 +24,7 @@ from community_watcher.config import (
 )
 from community_watcher.delivery.base import (
     MAX_RESPONSE_BYTES,
+    Delivered,
     RateLimited,
     Refused,
     TransientError,
@@ -454,6 +455,192 @@ def test_destination_accepts_severity_respects_min_severity_and_enabled_sender(
 
         empty = DeliveryManager(store=store, destinations=())
         assert empty.any_destination_accepts(Severity.HIGH) is False
+
+
+def _meta_rows(store: Store) -> list[tuple[str, str]]:
+    rows = cast(Any, store)._conn.execute("SELECT key, value FROM meta ORDER BY key ASC").fetchall()
+    return [(str(row[0]), str(row[1])) for row in rows]
+
+
+def test_refused_destination_stays_failing_after_restart_until_first_success(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        class _RefusingSender:
+            name = "slack"
+            is_enabled = True
+            startup_disabled_reason = None
+
+            async def send(self, payload_json: str, *, session: aiohttp.ClientSession) -> Any:
+                _ = (payload_json, session)
+                return Refused(error_type="HttpRefused", status=403)
+
+        class _DeliveringSender:
+            name = "slack"
+            is_enabled = True
+            startup_disabled_reason = None
+
+            async def send(self, payload_json: str, *, session: aiohttp.ClientSession) -> Any:
+                _ = (payload_json, session)
+                return Delivered()
+
+        secret_url = "https://hooks.slack.com/services/T1/B1/SECRET_META_FAILURE_TOKEN"
+        slack_cfg = SlackAlertConfig(
+            name="slack",
+            webhook_env="SLACK",
+            webhook_url=SecretStr(secret_url),
+            min_severity=Severity.MEDIUM,
+        )
+        db_path = tmp_path / "restart_refused.db"
+        with Store(db_path) as store:
+            dm1 = DeliveryManager(
+                store=store,
+                destinations=(slack_cfg,),
+                senders={"slack": _RefusingSender()},
+            )
+            await dm1.start()
+            try:
+                dm1.enqueue(Alert(severity=Severity.HIGH, title="Refused", lines=("x",)))
+                await dm1.wait_until_drained(timeout=3.0)
+                assert dm1.all_destinations_failing() is True
+                rows = _meta_rows(store)
+                assert [k for k, _ in rows if k != "schema_version"] != []
+                for key, value in rows:
+                    assert "SECRET_META_FAILURE_TOKEN" not in key
+                    assert "SECRET_META_FAILURE_TOKEN" not in value
+                    assert "hooks.slack.com" not in value
+            finally:
+                await dm1.stop()
+
+        with Store(db_path) as store:
+            dm2 = DeliveryManager(
+                store=store,
+                destinations=(slack_cfg,),
+                senders={"slack": _RefusingSender()},
+            )
+            assert dm2.all_destinations_failing() is True
+            await dm2.start()
+            try:
+                assert dm2.all_destinations_failing() is True
+            finally:
+                await dm2.stop()
+
+        with Store(db_path) as store:
+            dm3 = DeliveryManager(
+                store=store,
+                destinations=(slack_cfg,),
+                senders={"slack": _DeliveringSender()},
+            )
+            assert dm3.all_destinations_failing() is True
+            await dm3.start()
+            try:
+                dm3.enqueue(Alert(severity=Severity.HIGH, title="Recovered", lines=("x",)))
+                await dm3.wait_until_drained(timeout=3.0)
+                assert dm3.all_destinations_failing() is False
+                assert _meta_rows(store) == [("schema_version", "1")]
+            finally:
+                await dm3.stop()
+
+    asyncio.run(_run())
+
+
+def test_refused_destination_failure_marker_after_config_change(tmp_path: Path) -> None:
+    async def _run() -> None:
+        class _RefusingSender:
+            name = "slack"
+            is_enabled = True
+            startup_disabled_reason = None
+
+            async def send(self, payload_json: str, *, session: aiohttp.ClientSession) -> Any:
+                _ = (payload_json, session)
+                return Refused(error_type="HttpRefused", status=403)
+
+        class _DeliveringSender:
+            name = "slack"
+            is_enabled = True
+            startup_disabled_reason = None
+
+            async def send(self, payload_json: str, *, session: aiohttp.ClientSession) -> Any:
+                _ = (payload_json, session)
+                return Delivered()
+
+        original_cfg = SlackAlertConfig(
+            name="slack",
+            webhook_env="SLACK",
+            webhook_url=SecretStr("https://hooks.slack.com/services/T1/B1/OLD_URL_TOKEN"),
+            min_severity=Severity.LOW,
+        )
+        changed_cfg = SlackAlertConfig(
+            name="slack",
+            webhook_env="SLACK",
+            webhook_url=SecretStr("https://hooks.slack.com/services/T1/B1/NEW_URL_TOKEN"),
+            min_severity=Severity.HIGH,
+        )
+        db_runtime = tmp_path / "changed_runtime.db"
+        with Store(db_runtime) as store:
+            dm = DeliveryManager(
+                store=store,
+                destinations=(original_cfg,),
+                senders={"slack": _RefusingSender()},
+            )
+            await dm.start()
+            try:
+                dm.enqueue(Alert(severity=Severity.HIGH, title="Refused", lines=("x",)))
+                await dm.wait_until_drained(timeout=3.0)
+                assert dm.all_destinations_failing() is True
+                await dm.update_destinations((changed_cfg,), allowed_status_urls=())
+                assert dm.all_destinations_failing() is False
+                assert _meta_rows(store) == [("schema_version", "1")]
+            finally:
+                await dm.stop()
+
+        # Across a restart a changed destination stays failing until something is delivered:
+        # the marker holds names only, and a new URL is not proof that it works.
+        db_restart = tmp_path / "changed_restart.db"
+        with Store(db_restart) as store:
+            first = DeliveryManager(
+                store=store,
+                destinations=(original_cfg,),
+                senders={"slack": _RefusingSender()},
+            )
+            await first.start()
+            try:
+                first.enqueue(Alert(severity=Severity.HIGH, title="Refused", lines=("x",)))
+                await first.wait_until_drained(timeout=3.0)
+                assert first.all_destinations_failing() is True
+                assert ("delivery_failing", '["slack"]') in _meta_rows(store)
+            finally:
+                await first.stop()
+
+        with Store(db_restart) as store:
+            dm_restart = DeliveryManager(
+                store=store,
+                destinations=(changed_cfg,),
+                senders={"slack": _DeliveringSender()},
+            )
+            assert dm_restart.all_destinations_failing() is True
+            await dm_restart.start()
+            try:
+                dm_restart.enqueue(Alert(severity=Severity.HIGH, title="Works", lines=("x",)))
+                await dm_restart.wait_until_drained(timeout=3.0)
+                assert dm_restart.all_destinations_failing() is False
+                assert _meta_rows(store) == [("schema_version", "1")]
+            finally:
+                await dm_restart.stop()
+
+        # A destination that no longer exists leaves nothing behind, nor does an unreadable marker.
+        for stale in ('["gone"]', "not json", '{"slack": 1}'):
+            with Store(db_restart) as store:
+                store.set_meta("delivery_failing", stale)
+                dm_stale = DeliveryManager(
+                    store=store,
+                    destinations=(changed_cfg,),
+                    senders={"slack": _DeliveringSender()},
+                )
+                assert dm_stale.all_destinations_failing() is False
+                assert _meta_rows(store) == [("schema_version", "1")]
+
+    asyncio.run(_run())
 
 
 def test_http_safety_redirect_refused_4xx_not_retried_1mb_cap_timeout_and_all_failing(
