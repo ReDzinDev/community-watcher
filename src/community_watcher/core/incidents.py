@@ -60,6 +60,8 @@ class IncidentKind(Enum):
     BOT_REMOVED = "bot_removed"
     BOT_OFFLINE = "bot_offline"
     CHANNEL_UNWATCHABLE = "channel_unwatchable"
+    PERSON_REMOVED = "person_removed"
+    PERSON_LEFT = "person_left"
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +127,9 @@ class ServerPollObservation:
     bots_offline: tuple[str, ...] = ()
     bots_removed: tuple[str, ...] = ()
     bot_removal_details: tuple[tuple[str, str], ...] = ()
+    people_online: tuple[str, ...] = ()
+    people_removed: tuple[tuple[str, str | None], ...] = ()
+    people_left: tuple[str, ...] = ()
     channels_ok: tuple[str, ...] = ()
     channels_unwatchable: tuple[str, ...] = ()
     channel_errors: tuple[tuple[str, str], ...] = ()
@@ -139,14 +144,23 @@ class PollObservation:
 
 def severity_for_kind(kind: IncidentKind) -> Severity:
     """Return the fixed spec severity for an incident kind."""
-    if kind in {IncidentKind.WATCHER_REMOVED, IncidentKind.BOT_REMOVED}:
+    if kind in {
+        IncidentKind.WATCHER_REMOVED,
+        IncidentKind.BOT_REMOVED,
+        IncidentKind.PERSON_REMOVED,
+    }:
         return Severity.HIGH
     return Severity.MEDIUM
 
 
 def timing_for_kind(kind: IncidentKind, *, offline_after_seconds: int) -> TimingPolicy:
     """Return timing windows for `kind` per spec sections 2 and 3."""
-    if kind in {IncidentKind.WATCHER_REMOVED, IncidentKind.BOT_REMOVED}:
+    if kind in {
+        IncidentKind.WATCHER_REMOVED,
+        IncidentKind.BOT_REMOVED,
+        IncidentKind.PERSON_REMOVED,
+        IncidentKind.PERSON_LEFT,
+    }:
         return TimingPolicy(open_after=0.0, forget_after=0.0, clear_grace=0.0)
     if kind is IncidentKind.LOST_AUDIT_LOG:
         return TimingPolicy(open_after=0.0, forget_after=FORGET_WINDOW_SECONDS, clear_grace=0.0)
@@ -393,10 +407,14 @@ class IncidentTracker:
             return []
         loaded: list[IncidentRecord] = []
         for row in self._store.list_incidents():
-            kind = IncidentKind(row.kind)
+            try:
+                kind = IncidentKind(row.kind)
+                state = IncidentState(row.state)
+                severity = Severity(row.severity)
+            except ValueError:
+                self._store.delete_incident(row.incident_key)
+                continue
             key = IncidentKey(kind=kind, server_id=row.server_id, target_id=row.target_id)
-            state = IncidentState(row.state)
-            severity = Severity(row.severity)
             payload = _decode_payload(row.payload_json)
 
             opened_elapsed = max(0.0, (utc_now - row.opened_at).total_seconds())
@@ -632,6 +650,43 @@ class IncidentTracker:
 
         return self._run_atomic(_work)
 
+    def record_live_person_removed(
+        self,
+        *,
+        server_id: str,
+        person_id: str,
+        detail: str,
+        now: float,
+        utc_now: dt.datetime,
+        on_posts: Callable[[list[IncidentPost]], None] | None = None,
+    ) -> list[IncidentPost]:
+        """Handle a live or catch-up kick/ban audit entry for a watched person."""
+
+        def _work() -> list[IncidentPost]:
+            removed_key = IncidentKey(IncidentKind.PERSON_REMOVED, server_id, person_id)
+            left_key = IncidentKey(IncidentKind.PERSON_LEFT, server_id, person_id)
+            left_rec = self._active.get(left_key)
+            if left_rec is not None and left_rec.posted:
+                # This departure was already reported as a leave; one alert per event.
+                return []
+            if left_rec is not None:
+                self._drop_incident(left_key)
+            immediate: dict[tuple[IncidentKind, bool], list[IncidentRecord]] = {}
+            self._apply_event(
+                removed_key,
+                IncidentEvent.OBSERVED,
+                now=now,
+                utc_now=utc_now,
+                detail=detail or None,
+                immediate_posts=immediate,
+            )
+            posts = self._build_posts(immediate)
+            if on_posts is not None:
+                on_posts(posts)
+            return posts
+
+        return self._run_atomic(_work)
+
     def record_live_watcher_removed(
         self,
         *,
@@ -828,6 +883,58 @@ class IncidentTracker:
                 )
                 self._apply_event(
                     IncidentKey(IncidentKind.BOT_OFFLINE, sid, bot_id),
+                    IncidentEvent.ABSENT,
+                    now=now,
+                    utc_now=utc_now,
+                    detail=None,
+                    immediate_posts=immediate,
+                )
+
+            removed_people = dict(srv.people_removed)
+            left_people = set(srv.people_left) - set(removed_people)
+            online_people = set(srv.people_online) - set(removed_people) - left_people
+
+            for person_id in sorted(removed_people):
+                left_key = IncidentKey(IncidentKind.PERSON_LEFT, sid, person_id)
+                left_rec = self._active.get(left_key)
+                if left_rec is not None and not left_rec.posted:
+                    self._drop_incident(left_key)
+                elif left_rec is not None and left_rec.posted:
+                    continue
+                self._apply_event(
+                    IncidentKey(IncidentKind.PERSON_REMOVED, sid, person_id),
+                    IncidentEvent.OBSERVED,
+                    now=now,
+                    utc_now=utc_now,
+                    detail=removed_people[person_id],
+                    immediate_posts=immediate,
+                )
+            for person_id in sorted(left_people):
+                removed_key = IncidentKey(IncidentKind.PERSON_REMOVED, sid, person_id)
+                removed_rec = self._active.get(removed_key)
+                if removed_rec is not None and removed_rec.posted:
+                    continue
+                if removed_rec is not None:
+                    self._drop_incident(removed_key)
+                self._apply_event(
+                    IncidentKey(IncidentKind.PERSON_LEFT, sid, person_id),
+                    IncidentEvent.OBSERVED,
+                    now=now,
+                    utc_now=utc_now,
+                    detail="left",
+                    immediate_posts=immediate,
+                )
+            for person_id in sorted(online_people):
+                self._apply_event(
+                    IncidentKey(IncidentKind.PERSON_REMOVED, sid, person_id),
+                    IncidentEvent.ABSENT,
+                    now=now,
+                    utc_now=utc_now,
+                    detail=None,
+                    immediate_posts=immediate,
+                )
+                self._apply_event(
+                    IncidentKey(IncidentKind.PERSON_LEFT, sid, person_id),
                     IncidentEvent.ABSENT,
                     now=now,
                     utc_now=utc_now,

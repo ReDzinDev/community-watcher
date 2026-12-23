@@ -62,6 +62,9 @@ class FakeDiscordBackend:
         self.rest_member_calls: list[tuple[str, str]] = []
         self.self_member_calls: list[str] = []
         self.audit_log_calls: list[tuple[str, tuple[str, ...] | None]] = []
+        self.user_names: dict[str, str] = {}
+        self.user_name_calls: list[str] = []
+        self.user_name_lookup_error = False
 
     @property
     def watcher_user_id(self) -> str:
@@ -118,6 +121,12 @@ class FakeDiscordBackend:
         if member is None:
             return MemberLookupOutcome(status=MemberLookupStatus.NOT_FOUND)
         return MemberLookupOutcome(status=MemberLookupStatus.FOUND, member=member)
+
+    async def fetch_user_name(self, user_id: str) -> str | None:
+        self.user_name_calls.append(user_id)
+        if self.user_name_lookup_error:
+            raise TimeoutError("simulated user lookup timeout")
+        return self.user_names.get(user_id)
 
     async def fetch_audit_logs(
         self,

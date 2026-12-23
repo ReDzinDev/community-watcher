@@ -26,6 +26,7 @@ This document records the security policy enforced by `community-watcher`, deriv
      - `incidents`: deleted once closed.
      - `audit_cursor`: deleted when a server leaves configuration.
    - Logs write IDs and alert titles only — never member usernames or display names.
+   - `people_watch` stores only the watched people's Discord user IDs inside the existing per-server `/setup` meta state (no new table or migration). It never stores what people write, their online status, or their names in `/setup` state or incident payloads, and watched people are never included in the presence query (reserved for watched bots). Names and role names may be looked up over REST or read from audit entries at alert/reply time and rendered with escaping; rendered alert text in the outbox follows the existing 24-hour retention, while `/setup` state, SQLite incident payloads (action, actor ID, and catch-up marker only), and logs do not store them. Deleting a role removes it from everyone without a per-person `member_role_update` entry, so that is not reported.
 
 5. **Output escaping and mention/link confinement.**
    - All user-controlled text (usernames, display names, server names, channel names, webhook names, role names, and `/setup` guild/bot names) is escaped for each destination format at render time (Slack mrkdwn, Telegram HTML, Discord markdown), with Unicode NFC normalization and combining-mark-safe domain dot defanging.

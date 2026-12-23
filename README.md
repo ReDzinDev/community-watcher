@@ -2,7 +2,7 @@
 
 Self-hosted Discord security watcher with minimum permissions.
 
-`community-watcher` monitors your Discord servers for high-signal security events that indicate a compromised moderator account, bot removal, rogue bot installation, or unauthorized post in a read-only/announcement channel—and delivers alerts out-of-band to Slack, Telegram, a separate Discord webhook, or Discord DMs.
+`community-watcher` monitors your Discord servers for high-signal security events that indicate a compromised moderator account, bot removal, rogue bot installation, staff removal or role changes, or unauthorized post in a read-only/announcement channel—and delivers alerts out-of-band to Slack, Telegram, a separate Discord webhook, or Discord DMs.
 
 ## What it watches
 
@@ -10,6 +10,7 @@ Self-hosted Discord security watcher with minimum permissions.
 |---|---|---|
 | `bot_watch` | Watched security bots removed (kicked, banned, or integration deleted), with audit-log attribution; optional sustained-offline alerting (`offline_after`, default `10m`) | **HIGH** (removed) / **MEDIUM** (offline) |
 | `bot_added` | Any new non-watched bot added to a server, graded by its effective permissions (Administrator or three or more manage-level permissions vs. one or two) | **HIGH** (Administrator, 3+ manage-level perms, or unknown) / **MEDIUM** (1–2 manage-level perms) / **LOW** (none) |
+| `people_watch` | Watched moderators/admins kicked or banned (with audit-log attribution), leaving or pruned, or having roles added/removed (graded by the changed roles' permissions in either direction) | **HIGH** (kicked/banned; role gain/loss of Administrator or 3+ manage-level perms) / **MEDIUM** (left or pruned; 1–2 manage-level perms; unknown changed-role permissions) / **LOW** (colour-only or no graded permissions) |
 | `channel_watch` | Messages in read-only or announcement channels from anyone who has not posted in that channel during the last 6 months (including webhooks, crossposts, and slash-command/interaction users) | **HIGH** |
 | Health & tamper visibility | Watcher removed from a server, `View Audit Log` revoked, unreadable watched channels, sustained audit-log catch-up failure (10m+), delivery refusal/stall (15m+), and optional dead-man's-switch heartbeat (`HEARTBEAT_URL`) | **HIGH** (watcher removed) / **MEDIUM** (audit-log revoked, unreadable channels, degraded health) |
 
@@ -53,6 +54,7 @@ The fastest way to deploy is **Zero-YAML mode**: provide only environment variab
 | `WATCH_OFFLINE` | Optional | Enable watched-bot offline alerts (default `true`, requires Guild Presences intent) |
 | `WATCH_OFFLINE_AFTER` | Optional | Offline confirmation window such as `10m` or `600s` (minimum `4m`; default `10m`) |
 | `WATCH_BOT_ADDED` | Optional | Enable `bot_added` (default `true`) |
+| `WATCH_PEOPLE_WATCH` | Optional | Enable `people_watch` (default `true`) |
 | `WATCH_CHANNEL_WATCH` | Optional | Enable `channel_watch` (default `true`) |
 | `SLACK_MENTION` | Optional | Strict Slack mention tokens for real HIGH alerts (e.g. `<!here>`, `<!channel>`, `<@U12345ABC>`); arbitrary markup is rejected |
 | `TELEGRAM_MENTION` | Optional | Strict `@username` mention handles for real HIGH alerts (e.g. `@oncall_ops`); arbitrary markup is rejected |
@@ -68,11 +70,12 @@ The fastest way to deploy is **Zero-YAML mode**: provide only environment variab
 
 In any host-trusted server, the **server owner** can run:
 
-- `/setup status` — View active modules, watched bots, watched channels, alert destinations, and audit-log catch-up health (with quick buttons to auto-detect bots or send `[TEST]` alerts).
+- `/setup status` — View active modules, watched bots, watched people (user IDs only), watched channels, alert destinations, and audit-log catch-up health (with quick buttons to auto-detect bots or send `[TEST]` alerts).
 - `/setup bot-detect` — Scan the server for installed preset security bots and add them automatically.
 - `/setup bot-add` / `/setup bot-remove` — Add or remove preset or custom bots.
+- `/setup people` — `add` picks a member to watch (bots are refused and pointed to `/setup bot-add`; people not in this server are refused; at most 25 people per server). `remove` accepts a typed user ID and suggests this server's watched people (IDs only, plus cached names when available), so someone who already left can be removed. Only user IDs are stored; names are looked up over REST for alerts/replies and are never stored, and watched people are never queried for presence.
 - `/setup channels` — Toggle automatic read-only/announcement detection, set `member_role`, or force-include/exclude channels. `remove_override` suggests this server's saved include/exclude channels (including deleted ones, marked with their IDs) and accepts a typed channel ID.
-- `/setup modules` — Toggle `bot_watch`, `offline`, `offline_after_minutes` (4–60), `bot_added`, `channel_watch`, or disable monitoring for a backup DM-only server (`this_server: false`).
+- `/setup modules` — Toggle `bot_watch`, `offline`, `offline_after_minutes` (4–60), `bot_added`, `people_watch`, `channel_watch`, or disable monitoring for a backup DM-only server (`this_server: false`).
 - `/setup alerts` — Configure non-secret alert options (`dm_add`, `dm_remove`, `telegram_chat_id`, `webhook_mention_role`, `slack_mention`, `telegram_mention`, `min_severity`). `webhook_mention_role` suggests this server's roles and accepts a typed role ID from the alert webhook's server; an ID from outside this server can't be checked here, and `/setup test-alerts` samples omit mentions so they don't show the ping. Secrets stay strictly in host environment variables.
 - `/setup test-alerts` — Queue marked `[TEST]` sample alerts (no mentions/pings; rate-limited to once per 60 seconds).
 
@@ -130,6 +133,8 @@ If you prefer declarative, read-only configuration checked into a private ops re
 
 You can also pass inline non-secret YAML via `CONFIG_YAML` or a custom path via `CONFIG_PATH`.
 
+In YAML, enable `people_watch: true` under `modules:` and list watched people as user IDs under each server (`people: ["123...", ...]`, at most 25 per server). `people_watch` is off in YAML unless set; it is on by default in Zero-YAML mode (`WATCH_PEOPLE_WATCH=true`). Only user IDs are stored in the existing per-server `/setup` state (`setup:guild:<id>` in the `meta` table) — no new table or migration. Watched people's names, online status, messages, and content are never stored in that setup state or in incident records; names are looked up by ID over REST when an alert or reply needs them and fall back to the ID (rendered alert text in the outbox follows the 24-hour retention described below). Deleting a role removes it from everyone without a per-person `member_role_update` audit entry, so role deletions are not reported as a role change for each watched person.
+
 The included `docker-compose.yml` is for YAML config mode: it mounts `config.yaml` read-only with `create_host_path: false`, so a missing file fails cleanly instead of Docker creating a directory at that path. For Zero-YAML mode under Compose, remove `CONFIG_PATH` and the `config.yaml` volume mount.
 
 ### Prebuilt GHCR image (signed releases)
@@ -182,6 +187,7 @@ docker compose -f docker-compose.ghcr.yml up -d
 | `bot_watch` (removals only) | `View Audit Log` | `128` | `Guilds`, `Guild Moderation` |
 | `bot_watch` (with `offline: true`) | `View Audit Log` | `128` | `Guilds`, `Guild Moderation`, `Guild Presences` *(privileged)* |
 | `bot_added` | `View Audit Log` | `128` | `Guilds`, `Guild Moderation` |
+| `people_watch` | `View Audit Log` | `128` | `Guilds`, `Guild Moderation` |
 | `channel_watch` | `View Channel`, `Read Message History` | `66560` | `Guilds`, `Guild Messages` |
 | **All modules enabled (default)** | `View Audit Log`, `View Channel`, `Read Message History` | **`66688`** | `Guilds`, `Guild Moderation`, `Guild Presences` *(privileged)*, `Guild Messages` |
 
@@ -230,7 +236,9 @@ State is stored in a single-writer WAL-mode SQLite database (`$DATA_DIR/watcher.
 | `outbox` | Rendered outbound alert payloads awaiting delivery | Expired & deleted after **24 hours** |
 | `incidents` | Active / clearing incident records | Deleted once closed |
 | `audit_cursor` | Last processed audit-log entry ID per server | Deleted when a server leaves configuration |
-| `meta` | Schema version, fatal-alert dedup timestamps, and non-secret `/setup` preferences | Updated in place |
+| `meta` | Schema version, fatal-alert dedup timestamps, and non-secret `/setup` preferences (including each server's watched-people **user IDs only**) | Updated in place |
+
+`people_watch` stores only user IDs of watched people in the existing per-server `/setup` state, plus incident records for departure alerts (action, actor ID, and catch-up marker — no names). It never stores what people write, their online status, or their names in setup state or incident records, and watched people are never included in the presence query (which stays limited to watched bots). Names are looked up over REST only to render alerts/replies (rendered alert text in the outbox may quote them under the 24-hour retention above) and fall back to the ID. Deleting a role takes it from everyone without a per-person `member_role_update` entry, so that is not reported. Alerts cover kicks/bans (HIGH with mention and actor attribution), leaving or pruning (MEDIUM, since Discord does not distinguish them), role changes (graded by changed-role permissions in either direction; unknown -> MEDIUM), and a usual `[RESOLVED]` message when the person is back.
 
 **Known audit-cursor limitation:** live audit-log events advance the stored cursor for a
 server. A known limitation (tracked by the `xfailed` tests in `tests/test_audit_sim.py`) is

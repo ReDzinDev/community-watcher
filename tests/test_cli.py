@@ -1829,3 +1829,82 @@ def test_zero_yaml_redacts_telegram_token_without_chat_id_and_secret_suffixes() 
     assert "SECRET_WEBHOOK_SUFFIX_999" not in logged
     assert "RUNTIME_SECRET_TOKEN_XYZ" not in logged
     assert logged.count("[REDACTED]") >= 4
+
+
+def test_permissions_people_watch_only_asks_moderation_and_view_audit_log(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "people_only.yaml"
+    cfg_path.write_text(
+        "modules:\n"
+        "  bot_watch: false\n"
+        "  bot_added: false\n"
+        "  channel_watch: false\n"
+        "  people_watch: true\n"
+        "servers:\n"
+        '  - id: "111111111111111111"\n'
+        '    people: ["777777777777777771"]\n',
+        encoding="utf-8",
+    )
+    code, out, err = _run_cli(
+        ["permissions", "--config", str(cfg_path), "--application-id", "123456789012345678"]
+    )
+    assert code == 0, err
+    assert "Guilds" in out
+    assert "Guild Moderation" in out
+    assert "Guild Presences" not in out
+    assert "Guild Messages" not in out
+    assert "View Audit Log (128)" in out
+    assert "View Channel" not in out
+    assert "Read Message History" not in out
+    assert "permissions=128" in out
+    assert (
+        "https://discord.com/oauth2/authorize"
+        "?client_id=123456789012345678&scope=bot%20applications.commands&permissions=128" in out
+    )
+
+
+def test_check_people_watch_requires_view_audit_log(tmp_path: Path) -> None:
+    async def _exercise() -> None:
+        cfg_path = tmp_path / "people_check.yaml"
+        cfg_path.write_text(
+            "modules:\n"
+            "  bot_watch: false\n"
+            "  bot_added: false\n"
+            "  channel_watch: false\n"
+            "  people_watch: true\n"
+            "servers:\n"
+            '  - id: "111111111111111111"\n'
+            '    people: ["777777777777777771"]\n'
+            "alerts:\n"
+            "  - type: discord_dm\n"
+            '    users: ["333333333333333333"]\n',
+            encoding="utf-8",
+        )
+
+        async def _fake_check(_cfg: AppConfig) -> LiveCheckReport:
+            return LiveCheckReport(
+                application_id="999999999999999999",
+                presence_intent_enabled=False,
+                guilds=(
+                    GuildCheckInfo(
+                        guild_id=WATCHED_SERVER,
+                        name="Test Server",
+                        present=True,
+                        has_audit_log=False,
+                        unreadable_channels=(),
+                        watched_channel_count=0,
+                    ),
+                ),
+                watched_bots=(),
+                shared_guilds_by_user={},
+            )
+
+        code, out, err = await _run_cli_async(
+            ["check", "--config", str(cfg_path)],
+            env={"DISCORD_TOKEN": _DEFAULT_DISCORD_SECRET},
+            deps=cli.CliDeps(live_checker=_fake_check),
+        )
+        assert code == EX_CONFIG
+        assert "View Audit Log" in err
+        assert _DEFAULT_DISCORD_SECRET not in out + err
+
+    asyncio.run(_exercise())

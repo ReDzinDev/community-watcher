@@ -32,6 +32,7 @@ DISCORD_WEBHOOK_URL_RE = re.compile(
 
 MIN_OFFLINE_AFTER_SECONDS = 240
 DEFAULT_OFFLINE_AFTER_SECONDS = 600
+MAX_PEOPLE_PER_SERVER = 25
 _STRIP_CHARS = " \t\r\n\ufeff"
 
 _TOP_LEVEL_KEYS = frozenset(
@@ -44,10 +45,10 @@ _TOP_LEVEL_KEYS = frozenset(
         "heartbeat_url_env",
     }
 )
-_MODULES_KEYS = frozenset({"bot_watch", "bot_added", "channel_watch"})
+_MODULES_KEYS = frozenset({"bot_watch", "bot_added", "channel_watch", "people_watch"})
 _BOT_WATCH_KEYS = frozenset({"enabled", "offline", "offline_after"})
 _CUSTOM_BOT_KEYS = frozenset({"name", "status_page"})
-_SERVER_KEYS = frozenset({"id", "bots", "channels"})
+_SERVER_KEYS = frozenset({"id", "bots", "channels", "people"})
 _CHANNELS_KEYS = frozenset({"auto", "member_role", "include", "exclude"})
 _SLACK_KEYS = frozenset({"type", "name", "webhook_env", "mention", "min_severity"})
 _TELEGRAM_KEYS = frozenset({"type", "name", "token_env", "chat_id", "mention", "min_severity"})
@@ -141,6 +142,12 @@ class ModulesConfig:
     bot_watch: BotWatchModuleConfig
     bot_added: bool = False
     channel_watch: bool = False
+    people_watch: bool = False
+
+    @property
+    def needs_audit_log(self) -> bool:
+        """True when any enabled module needs Guild Moderation and View Audit Log."""
+        return self.bot_watch.enabled or self.bot_added or self.people_watch
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,6 +192,7 @@ class ServerConfig:
     id: str
     bots: tuple[WatchedBotConfig, ...]
     channels: ChannelWatchConfig
+    people: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -401,7 +409,13 @@ def _parse_modules(raw: object) -> ModulesConfig:
 
     bot_added = _require_bool(mod_map.get("bot_added", False), "modules.bot_added")
     channel_watch = _require_bool(mod_map.get("channel_watch", False), "modules.channel_watch")
-    return ModulesConfig(bot_watch=bot_watch, bot_added=bot_added, channel_watch=channel_watch)
+    people_watch = _require_bool(mod_map.get("people_watch", False), "modules.people_watch")
+    return ModulesConfig(
+        bot_watch=bot_watch,
+        bot_added=bot_added,
+        channel_watch=channel_watch,
+        people_watch=people_watch,
+    )
 
 
 def _parse_custom_bots(raw: object) -> dict[str, CustomBotConfig]:
@@ -548,7 +562,14 @@ def _parse_servers(
                 exclude=exclude,
             )
 
-        servers.append(ServerConfig(id=server_id, bots=tuple(bots), channels=channels))
+        people = _parse_snowflake_list(srv_map.get("people"), f"{prefix}.people")
+        if len(people) > MAX_PEOPLE_PER_SERVER:
+            raise ConfigError(
+                f"{prefix}.people: at most {MAX_PEOPLE_PER_SERVER} user IDs per server"
+            )
+        servers.append(
+            ServerConfig(id=server_id, bots=tuple(bots), channels=channels, people=people)
+        )
 
     return tuple(servers)
 

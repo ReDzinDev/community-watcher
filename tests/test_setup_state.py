@@ -58,6 +58,7 @@ def test_zero_yaml_boots_with_only_discord_token_and_detects_env_destinations(
         assert cfg.modules.bot_watch.offline_enabled is True
         assert cfg.modules.bot_added is True
         assert cfg.modules.channel_watch is True
+        assert cfg.modules.people_watch is True
         assert cfg.servers == ()
         assert cfg.alerts == ()
 
@@ -66,6 +67,7 @@ def test_zero_yaml_boots_with_only_discord_token_and_detects_env_destinations(
             "DISCORD_TOKEN": "FAKE_DISCORD_TOKEN_FULL",
             "WATCH_OFFLINE": "false",
             "WATCH_OFFLINE_AFTER": "15m",
+            "WATCH_PEOPLE_WATCH": "false",
             "WATCH_SERVERS": SERVER_1,
             "WATCH_BOTS": "wick,beemo",
             "SLACK_WEBHOOK_URL": "https://hooks.slack.com/services/T1/B1/SecretSlackEnv",
@@ -81,6 +83,7 @@ def test_zero_yaml_boots_with_only_discord_token_and_detects_env_destinations(
         cfg_full = load_zero_yaml_config(env=env_full, store=store)
         assert cfg_full.modules.bot_watch.offline is False
         assert cfg_full.modules.bot_watch.offline_after_seconds == 900
+        assert cfg_full.modules.people_watch is False
         assert len(cfg_full.servers) == 1
         assert cfg_full.servers[0].id == SERVER_1
         assert [b.preset_key for b in cfg_full.servers[0].bots] == ["wick", "beemo"]
@@ -300,6 +303,87 @@ def test_zero_yaml_non_ascii_digit_duration_is_a_config_error() -> None:
             env={"DISCORD_TOKEN": "fake-token", "WATCH_OFFLINE_AFTER": "²²²"},
             store=None,
         )
+
+
+def test_people_watch_add_remove_limit_ids_only_status_and_old_state_loads(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    db_path = tmp_path / "people.db"
+    env = {"DISCORD_TOKEN": "FAKE_PEOPLE_TOKEN", "WATCH_SERVERS": SERVER_1}
+    people = [str(700000000000000000 + i) for i in range(26)]
+    with Store(db_path) as store:
+        # State saved before people_watch existed (no people or people_watch keys) still loads.
+        old_meta: dict[str, object] = {
+            "server_id": SERVER_1,
+            "enabled": True,
+            "bot_refs": [],
+            "channels": {"auto": True},
+        }
+        store.set_guild_setup(SERVER_1, json.dumps(old_meta))
+        store.set_setup_global(json.dumps({"bot_added": False}))
+        old_cfg = load_zero_yaml_config(env=env, store=store)
+        assert old_cfg.modules.people_watch is True
+        assert old_cfg.servers[0].people == ()
+
+        ctrl = SetupController(store=store, env=env)
+        cfg, msg = ctrl.update_modules(people_watch=True)
+        assert cfg.modules.people_watch is True
+        assert "people_watch=on" in msg
+
+        cfg, added_msg = ctrl.add_person(
+            SERVER_1, user_id=f"\ufeff{people[0]} ", display_name="Alice\n<script>"
+        )
+        assert cfg.servers[0].people == (people[0],)
+        assert people[0] in added_msg
+        assert "Alice" in added_msg
+        assert "\n" not in added_msg
+        raw_saved = store.get_guild_setup(SERVER_1) or ""
+        assert people[0] in raw_saved
+        assert "Alice" not in raw_saved and "script" not in raw_saved
+        assert set(json.loads(raw_saved)) == {
+            "server_id",
+            "enabled",
+            "bot_refs",
+            "custom_bot_names",
+            "channels",
+            "people",
+        }
+
+        _, duplicate_msg = ctrl.add_person(SERVER_1, user_id=people[0])
+        assert "already watched" in duplicate_msg
+        for person_id in people[1:25]:
+            ctrl.add_person(SERVER_1, user_id=person_id)
+        with pytest.raises(ValueError, match="at most 25"):
+            ctrl.add_person(SERVER_1, user_id=people[25])
+
+        with pytest.raises(ValueError, match="valid Discord user ID"):
+            ctrl.remove_person(SERVER_1, user_id="not-an-id")
+        with pytest.raises(ValueError, match="not watched"):
+            ctrl.remove_person(SERVER_1, user_id=people[25])
+
+        cfg, removed_msg = ctrl.remove_person(
+            SERVER_1, user_id=f" {people[0]}\r\n", display_name="Alice"
+        )
+        assert people[0] not in cfg.servers[0].people
+        assert len(cfg.servers[0].people) == 24
+        assert people[0] in removed_msg
+        assert "Alice" in removed_msg
+
+        summary = ctrl.format_status_summary(
+            SERVER_1, guild_name="Test Guild", watched_channel_count=0
+        )
+        assert "- `people_watch`: on" in summary
+        assert "**Watched people in this server** *(user IDs only)*" in summary
+        assert f"- `{people[1]}`" in summary
+        assert "Alice" not in summary
+
+    with Store(db_path) as reopened:
+        cfg = load_zero_yaml_config(env=env, store=reopened)
+        assert cfg.modules.people_watch is True
+        assert people[0] not in cfg.servers[0].people
+        assert people[1] in cfg.servers[0].people
 
 
 def test_status_summary_shows_servers_with_failing_catchup() -> None:

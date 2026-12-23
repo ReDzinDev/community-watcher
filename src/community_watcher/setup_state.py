@@ -15,6 +15,7 @@ from community_watcher.config import (
     DEFAULT_OFFLINE_AFTER_SECONDS,
     DISCORD_WEBHOOK_URL_RE,
     DURATION_RE,
+    MAX_PEOPLE_PER_SERVER,
     MIN_OFFLINE_AFTER_SECONDS,
     TELEGRAM_CHAT_ID_RE,
     AlertDestinationConfig,
@@ -185,6 +186,7 @@ class SetupGlobalState:
     bot_watch_offline_after_seconds: int | None = None
     bot_added: bool | None = None
     channel_watch: bool | None = None
+    people_watch: bool | None = None
     dm_users: tuple[str, ...] = ()
     dm_users_override: bool = False
     telegram_chat_id: str | None = None
@@ -204,6 +206,7 @@ class SetupGlobalState:
                 "bot_watch_offline_after_seconds": self.bot_watch_offline_after_seconds,
                 "bot_added": self.bot_added,
                 "channel_watch": self.channel_watch,
+                "people_watch": self.people_watch,
                 "dm_users": list(self.dm_users),
                 "dm_users_override": self.dm_users_override,
                 "telegram_chat_id": self.telegram_chat_id,
@@ -292,6 +295,7 @@ class SetupGlobalState:
             bot_watch_offline_after_seconds=_opt_int("bot_watch_offline_after_seconds"),
             bot_added=_opt_bool("bot_added"),
             channel_watch=_opt_bool("channel_watch"),
+            people_watch=_opt_bool("people_watch"),
             dm_users=dm_users,
             dm_users_override=bool(d.get("dm_users_override", False)),
             telegram_chat_id=tg_chat,
@@ -316,6 +320,7 @@ class SetupGuildState:
     bot_refs: tuple[str, ...] = ()
     custom_bot_names: dict[str, str] = field(default_factory=_empty_str_dict)
     channels: ChannelWatchConfig = field(default_factory=ChannelWatchConfig)
+    people: tuple[str, ...] = ()
 
     def to_json(self) -> str:
         return json.dumps(
@@ -330,6 +335,7 @@ class SetupGuildState:
                     "include": list(self.channels.include),
                     "exclude": list(self.channels.exclude),
                 },
+                "people": list(self.people),
             },
             sort_keys=True,
         )
@@ -393,6 +399,21 @@ class SetupGuildState:
         raw_enabled = d.get("enabled")
         enabled = raw_enabled if isinstance(raw_enabled, bool) else True
 
+        people_list: list[str] = []
+        seen_people: set[str] = set()
+        raw_people = d.get("people")
+        if isinstance(raw_people, list):
+            for item in cast(list[object], raw_people):
+                if (
+                    isinstance(item, str)
+                    and SNOWFLAKE_RE.fullmatch(item)
+                    and item not in seen_people
+                ):
+                    seen_people.add(item)
+                    people_list.append(item)
+                    if len(people_list) >= MAX_PEOPLE_PER_SERVER:
+                        break
+
         return cls(
             server_id=server_id,
             enabled=enabled,
@@ -404,6 +425,7 @@ class SetupGuildState:
                 include=include,
                 exclude=exclude,
             ),
+            people=tuple(people_list),
         )
 
 
@@ -494,6 +516,7 @@ def load_zero_yaml_config(
     )
     env_ba = _parse_env_bool(resolved_env, "WATCH_BOT_ADDED", True)
     env_cw = _parse_env_bool(resolved_env, "WATCH_CHANNEL_WATCH", True)
+    env_pw = _parse_env_bool(resolved_env, "WATCH_PEOPLE_WATCH", True)
 
     modules = ModulesConfig(
         bot_watch=BotWatchModuleConfig(
@@ -516,6 +539,9 @@ def load_zero_yaml_config(
         bot_added=(global_state.bot_added if global_state.bot_added is not None else env_ba),
         channel_watch=(
             global_state.channel_watch if global_state.channel_watch is not None else env_cw
+        ),
+        people_watch=(
+            global_state.people_watch if global_state.people_watch is not None else env_pw
         ),
     )
 
@@ -552,6 +578,7 @@ def load_zero_yaml_config(
                         id=sid,
                         bots=_resolve_bot_refs(gs.bot_refs, _guild_custom_bots(gs)),
                         channels=gs.channels,
+                        people=gs.people,
                     )
                 )
         else:
@@ -572,6 +599,7 @@ def load_zero_yaml_config(
                 id=sid,
                 bots=_resolve_bot_refs(gs.bot_refs, _guild_custom_bots(gs)),
                 channels=gs.channels,
+                people=gs.people,
             )
         )
 
@@ -828,6 +856,7 @@ class SetupController:
         offline_after_minutes: int | None = None,
         bot_added: bool | None = None,
         channel_watch: bool | None = None,
+        people_watch: bool | None = None,
     ) -> tuple[AppConfig, str]:
         if offline_after_minutes is not None and not (4 <= offline_after_minutes <= 60):
             raise ValueError("offline_after_minutes must be between 4 and 60 minutes")
@@ -843,6 +872,7 @@ class SetupController:
             ),
             bot_added=bot_added if bot_added is not None else g_state.bot_added,
             channel_watch=(channel_watch if channel_watch is not None else g_state.channel_watch),
+            people_watch=(people_watch if people_watch is not None else g_state.people_watch),
         )
         self._store.set_setup_global(updated.to_json())
         cfg = self.current_config()
@@ -852,7 +882,8 @@ class SetupController:
             f"(offline={'on' if m.bot_watch.offline_enabled else 'off'}, "
             f"after={m.bot_watch.offline_after_seconds // 60}m), "
             f"bot_added={'on' if m.bot_added else 'off'}, "
-            f"channel_watch={'on' if m.channel_watch else 'off'}."
+            f"channel_watch={'on' if m.channel_watch else 'off'}, "
+            f"people_watch={'on' if m.people_watch else 'off'}."
         )
         return cfg, summary
 
@@ -1026,6 +1057,48 @@ class SetupController:
             f"Channel watch updated: auto={'on' if next_auto else 'off'}, "
             f"member_role={mr_txt}, include={len(inc)}, exclude={len(exc)}.",
         )
+
+    def add_person(
+        self,
+        server_id: str,
+        *,
+        user_id: str,
+        display_name: str | None = None,
+    ) -> tuple[AppConfig, str]:
+        cleaned = user_id.strip(_STRIP_CHARS)
+        if not SNOWFLAKE_RE.fullmatch(cleaned):
+            raise ValueError("add must be a valid Discord user ID")
+        gs = self._load_or_init_guild(server_id)
+        if cleaned in gs.people:
+            return self.current_config(), f"Person {cleaned} is already watched in this server."
+        if len(gs.people) >= MAX_PEOPLE_PER_SERVER:
+            raise ValueError(
+                f"people watch supports at most {MAX_PEOPLE_PER_SERVER} people per server"
+            )
+        updated = replace(gs, people=(*gs.people, cleaned))
+        self._store.set_guild_setup(server_id, updated.to_json())
+        safe_name = _sanitize_label(display_name or "")
+        label = f"{escape_discord(safe_name)} ({cleaned})" if safe_name else cleaned
+        return self.current_config(), f"Watching person: {label}."
+
+    def remove_person(
+        self,
+        server_id: str,
+        *,
+        user_id: str,
+        display_name: str | None = None,
+    ) -> tuple[AppConfig, str]:
+        cleaned = user_id.strip(_STRIP_CHARS)
+        if not SNOWFLAKE_RE.fullmatch(cleaned):
+            raise ValueError("remove must be a valid Discord user ID")
+        gs = self._load_or_init_guild(server_id)
+        if cleaned not in gs.people:
+            raise ValueError(f"remove: person {cleaned} is not watched in this server")
+        updated = replace(gs, people=tuple(pid for pid in gs.people if pid != cleaned))
+        self._store.set_guild_setup(server_id, updated.to_json())
+        safe_name = _sanitize_label(display_name or "")
+        label = f"{escape_discord(safe_name)} ({cleaned})" if safe_name else cleaned
+        return self.current_config(), f"Removed watched person: {label}."
 
     def add_dm_user(self, user_id: str) -> tuple[AppConfig, str]:
         if not SNOWFLAKE_RE.fullmatch(user_id):
@@ -1221,6 +1294,7 @@ def format_config_status_summary(
     )
     bot_added_active = active_modules.bot_added if active_modules is not None else None
     channel_watch_active = active_modules.channel_watch if active_modules is not None else None
+    people_watch_active = active_modules.people_watch if active_modules is not None else None
     safe_guild = escape_discord(_sanitize_label(guild_name))
     lines: list[str] = [
         f"**community-watcher setup — {safe_guild}** (`{server_id}`)",
@@ -1235,6 +1309,7 @@ def format_config_status_summary(
         ),
         f"- `bot_added`: {_module_state(m.bot_added, bot_added_active)}",
         f"- `channel_watch`: {_module_state(m.channel_watch, channel_watch_active)}",
+        f"- `people_watch`: {_module_state(m.people_watch, people_watch_active)}",
         "",
         "**Watched bots in this server**",
     ]
@@ -1246,6 +1321,14 @@ def format_config_status_summary(
             )
     else:
         lines.append("- *(none — run `/setup bot-detect` or `/setup bot-add`)*")
+
+    lines.append("")
+    lines.append("**Watched people in this server** *(user IDs only)*")
+    if srv is not None and srv.people:
+        for person_id in srv.people:
+            lines.append(f"- `{person_id}`")
+    else:
+        lines.append("- *(none — run `/setup people add:@member`)*")
 
     lines.append("")
     lines.append("**Watched channels in this server**")
