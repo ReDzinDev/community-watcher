@@ -414,7 +414,7 @@ def test_setup_controller_rejects_unknown_channel_override_and_bad_webhook_role(
 
         before_global = store.get_setup_global()
         for bad_role in ("letters", "12345", "<@&222222222222222222>", "@everyone", SERVER_1):
-            with pytest.raises(ValueError, match="discord_mention_role"):
+            with pytest.raises(ValueError, match="webhook_mention_role"):
                 ctrl.update_alert_options(
                     discord_mention_role=bad_role,
                     server_id=SERVER_1,

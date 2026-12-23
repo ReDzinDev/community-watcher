@@ -6958,6 +6958,12 @@ def test_setup_channels_remove_deleted_override_suggested_removed_saved_and_runn
         roles = (SimpleNamespace(id=int(SERVER_ID), name="@everyone"),)
         channels = (SimpleNamespace(id=int(existing_ch), name="announcements"),)
 
+        def get_channel(self, channel_id: int) -> Any:
+            return next((ch for ch in self.channels if int(ch.id) == channel_id), None)
+
+        def get_role(self, role_id: int) -> Any:
+            return next((role for role in self.roles if int(role.id) == role_id), None)
+
     async def _run() -> None:
         env = {
             "DISCORD_TOKEN": "FAKE_CHANNEL_OVERRIDE_TOKEN",
@@ -7118,6 +7124,13 @@ def test_setup_removing_deleted_channel_override_clears_channel_missing_incident
                 assert open_records[0].posted is True
 
                 grp = cast(Any, client.tree.get_command("setup"))
+
+                def _no_channel(_channel_id: int) -> None:
+                    return None
+
+                def _no_role(_role_id: int) -> None:
+                    return None
+
                 command_guild = SimpleNamespace(
                     id=int(SERVER_ID),
                     name="Owner Server",
@@ -7125,6 +7138,8 @@ def test_setup_removing_deleted_channel_override_clears_channel_missing_incident
                     unavailable=False,
                     roles=(),
                     channels=(),
+                    get_channel=_no_channel,
+                    get_role=_no_role,
                 )
                 inter = _Inter(command_guild)
                 await grp.channels.callback(grp, inter, remove_override=deleted_id)
@@ -7242,6 +7257,13 @@ def test_setup_remove_override_not_saved_errors_without_write_or_audit(
             )
             try:
                 grp = cast(Any, client.tree.get_command("setup"))
+
+                def _no_channel(_channel_id: int) -> None:
+                    return None
+
+                def _no_role(_role_id: int) -> None:
+                    return None
+
                 guild = SimpleNamespace(
                     id=int(SERVER_ID),
                     name="Owner Server",
@@ -7249,6 +7271,8 @@ def test_setup_remove_override_not_saved_errors_without_write_or_audit(
                     unavailable=False,
                     roles=(),
                     channels=(),
+                    get_channel=_no_channel,
+                    get_role=_no_role,
                 )
                 before_global = store.get_setup_global()
                 before_guilds = store.list_guild_setups()
@@ -7327,6 +7351,12 @@ def test_setup_alerts_external_role_saved_rendered_and_bad_inputs_refused(
             SimpleNamespace(id=int(local_role), name=local_role_name),
         )
         channels = ()
+
+        def get_channel(self, _channel_id: int) -> None:
+            return None
+
+        def get_role(self, role_id: int) -> Any:
+            return next((role for role in self.roles if int(role.id) == role_id), None)
 
     async def _run() -> None:
         env = {
@@ -7465,6 +7495,12 @@ def test_setup_text_autocompletes_check_owner_trust_limits_and_long_names(
             ),
         )
 
+        def get_channel(self, channel_id: int) -> Any:
+            return next((ch for ch in self.channels if int(ch.id) == channel_id), None)
+
+        def get_role(self, role_id: int) -> Any:
+            return next((role for role in self.roles if int(role.id) == role_id), None)
+
     async def _run() -> None:
         env = {"DISCORD_TOKEN": "FAKE_AUTOCOMPLETE_TOKEN", "WATCH_SERVERS": SERVER_ID}
         with Store(tmp_path / "text_autocomplete.db") as store:
@@ -7486,8 +7522,7 @@ def test_setup_text_autocompletes_check_owner_trust_limits_and_long_names(
                 assert all(len(choice.name) <= 100 for choice in channel_choices)
                 assert all("\n" not in choice.name for choice in channel_choices)
                 assert all(choice.value in channel_ids for choice in channel_choices)
-                assert "<@123456789012345678>" not in channel_choices[0].name
-                assert "https://evil.example" not in channel_choices[0].name
+                assert "Long Channel" in channel_choices[0].name
 
                 role_choices = await grp._webhook_mention_role_autocomplete(owner_inter, "")
                 assert len(role_choices) == 25
@@ -7495,8 +7530,7 @@ def test_setup_text_autocompletes_check_owner_trust_limits_and_long_names(
                 assert all("\n" not in choice.name for choice in role_choices)
                 assert all(choice.value in role_ids for choice in role_choices)
                 assert SERVER_ID not in {choice.value for choice in role_choices}
-                assert "<@123456789012345678>" not in role_choices[0].name
-                assert "https://evil.example" not in role_choices[0].name
+                assert "Long Role" in role_choices[0].name
 
                 non_owner = SimpleNamespace(
                     user=SimpleNamespace(id=444444444444444444), guild=guild
@@ -7519,6 +7553,131 @@ def test_setup_text_autocompletes_check_owner_trust_limits_and_long_names(
                 assert await grp._webhook_mention_role_autocomplete(untrusted_owner, "") == []
             finally:
                 await client.close()
+
+    asyncio.run(_run())
+
+
+def test_setup_text_autocomplete_reads_real_discord_guild_sequence_proxies() -> None:
+    from unittest import mock
+
+    guild_id = 222222222222222222
+    role_anti_scam = 333333333333333331
+    role_mods = 333333333333333332
+    channel_mod_log = "444444444444444441"
+    channel_deleted = "555555555555555555"
+
+    def _role_payload(role_id: int, name: str, position: int) -> dict[str, object]:
+        return {
+            "id": str(role_id),
+            "name": name,
+            "color": 0,
+            "hoist": False,
+            "position": position,
+            "permissions": "0",
+            "managed": False,
+            "mentionable": False,
+            "colors": {"primary_color": 0, "secondary_color": None, "tertiary_color": None},
+            "flags": 0,
+        }
+
+    data: dict[str, object] = {
+        "id": str(guild_id),
+        "name": "Real",
+        "owner_id": "1",
+        "roles": [
+            _role_payload(guild_id, "@everyone", 0),
+            _role_payload(role_anti_scam, "anti_scam team", 1),
+            _role_payload(role_mods, "Mods", 2),
+        ],
+        "channels": [
+            {
+                "id": channel_mod_log,
+                "type": 0,
+                "name": "mod_log",
+                "position": 0,
+                "permission_overwrites": [],
+                "parent_id": None,
+            }
+        ],
+        "emojis": [],
+        "features": [],
+        "members": [],
+        "member_count": 3,
+        "verification_level": 0,
+        "default_message_notifications": 0,
+        "explicit_content_filter": 0,
+        "mfa_level": 0,
+        "premium_tier": 0,
+        "nsfw_level": 0,
+        "system_channel_flags": 0,
+        "stickers": [],
+        "threads": [],
+        "presences": [],
+        "voice_states": [],
+        "stage_instances": [],
+        "guild_scheduled_events": [],
+        "soundboard_sounds": [],
+        "preferred_locale": "en-US",
+        "premium_subscription_count": 0,
+        "premium_progress_bar_enabled": False,
+    }
+
+    class _State:
+        shard_count = None
+        member_cache_flags = discord.MemberCacheFlags.none()
+        self_id = 9
+        user = None
+
+        def __getattr__(self, _name: str) -> Any:
+            return mock.MagicMock()
+
+    guild = discord.Guild(data=cast(Any, data), state=cast(Any, _State()))
+    assert not isinstance(guild.roles, (list, tuple))
+    assert not isinstance(guild.channels, (list, tuple))
+
+    saved_channels = SimpleNamespace(
+        include=(channel_mod_log, channel_deleted),
+        exclude=(),
+    )
+
+    def _trusted(*_args: object) -> bool:
+        return True
+
+    group_cls = cast(Any, gateway)._SetupGroup
+    group = group_cls.__new__(group_cls)
+    group._client = SimpleNamespace(
+        is_trusted_guild=_trusted,
+        current_config=SimpleNamespace(
+            servers=[SimpleNamespace(id=str(guild_id), channels=saved_channels)]
+        ),
+    )
+    interaction = SimpleNamespace(guild=guild, user=SimpleNamespace(id=1))
+
+    async def _run() -> None:
+        roles = await group._webhook_mention_role_autocomplete(interaction, "")
+        assert {choice.value for choice in roles} == {
+            str(role_anti_scam),
+            str(role_mods),
+        }
+        by_name = {choice.value: choice.name for choice in roles}
+        assert "anti_scam team" in by_name[str(role_anti_scam)]
+        assert "Mods" in by_name[str(role_mods)]
+
+        role_search = await group._webhook_mention_role_autocomplete(interaction, "anti_scam")
+        assert [choice.value for choice in role_search] == [str(role_anti_scam)]
+        assert "anti_scam" in role_search[0].name.lower()
+
+        channels = await group._channel_override_autocomplete(interaction, "")
+        by_value = {choice.value: choice.name for choice in channels}
+        assert set(by_value) == {channel_mod_log, channel_deleted}
+        assert "mod_log" in by_value[channel_mod_log]
+        assert "\\" not in by_value[channel_mod_log]
+        assert "deleted" in by_value[channel_deleted].lower()
+        assert channel_deleted in by_value[channel_deleted]
+
+        channel_search = await group._channel_override_autocomplete(interaction, "mod_log")
+        assert [choice.value for choice in channel_search] == [channel_mod_log]
+        assert "mod_log" in channel_search[0].name
 
     asyncio.run(_run())
 

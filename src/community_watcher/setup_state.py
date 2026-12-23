@@ -1087,9 +1087,9 @@ class SetupController:
         elif discord_mention_role is not None:
             cleaned_role = discord_mention_role.strip(_STRIP_CHARS)
             if not SNOWFLAKE_RE.fullmatch(cleaned_role):
-                raise ValueError("discord_mention_role must be a valid Discord role ID")
+                raise ValueError("webhook_mention_role must be a valid Discord role ID")
             if server_id is not None and cleaned_role == server_id.strip(_STRIP_CHARS):
-                raise ValueError("discord_mention_role cannot be this server's @everyone role ID")
+                raise ValueError("webhook_mention_role cannot be this server's @everyone role ID")
             next_wh_role = cleaned_role
             next_wh_role_override = True
             changes.append(f"webhook_mention_role=`{cleaned_role}`")

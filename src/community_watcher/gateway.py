@@ -113,43 +113,10 @@ def _sanitize_gateway_label(text: str, *, max_len: int = 80) -> str:
 
 
 def _autocomplete_label(text: str, suffix: str, *, prefix: str = "") -> str:
-    safe = escape_discord(_sanitize_gateway_label(text, max_len=200))
+    safe = _sanitize_gateway_label(text, max_len=200)
     tail = f" ({suffix})"
     room = max(0, 100 - len(prefix) - len(tail))
     return f"{prefix}{safe[:room]}{tail}"[:100]
-
-
-def _guild_items(guild: object, attr: str) -> Sequence[object]:
-    raw = getattr(guild, attr, ())
-    if isinstance(raw, (list, tuple)):
-        return cast(Sequence[object], raw)
-    return ()
-
-
-def _find_guild_channel(guild: object, channel_id: str) -> object | None:
-    for channel in _guild_items(guild, "channels"):
-        if str(getattr(channel, "id", "")) == channel_id:
-            return channel
-    getter = getattr(guild, "get_channel", None)
-    if callable(getter):
-        try:
-            return cast(Callable[[int], object | None], getter)(int(channel_id))
-        except (TypeError, ValueError, KeyError):
-            return None
-    return None
-
-
-def _find_guild_role(guild: object, role_id: str) -> object | None:
-    for role in _guild_items(guild, "roles"):
-        if str(getattr(role, "id", "")) == role_id:
-            return role
-    getter = getattr(guild, "get_role", None)
-    if callable(getter):
-        try:
-            return cast(Callable[[int], object | None], getter)(int(role_id))
-        except (TypeError, ValueError, KeyError):
-            return None
-    return None
 
 
 class _PollConfigChanged(Exception):
@@ -2839,11 +2806,11 @@ class _SetupGroup(app_commands.Group):
             )
             if remove_override is not None:
                 cleaned_id = remove_override.strip(_SETUP_STRIP_CHARS)
-                channel = _find_guild_channel(guild, cleaned_id)
+                channel = guild.get_channel(int(cleaned_id))
                 if channel is None:
                     summary += f" Removed deleted channel override ({cleaned_id})."
                 else:
-                    name = _sanitize_gateway_label(str(getattr(channel, "name", "")))
+                    name = _sanitize_gateway_label(channel.name)
                     if name:
                         summary += (
                             f" Removed channel override #{escape_discord(name)} ({cleaned_id})."
@@ -2875,14 +2842,13 @@ class _SetupGroup(app_commands.Group):
         needle = current.strip().lower()
         choices: list[app_commands.Choice[str]] = []
         for channel_id in saved_ids:
-            channel = _find_guild_channel(guild, channel_id)
+            channel = guild.get_channel(int(channel_id))
             if channel is None:
                 label = f"Deleted channel ({channel_id})"
             else:
-                name = str(getattr(channel, "name", ""))
                 label = (
-                    _autocomplete_label(name, channel_id, prefix="#")
-                    if _sanitize_gateway_label(name)
+                    _autocomplete_label(channel.name, channel_id, prefix="#")
+                    if _sanitize_gateway_label(channel.name)
                     else f"Channel ({channel_id})"
                 )
             if not needle or needle in label.lower() or needle in channel_id:
@@ -2976,7 +2942,7 @@ class _SetupGroup(app_commands.Group):
                 summaries.append(msg)
                 if webhook_mention_role is not None and not clear_webhook_mention_role:
                     cleaned_role = webhook_mention_role.strip(_SETUP_STRIP_CHARS)
-                    role = _find_guild_role(guild, cleaned_role)
+                    role = guild.get_role(int(cleaned_role))
                     if role is None:
                         summaries.append(
                             f"Role ID {cleaned_role} isn't in this server, so it can't be "
@@ -2986,7 +2952,7 @@ class _SetupGroup(app_commands.Group):
                             "doesn't show the ping."
                         )
                     else:
-                        name = _sanitize_gateway_label(str(getattr(role, "name", "")))
+                        name = _sanitize_gateway_label(role.name)
                         if name:
                             summaries.append(f"Role: {escape_discord(name)} ({cleaned_role}).")
             return new_cfg, " ".join(summaries)
@@ -3007,14 +2973,13 @@ class _SetupGroup(app_commands.Group):
         guild_id = str(guild.id)
         needle = current.strip().lower()
         choices: list[app_commands.Choice[str]] = []
-        for role in _guild_items(guild, "roles"):
-            role_id = str(getattr(role, "id", ""))
-            if not role_id or role_id == guild_id:
+        for role in guild.roles:
+            role_id = str(role.id)
+            if role_id == guild_id:
                 continue
-            name = str(getattr(role, "name", ""))
             label = (
-                _autocomplete_label(name, role_id)
-                if _sanitize_gateway_label(name)
+                _autocomplete_label(role.name, role_id)
+                if _sanitize_gateway_label(role.name)
                 else f"Role ({role_id})"
             )
             if not needle or needle in label.lower() or needle in role_id:
