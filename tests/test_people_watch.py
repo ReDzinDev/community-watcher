@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from unittest import mock
 
 import discord
 import pytest
+from discord.app_commands import namespace as ns_mod
 
 from community_watcher.alerts.model import Alert
 from community_watcher.alerts.render import (
@@ -68,6 +70,75 @@ ADMIN_ROLE = "400000000000000001"
 COLOR_ROLE = "400000000000000002"
 DELETED_ROLE = "400000000000000003"
 MANAGE_ROLE = "400000000000000004"
+
+
+class _AuditFailBackend(FakeDiscordBackend):
+    def __init__(self) -> None:
+        super().__init__(watcher_user_id=WATCHER_ID)
+        self.fail_all_audit = False
+        self.fail_actions: set[str] = set()
+
+    async def fetch_audit_logs(
+        self,
+        server_id: str,
+        *,
+        after_id: str | None = None,
+        after_time: dt.datetime | None = None,
+        actions: Sequence[str] | None = None,
+        limit: int = 50,
+    ) -> list[AuditEntry]:
+        if self.fail_all_audit or (
+            actions is not None and any(action in self.fail_actions for action in actions)
+        ):
+            raise RuntimeError("audit log read failed")
+        return await super().fetch_audit_logs(
+            server_id,
+            after_id=after_id,
+            after_time=after_time,
+            actions=actions,
+            limit=limit,
+        )
+
+
+class _InvocationState:
+    def create_user(self, data: dict[str, Any]) -> discord.User:
+        return discord.User(state=cast(Any, self), data=cast(Any, data))
+
+    def store_user(self, data: dict[str, Any]) -> discord.User:
+        return self.create_user(data)
+
+
+def _discord_member(
+    user_id: str,
+    *,
+    bot: bool = False,
+    display_name: str = "Alice",
+    guild_id: str = SERVER_ID,
+) -> discord.Member:
+    state = _InvocationState()
+    user_data: dict[str, Any] = {
+        "id": user_id,
+        "username": display_name.lower().replace(" ", "_"),
+        "discriminator": "0",
+        "avatar": None,
+        "global_name": display_name,
+        "bot": bot,
+    }
+    member_data: dict[str, Any] = {
+        "user": user_data,
+        "roles": [],
+        "joined_at": "2025-01-01T00:00:00+00:00",
+        "deaf": False,
+        "mute": False,
+        "flags": 0,
+        "pending": False,
+    }
+    guild = SimpleNamespace(id=int(guild_id), name="Owner Server", owner_id=0, unavailable=False)
+    return discord.Member(
+        data=cast(Any, member_data),
+        guild=cast(Any, guild),
+        state=cast(Any, state),
+    )
 
 
 class _FakeClock:
@@ -239,7 +310,7 @@ def test_person_kick_and_ban_live_are_high_with_mention_and_actor(tmp_path: Path
                 catchup=True,
             )
             assert len(emitted) == 1
-            assert "Found on catch-up." in " ".join(emitted[0].lines)
+            assert "Found on catch-up; happened " in " ".join(emitted[0].lines)
 
     asyncio.run(_run())
 
@@ -319,7 +390,8 @@ def test_person_removed_poll_dedupe_restart_and_resolution(tmp_path: Path) -> No
             stored_rows = store.list_incidents()
             assert stored_rows[0].kind == IncidentKind.PERSON_REMOVED.value
             assert stored_rows[0].payload_json == (
-                f'{{"detail": "kick|{ACTOR_ID}|", "on_and_off": false}}'
+                '{"detail": "kick|500000000000000100|'
+                f'{ACTOR_ID}|2026-12-23 12:00|live", "on_and_off": false}}'
             )
             assert "TargetPerson" not in stored_rows[0].payload_json
             assert "ModActor" not in stored_rows[0].payload_json
@@ -1235,13 +1307,7 @@ def test_setup_people_add_remove_autocomplete_limits_and_module_toggle(tmp_path:
             grp = cast(Any, client.tree.get_command("setup"))
 
             # Add a member: defers, escapes the name, stores only the ID, reloads, audits.
-            member = SimpleNamespace(
-                id=int(PERSON_ID),
-                bot=False,
-                guild=SimpleNamespace(id=int(SERVER_ID)),
-                display_name="Alice\n**Admin**",
-                name="alice",
-            )
+            member = _discord_member(PERSON_ID, display_name="Alice\n**Admin**")
             add_inter = _FakeInteraction(user_id=owner_id, guild=guild)
             await grp.people.callback(grp, add_inter, add=member)
             assert add_inter.response.deferred is True
@@ -1266,12 +1332,7 @@ def test_setup_people_add_remove_autocomplete_limits_and_module_toggle(tmp_path:
             await grp.people.callback(
                 grp,
                 bot_inter,
-                add=SimpleNamespace(
-                    id=888888888888888888,
-                    bot=True,
-                    guild=SimpleNamespace(id=int(SERVER_ID)),
-                    display_name="HelperBot",
-                ),
+                add=_discord_member("888888888888888888", bot=True, display_name="HelperBot"),
             )
             assert bot_inter.response.deferred is False
             bot_text = bot_inter.response.messages[0]["content"]
@@ -1288,12 +1349,7 @@ def test_setup_people_add_remove_autocomplete_limits_and_module_toggle(tmp_path:
             await grp.people.callback(
                 grp,
                 outside_inter,
-                add=SimpleNamespace(
-                    id=int(PERSON2_ID),
-                    bot=False,
-                    guild=SimpleNamespace(id=int(outsider_server)),
-                    display_name="Outsider",
-                ),
+                add=_discord_member(PERSON2_ID, display_name="Outsider", guild_id=outsider_server),
             )
             assert "isn't in this server" in outside_inter.response.messages[0]["content"]
             assert len(reloaded) == 1 and len(audit_alerts) == 1
@@ -1334,13 +1390,7 @@ def test_setup_people_add_remove_autocomplete_limits_and_module_toggle(tmp_path:
             await grp.people.callback(
                 grp,
                 re_add_inter,
-                add=SimpleNamespace(
-                    id=int(PERSON_ID),
-                    bot=False,
-                    guild=SimpleNamespace(id=int(SERVER_ID)),
-                    display_name="Alice\n**Admin**",
-                    name="alice",
-                ),
+                add=_discord_member(PERSON_ID, display_name="Alice\n**Admin**"),
             )
             assert len(reloaded) == 3 and len(audit_alerts) == 3
             guild.cached_members[int(PERSON_ID)] = SimpleNamespace(
@@ -1518,12 +1568,7 @@ def test_setup_people_enforces_25_limit_through_command(tmp_path: Path) -> None:
             await grp.people.callback(
                 grp,
                 inter,
-                add=SimpleNamespace(
-                    id=710000000000000025,
-                    bot=False,
-                    guild=SimpleNamespace(id=int(SERVER_ID)),
-                    display_name="One Too Many",
-                ),
+                add=_discord_member("710000000000000025", display_name="One Too Many"),
             )
             assert inter.response.deferred is True
             text, ephemeral, mentions_disabled = _people_setup_responses(inter.followup.messages[0])
@@ -1534,6 +1579,625 @@ def test_setup_people_enforces_25_limit_through_command(tmp_path: Path) -> None:
             saved = json.loads(store.get_guild_setup(SERVER_ID) or "{}")
             assert len(saved["people"]) == 25
             assert "710000000000000025" not in saved["people"]
+            await client.close()
+
+    asyncio.run(_run())
+
+
+def test_review_posted_left_then_later_live_ban_posts_high(tmp_path: Path) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend(watcher_user_id=WATCHER_ID)
+        guild = _make_guild(present=(PERSON_ID,))
+        backend.guilds[SERVER_ID] = guild
+        backend.user_names[PERSON_ID] = "Alice"
+        backend.user_names[ACTOR_ID] = "ModBob"
+        emitted: list[Alert] = []
+        with Store(tmp_path / "left-then-ban.db") as store:
+            rt = _runtime(
+                config=_make_config(),
+                store=store,
+                backend=backend,
+                emitted=emitted,
+                clock=clock,
+            )
+            await rt.run_poll()  # present
+            guild.members.pop(PERSON_ID)
+            await rt.run_poll()  # left buffered
+            clock.advance(120)
+            await rt.run_poll()  # left posted
+            assert len(emitted) == 1
+            assert emitted[0].severity is Severity.MEDIUM
+            assert "left, or was removed by a prune" in " ".join(emitted[0].lines)
+
+            clock.advance(3600)
+            ban_time = clock.utc
+            ban_entry = AuditEntry(
+                entry_id=str(int(utc_to_snowflake(ban_time)) + 1),
+                action="ban",
+                target_id=PERSON_ID,
+                actor_id=ACTOR_ID,
+                created_at=ban_time,
+            )
+            guild.audit_log.append(ban_entry)
+            await rt.handle_audit_log_entry(SERVER_ID, ban_entry)
+            assert len(emitted) == 2
+            ban_alert = emitted[-1]
+            assert ban_alert.severity is Severity.HIGH
+            assert ban_alert.mention is True
+            assert ban_alert.is_resolved is False
+            ban_text = " ".join((ban_alert.title, *ban_alert.lines))
+            assert "banned by ModBob" in ban_text
+            rows = store.list_incidents()
+            assert len(rows) == 1
+            assert rows[0].kind == "person_removed"
+            assert ban_entry.entry_id in rows[0].payload_json
+            assert "ban" in rows[0].payload_json
+            before_payload = rows[0].payload_json
+
+            clock.advance(120)
+            await rt.run_poll()
+            assert len(emitted) == 2
+            assert store.list_incidents()[0].payload_json == before_payload
+
+    asyncio.run(_run())
+
+
+def test_review_lost_audit_permission_then_restored_kick_replaces_posted_left(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend(watcher_user_id=WATCHER_ID)
+        guild = _make_guild(present=(PERSON_ID,))
+        backend.guilds[SERVER_ID] = guild
+        backend.user_names[PERSON_ID] = "Alice"
+        backend.user_names[ACTOR_ID] = "ModX"
+        emitted: list[Alert] = []
+        with Store(tmp_path / "lost-perm-kick.db") as store:
+            rt = _runtime(
+                config=_make_config(),
+                store=store,
+                backend=backend,
+                emitted=emitted,
+                clock=clock,
+            )
+            await rt.run_poll()  # present, with View Audit Log
+            guild.self_member = SelfMemberSnapshot(user_id=WATCHER_ID, role_ids=())
+            clock.advance(120)
+            kick_time = clock.utc
+            kick_entry = AuditEntry(
+                entry_id=str(int(utc_to_snowflake(kick_time)) + 1),
+                action="kick",
+                target_id=PERSON_ID,
+                actor_id=ACTOR_ID,
+                created_at=kick_time,
+            )
+            guild.audit_log.append(kick_entry)
+            guild.members.pop(PERSON_ID)
+            await rt.run_poll()
+            clock.advance(120)
+            await rt.run_poll()
+            before_recovery = list(emitted)
+            leave_alerts = [
+                a for a in before_recovery if a.severity is Severity.MEDIUM and not a.is_resolved
+            ]
+            assert leave_alerts
+            leave_text = " ".join(
+                line
+                for alert in leave_alerts
+                for line in (alert.title, *alert.lines)
+                if "lost View Audit Log" not in line
+            )
+            assert "gone" in leave_text.lower()
+            assert "audit log" in leave_text.lower()
+            assert "couldn't be read" in leave_text.lower()
+            assert "kick" in leave_text.lower() and "ban" in leave_text.lower()
+            assert "left, or was removed by a prune" not in leave_text
+
+            # Permission is restored while Alice is still gone: catch-up reads the kick.
+            guild.self_member = SelfMemberSnapshot(user_id=WATCHER_ID, role_ids=(WATCHER_ROLE,))
+            clock.advance(120)
+            await rt.run_poll()
+            clock.advance(120)
+            await rt.run_poll()
+            high_alerts = [a for a in emitted if a.severity is Severity.HIGH]
+            assert high_alerts, emitted
+            kick_alert = high_alerts[-1]
+            kick_text = " ".join((kick_alert.title, *kick_alert.lines))
+            assert kick_alert.mention is True
+            assert "kicked by ModX" in kick_text
+            assert "Found on catch-up" in kick_text
+            assert kick_time.strftime("%Y-%m-%d %H:%M UTC") in kick_text
+            rows = store.list_incidents()
+            assert len(rows) == 1
+            assert rows[0].kind == "person_removed"
+            assert kick_entry.entry_id in rows[0].payload_json
+
+    asyncio.run(_run())
+
+
+def test_review_failed_audit_search_posts_unreadable_left_and_marks_pending_then_recovers(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = _AuditFailBackend()
+        guild = _make_guild(present=(PERSON_ID,))
+        backend.guilds[SERVER_ID] = guild
+        backend.user_names[PERSON_ID] = "Alice"
+        backend.user_names[ACTOR_ID] = "ModX"
+        emitted: list[Alert] = []
+        with Store(tmp_path / "audit-fail.db") as store:
+            rt = _runtime(
+                config=_make_config(),
+                store=store,
+                backend=backend,
+                emitted=emitted,
+                clock=clock,
+            )
+            await rt.run_poll()  # present
+            backend.fail_all_audit = True
+            clock.advance(120)
+            kick_time = clock.utc
+            kick_entry = AuditEntry(
+                entry_id=str(int(utc_to_snowflake(kick_time)) + 1),
+                action="kick",
+                target_id=PERSON_ID,
+                actor_id=ACTOR_ID,
+                created_at=kick_time,
+            )
+            guild.audit_log.append(kick_entry)
+            guild.members.pop(PERSON_ID)
+            await rt.run_poll()
+            clock.advance(120)
+            await rt.run_poll()
+            assert len(emitted) == 1
+            alert = emitted[0]
+            assert alert.severity is Severity.MEDIUM
+            assert alert.mention is False
+            alert_text = " ".join((alert.title, *alert.lines))
+            assert "gone" in alert_text.lower()
+            assert "audit log" in alert_text.lower()
+            assert "couldn't be read" in alert_text.lower()
+            assert "kick" in alert_text.lower() and "ban" in alert_text.lower()
+            assert "left, or was removed by a prune" not in alert_text
+
+            # The failed search marked catch-up pending: once reads work, the kick is found.
+            backend.fail_all_audit = False
+            clock.advance(120)
+            await rt.run_poll()
+            clock.advance(120)
+            await rt.run_poll()
+            high_alerts = [a for a in emitted if a.severity is Severity.HIGH]
+            assert high_alerts, emitted
+            kick_alert = high_alerts[-1]
+            kick_text = " ".join((kick_alert.title, *kick_alert.lines))
+            assert "kicked by ModX" in kick_text
+            assert "Found on catch-up" in kick_text
+            assert kick_time.strftime("%Y-%m-%d %H:%M UTC") in kick_text
+            rows = store.list_incidents()
+            assert len(rows) == 1
+            assert rows[0].kind == "person_removed"
+            assert kick_entry.entry_id in rows[0].payload_json
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("fail_action", ["kick", "ban"])
+def test_review_action_filtered_search_failure_marks_catchup_pending(
+    fail_action: str, tmp_path: Path
+) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = _AuditFailBackend()
+        guild = _make_guild(present=(PERSON_ID,))
+        backend.guilds[SERVER_ID] = guild
+        backend.user_names[PERSON_ID] = "Alice"
+        backend.user_names[ACTOR_ID] = "ModX"
+        emitted: list[Alert] = []
+        with Store(tmp_path / f"action-fail-{fail_action}.db") as store:
+            rt = _runtime(
+                config=_make_config(),
+                store=store,
+                backend=backend,
+                emitted=emitted,
+                clock=clock,
+            )
+            await rt.run_poll()  # present
+            backend.fail_actions.add(fail_action)
+            clock.advance(120)
+            kick_time = clock.utc
+            kick_entry = AuditEntry(
+                entry_id=str(int(utc_to_snowflake(kick_time)) + 1),
+                action="kick",
+                target_id=PERSON_ID,
+                actor_id=ACTOR_ID,
+                created_at=kick_time,
+            )
+            guild.audit_log.append(kick_entry)
+            guild.members.pop(PERSON_ID)
+            await rt.run_poll()
+            assert SERVER_ID in cast(Any, rt)._catchup_pending
+            if fail_action == "kick":
+                # Kick search failed and ban search found nothing: unreadable leave stays held.
+                assert emitted == []
+            else:
+                # Kick search still found the entry immediately.
+                assert len(emitted) == 1
+                assert emitted[0].severity is Severity.HIGH
+                assert "kicked by ModX" in " ".join(emitted[0].lines)
+
+            backend.fail_actions.clear()
+            clock.advance(120)
+            await rt.run_poll()
+            clock.advance(120)
+            await rt.run_poll()
+            high_alerts = [a for a in emitted if a.severity is Severity.HIGH]
+            assert len(high_alerts) == 1
+            if fail_action == "kick":
+                kick_text = " ".join((high_alerts[0].title, *high_alerts[0].lines))
+                assert "Found on catch-up" in kick_text
+                assert kick_time.strftime("%Y-%m-%d %H:%M UTC") in kick_text
+
+    asyncio.run(_run())
+
+
+def test_review_second_departure_kick_then_ban_and_poll_newer_entry_alerts(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend(watcher_user_id=WATCHER_ID)
+        guild = _make_guild(present=(PERSON_ID,))
+        backend.guilds[SERVER_ID] = guild
+        backend.user_names.update({PERSON_ID: "Alice", ACTOR_ID: "ModOne", ACTOR2_ID: "ModTwo"})
+        emitted: list[Alert] = []
+        with Store(tmp_path / "second-departure.db") as store:
+            rt = _runtime(
+                config=_make_config(),
+                store=store,
+                backend=backend,
+                emitted=emitted,
+                clock=clock,
+            )
+            await rt.run_poll()  # present
+            guild.members.pop(PERSON_ID)
+            clock.advance(10)
+            kick = AuditEntry(
+                entry_id="500000000000000100",
+                action="kick",
+                target_id=PERSON_ID,
+                actor_id=ACTOR_ID,
+                created_at=clock.utc,
+            )
+            await rt.handle_audit_log_entry(SERVER_ID, kick)
+            assert len(emitted) == 1
+            assert emitted[0].severity is Severity.HIGH
+            assert "kicked by ModOne" in " ".join(emitted[0].lines)
+
+            clock.advance(10)
+            ban = AuditEntry(
+                entry_id="500000000000000200",
+                action="ban",
+                target_id=PERSON_ID,
+                actor_id=ACTOR2_ID,
+                created_at=clock.utc,
+            )
+            await rt.handle_audit_log_entry(SERVER_ID, ban)
+            assert len(emitted) == 2
+            ban_alert = emitted[1]
+            assert ban_alert.severity is Severity.HIGH
+            assert ban_alert.mention is True
+            ban_text = " ".join((ban_alert.title, *ban_alert.lines))
+            assert "banned by ModTwo" in ban_text
+            rows = store.list_incidents()
+            assert len(rows) == 1
+            assert ban.entry_id in rows[0].payload_json
+            assert "ban" in rows[0].payload_json
+
+            # A third, newer entry missed live is found by the poll and replaces the open one.
+            clock.advance(10)
+            kick2 = AuditEntry(
+                entry_id="500000000000000300",
+                action="kick",
+                target_id=PERSON_ID,
+                actor_id=ACTOR_ID,
+                created_at=clock.utc,
+            )
+            guild.audit_log = [kick, ban, kick2]
+            await rt.run_poll()
+            assert len(emitted) == 3
+            third = emitted[2]
+            assert third.severity is Severity.HIGH
+            assert third.mention is True
+            assert "kicked by ModOne" in " ".join(third.lines)
+            rows = store.list_incidents()
+            assert len(rows) == 1
+            assert kick2.entry_id in rows[0].payload_json
+            assert "kick" in rows[0].payload_json
+
+    asyncio.run(_run())
+
+
+def test_review_same_or_older_entry_seen_live_poll_catchup_restart_stays_silent(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend(watcher_user_id=WATCHER_ID)
+        guild = _make_guild(present=(PERSON_ID,))
+        backend.guilds[SERVER_ID] = guild
+        backend.user_names.update({PERSON_ID: "Alice", ACTOR_ID: "ModOne"})
+        emitted: list[Alert] = []
+        db_path = tmp_path / "entry-id-silent.db"
+        kick = AuditEntry(
+            entry_id="500000000000000200",
+            action="kick",
+            target_id=PERSON_ID,
+            actor_id=ACTOR_ID,
+            created_at=clock.utc,
+        )
+        older = AuditEntry(
+            entry_id="500000000000000100",
+            action="kick",
+            target_id=PERSON_ID,
+            actor_id=ACTOR_ID,
+            created_at=clock.utc - dt.timedelta(minutes=1),
+        )
+        with Store(db_path) as store:
+            rt = _runtime(
+                config=_make_config(),
+                store=store,
+                backend=backend,
+                emitted=emitted,
+                clock=clock,
+            )
+            await rt.run_poll()  # present
+            guild.members.pop(PERSON_ID)
+            await rt.handle_audit_log_entry(SERVER_ID, kick)
+            assert len(emitted) == 1
+            stored = store.list_incidents()
+            assert len(stored) == 1
+            kick_payload = stored[0].payload_json
+            assert kick.entry_id in kick_payload
+
+            # Poll sees the same entry in its own search: silent, detail unchanged.
+            guild.audit_log = [kick]
+            clock.advance(120)
+            await rt.run_poll()
+            assert len(emitted) == 1
+            assert store.list_incidents()[0].payload_json == kick_payload
+
+        # Restart while still gone: same and older entries live/catch-up/poll stay silent.
+        with Store(db_path) as store2:
+            rt2 = _runtime(
+                config=_make_config(),
+                store=store2,
+                backend=backend,
+                emitted=emitted,
+                clock=clock,
+            )
+            carried = rt2.load_persisted_state()
+            assert any("person_removed" in line for line in carried)
+            guild.audit_log = [older, kick]
+            await rt2.handle_audit_log_entry(SERVER_ID, older)
+            await rt2.handle_audit_log_entry(SERVER_ID, kick, catchup=True)
+            clock.advance(120)
+            await rt2.run_poll()
+            assert len(emitted) == 1
+            assert store2.list_incidents()[0].payload_json == kick_payload
+
+    asyncio.run(_run())
+
+
+def test_review_catchup_kick_and_role_alerts_say_when_it_happened_utc(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        backend = FakeDiscordBackend(watcher_user_id=WATCHER_ID)
+        backend.guilds[SERVER_ID] = _make_guild(present=())
+        backend.user_names.update({PERSON_ID: "Alice", ACTOR_ID: "ModBob", ACTOR2_ID: "ModRole"})
+        emitted: list[Alert] = []
+        with Store(tmp_path / "catchup-time.db") as store:
+            rt = _runtime(
+                config=_make_config(),
+                store=store,
+                backend=backend,
+                emitted=emitted,
+                clock=clock,
+            )
+            kick_time = dt.datetime(2026, 12, 22, 9, 15, tzinfo=UTC)
+            await rt.handle_audit_log_entry(
+                SERVER_ID,
+                AuditEntry(
+                    entry_id="500000000000000301",
+                    action="kick",
+                    target_id=PERSON_ID,
+                    target_name="Alice",
+                    actor_id=ACTOR_ID,
+                    actor_name="ModBob",
+                    created_at=kick_time,
+                ),
+                catchup=True,
+            )
+            assert len(emitted) == 1
+            kick_text = " ".join((emitted[0].title, *emitted[0].lines))
+            assert "Found on catch-up" in kick_text
+            assert "2026-12-22 09:15 UTC" in kick_text
+
+            role_time = dt.datetime(2026, 12, 22, 10, 30, tzinfo=UTC)
+            await rt.handle_audit_log_entry(
+                SERVER_ID,
+                AuditEntry(
+                    entry_id="500000000000000302",
+                    action="member_role_update",
+                    target_id=PERSON_ID,
+                    target_name="Alice",
+                    actor_id=ACTOR2_ID,
+                    actor_name="ModRole",
+                    created_at=role_time,
+                    roles_removed=(AuditRoleChange(ADMIN_ROLE, "Admin"),),
+                ),
+                catchup=True,
+            )
+            assert len(emitted) == 2
+            role_alert = emitted[1]
+            role_text = " ".join((role_alert.title, *role_alert.lines))
+            assert role_alert.severity is Severity.HIGH
+            assert "Found on catch-up" in role_text
+            assert "2026-12-22 10:30 UTC" in role_text
+
+    asyncio.run(_run())
+
+
+def test_review_lost_audit_log_text_mentions_watched_people_only_when_module_on(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        for people_watch in (True, False):
+            clock = _FakeClock()
+            backend = FakeDiscordBackend(watcher_user_id=WATCHER_ID)
+            people = (PERSON_ID,) if people_watch else ()
+            guild = _make_guild(present=people)
+            guild.self_member = SelfMemberSnapshot(user_id=WATCHER_ID, role_ids=())
+            backend.guilds[SERVER_ID] = guild
+            emitted: list[Alert] = []
+            cfg = _make_config(
+                people=people,
+                people_watch=people_watch,
+                bot_added=not people_watch,
+            )
+            with Store(tmp_path / f"lost-audit-{people_watch}.db") as store:
+                rt = _runtime(
+                    config=cfg,
+                    store=store,
+                    backend=backend,
+                    emitted=emitted,
+                    clock=clock,
+                )
+                for _ in range(3):
+                    clock.advance(120)
+                    await rt.run_poll()
+                    if any(a.title == "Watcher lost View Audit Log permission" for a in emitted):
+                        break
+                lost = [a for a in emitted if a.title == "Watcher lost View Audit Log permission"]
+                assert lost, emitted
+                text = " ".join(lost[0].lines)
+                base = (
+                    "bots added and who removed a bot can't be seen until "
+                    "View Audit Log is granted."
+                )
+                if people_watch:
+                    assert "kicks, bans and role changes of watched people" in text
+                    assert "can't be seen until View Audit Log is granted." in text
+                else:
+                    assert base in text
+                    assert "watched people" not in text
+
+    asyncio.run(_run())
+
+
+def test_review_setup_people_add_nonmember_refused_through_real_transformer(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        owner_id = 222222222222222222
+        env = {
+            "DISCORD_TOKEN": "FAKE_TRANSFORMER_PEOPLE_TOKEN",
+            "WATCH_SERVERS": SERVER_ID,
+        }
+        with Store(tmp_path / "people-transformer.db") as store:
+            ctrl = SetupController(store=store, env=env)
+            audit_alerts: list[Alert] = []
+            client = DiscordPyClient(
+                config=ctrl.current_config(),
+                setup_controller=ctrl,
+                enqueue_audit_alert=audit_alerts.append,
+            )
+            cast(Any, client)._connection.user = SimpleNamespace(id=int(WATCHER_ID))
+            client.operator_ids = frozenset({str(owner_id)})
+
+            class _Guild:
+                def __init__(self) -> None:
+                    self.id = int(SERVER_ID)
+                    self.name = "Owner Server"
+                    self.owner_id = owner_id
+                    self.unavailable = False
+
+                def get_member(self, uid: int) -> Any:
+                    return None
+
+            guild = _Guild()
+            grp = cast(Any, client.tree.get_command("setup"))
+            people_cmd = grp.get_command("people")
+            assert people_cmd is not None
+            state = _InvocationState()
+            user_data = {
+                "id": PERSON_ID,
+                "username": "alice",
+                "discriminator": "0",
+                "avatar": None,
+                "global_name": "Alice",
+            }
+            payload: dict[str, Any] = {
+                "id": "1",
+                "name": "people",
+                "type": 1,
+                "guild_id": SERVER_ID,
+                "options": [{"name": "add", "type": 6, "value": PERSON_ID}],
+                "resolved": {"users": {PERSON_ID: user_data}},
+            }
+            inter = _FakeInteraction(user_id=owner_id, guild=guild)
+            inter.guild_id = int(SERVER_ID)  # type: ignore[attr-defined]
+            inter._state = state  # type: ignore[attr-defined]
+            inter.data = payload  # type: ignore[attr-defined]
+            inter.client = client  # type: ignore[attr-defined]
+            ns = ns_mod.Namespace(cast(Any, inter), payload["resolved"], payload["options"])
+            await people_cmd._invoke_with_namespace(cast(Any, inter), ns)
+            assert inter.response.deferred is False
+            assert len(inter.response.messages) == 1
+            text, ephemeral, mentions_disabled = _people_setup_responses(inter.response.messages[0])
+            assert "isn't in this server" in text
+            assert ephemeral and mentions_disabled
+            assert all(not s.people for s in ctrl.current_config().servers)
+            assert audit_alerts == []
+
+            # A real Member created by the same transformer still adds the person.
+            member_payload: dict[str, Any] = {
+                "id": "2",
+                "name": "people",
+                "type": 1,
+                "guild_id": SERVER_ID,
+                "options": [{"name": "add", "type": 6, "value": PERSON_ID}],
+                "resolved": {
+                    "users": {PERSON_ID: user_data},
+                    "members": {
+                        PERSON_ID: {
+                            "roles": [],
+                            "joined_at": "2025-01-01T00:00:00+00:00",
+                            "deaf": False,
+                            "mute": False,
+                            "flags": 0,
+                            "pending": False,
+                        }
+                    },
+                },
+            }
+            inter2 = _FakeInteraction(user_id=owner_id, guild=guild)
+            inter2.guild_id = int(SERVER_ID)  # type: ignore[attr-defined]
+            inter2._state = state  # type: ignore[attr-defined]
+            inter2.data = member_payload  # type: ignore[attr-defined]
+            inter2.client = client  # type: ignore[attr-defined]
+            ns2 = ns_mod.Namespace(
+                cast(Any, inter2), member_payload["resolved"], member_payload["options"]
+            )
+            await people_cmd._invoke_with_namespace(cast(Any, inter2), ns2)
+            assert inter2.response.deferred is True
+            assert inter2.followup.messages
+            assert ctrl.current_config().servers[0].people == (PERSON_ID,)
+            assert len(audit_alerts) == 1
             await client.close()
 
     asyncio.run(_run())

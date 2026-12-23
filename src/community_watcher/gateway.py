@@ -50,12 +50,16 @@ from community_watcher.core.channels import (
 )
 from community_watcher.core.grading import combine_role_permissions, grade_bot_permissions
 from community_watcher.core.incidents import (
+    PERSON_LEFT_DETAIL,
+    PERSON_LEFT_UNAVAILABLE_DETAIL,
     IncidentKey,
     IncidentKind,
     IncidentPost,
     IncidentTracker,
     PollObservation,
     ServerPollObservation,
+    decode_person_removal_detail,
+    encode_person_removal_detail,
 )
 from community_watcher.delivery.base import HTTP_TIMEOUT_SECONDS, MAX_RESPONSE_BYTES, read_capped
 from community_watcher.delivery.discord_dm import DmSendError
@@ -439,12 +443,10 @@ def _format_role_refs(roles: Sequence[AuditRoleChange]) -> str:
     return ", ".join(labels)
 
 
-def _parse_person_removal_detail(detail: str) -> tuple[str, str | None, bool]:
-    parts = detail.split("|")
-    action = parts[0] if parts and parts[0] in {"kick", "ban"} else ""
-    actor_id = parts[1] if len(parts) > 1 and parts[1] else None
-    catchup = len(parts) > 2 and parts[2] == "catchup"
-    return action, actor_id, catchup
+def _entry_time_utc(value: dt.datetime) -> str:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=dt.UTC)
+    return value.astimezone(dt.UTC).strftime("%Y-%m-%d %H:%M")
 
 
 def _extract_raw_role_ids(member: object, everyone_role_id: str) -> tuple[str, ...]:
@@ -1022,7 +1024,13 @@ class WatcherRuntime:
     @staticmethod
     def _person_removal_detail_code(entry: AuditEntry, *, catchup: bool) -> str:
         action = entry.action if entry.action in {"kick", "ban"} else "removed"
-        return f"{action}|{entry.actor_id or ''}|{'catchup' if catchup else ''}"
+        return encode_person_removal_detail(
+            action=action,
+            entry_id=entry.entry_id,
+            actor_id=entry.actor_id,
+            occurred_at=entry.created_at,
+            catchup=catchup,
+        )
 
     async def _find_recent_person_removal(
         self,
@@ -1030,9 +1038,13 @@ class WatcherRuntime:
         person_id: str,
         *,
         since_utc: dt.datetime,
-    ) -> AuditEntry | None:
-        """Find the newest kick/ban of `person_id` no older than `since_utc`."""
+    ) -> tuple[AuditEntry | None, bool]:
+        """Find the newest kick/ban of `person_id` no older than `since_utc`.
+
+        Returns `(entry, failed)`, where `failed` is True when any kick/ban search failed.
+        """
         newest: AuditEntry | None = None
+        failed = False
         for action in ("kick", "ban"):
             try:
                 entries = await self._backend.fetch_audit_logs(
@@ -1041,6 +1053,7 @@ class WatcherRuntime:
                     limit=AUDIT_REMOVAL_SEARCH_LIMIT,
                 )
             except Exception as exc:
+                failed = True
                 logger.warning(
                     "person_removal_audit_search server=%s action=%s error=%s",
                     server_id,
@@ -1055,7 +1068,7 @@ class WatcherRuntime:
                     continue
                 if newest is None or int(entry.entry_id) > int(newest.entry_id):
                     newest = entry
-        return newest
+        return newest, failed
 
     async def _fetch_status_quote(self, url: str) -> str | None:
         if self._status_fetcher is None:
@@ -1172,15 +1185,20 @@ class WatcherRuntime:
             if post.resolved:
                 title = f"{display} is back in {srv_label}"
             elif post.kind is IncidentKind.PERSON_REMOVED:
-                action, _actor_id, _catchup = _parse_person_removal_detail(only.detail)
+                parsed = decode_person_removal_detail(only.detail)
+                action = parsed.action if parsed is not None else ""
                 verb = {"kick": "kicked", "ban": "banned"}.get(action, "removed")
                 title = f"{display} {verb} from {srv_label}"
+            elif only.detail == PERSON_LEFT_UNAVAILABLE_DETAIL:
+                title = f"{display} is gone from {srv_label}"
             else:
                 title = f"{display} left {srv_label}"
         elif post.resolved:
             title = "Watched people are back"
         elif post.kind is IncidentKind.PERSON_REMOVED:
             title = "Watched people removed"
+        elif any(item.detail == PERSON_LEFT_UNAVAILABLE_DETAIL for item in post.items):
+            title = "Watched people are gone"
         else:
             title = "Watched people left"
         for item in post.items:
@@ -1189,12 +1207,22 @@ class WatcherRuntime:
             if post.resolved:
                 lines.append(f"{display} is back in {srv_label}.")
             elif post.kind is IncidentKind.PERSON_REMOVED:
-                action, actor_id, catchup = _parse_person_removal_detail(item.detail)
+                parsed = decode_person_removal_detail(item.detail)
+                action = parsed.action if parsed is not None else ""
+                actor_id = parsed.actor_id if parsed is not None else None
                 verb = {"kick": "kicked", "ban": "banned"}.get(action, "removed")
                 line = f"{display} in {srv_label}: {verb} by {self._actor_display(actor_id)}."
-                if catchup:
-                    line += " (Found on catch-up.)"
+                if parsed is not None and parsed.catchup:
+                    if parsed.occurred_utc:
+                        line += f" (Found on catch-up; happened {parsed.occurred_utc} UTC.)"
+                    else:
+                        line += " (Found on catch-up.)"
                 lines.append(line)
+            elif item.detail == PERSON_LEFT_UNAVAILABLE_DETAIL:
+                lines.append(
+                    f"{display} in {srv_label}: is gone; the audit log couldn't be read, "
+                    "so it may be a kick or a ban."
+                )
             else:
                 lines.append(
                     f"{display} in {srv_label}: left, or was removed by a prune "
@@ -1251,6 +1279,12 @@ class WatcherRuntime:
                 srv_name = self._server_label(item.key.server_id)
                 if post.resolved:
                     lines.append(f"{srv_name} ({item.key.server_id}): View Audit Log restored.")
+                elif self._config.modules.people_watch:
+                    lines.append(
+                        f"{srv_name} ({item.key.server_id}): bots added, who removed a bot, "
+                        "and kicks, bans and role changes of watched people can't be seen "
+                        "until View Audit Log is granted."
+                    )
                 else:
                     lines.append(
                         f"{srv_name} ({item.key.server_id}): bots added and who removed a bot "
@@ -1608,7 +1642,7 @@ class WatcherRuntime:
         elif not permissions_known:
             lines.append("Changed role permissions: unknown")
         if catchup:
-            lines.append("Found on catch-up.")
+            lines.append(f"Found on catch-up; happened {_entry_time_utc(entry.created_at)} UTC.")
         alert = Alert(
             severity=severity,
             title=f"Roles changed for {display} in {srv_label}",
@@ -2219,7 +2253,7 @@ class WatcherRuntime:
 
         people_online: list[str] = []
         people_removed: list[tuple[str, str | None]] = []
-        people_left: list[str] = []
+        people_left: list[tuple[str, str | None]] = []
 
         if self._config.modules.people_watch and srv.people:
             for person_id in srv.people:
@@ -2237,18 +2271,15 @@ class WatcherRuntime:
                             self._remember_user_name(person_id, safe)
                 elif outcome.status is MemberLookupStatus.NOT_FOUND:
                     active_kind = self._active_person_kind(srv.id, person_id)
-                    if active_kind is IncidentKind.PERSON_REMOVED:
-                        people_removed.append((person_id, None))
-                        continue
-                    if active_kind is IncidentKind.PERSON_LEFT:
-                        people_left.append(person_id)
-                        continue
                     removal_entry: AuditEntry | None = None
+                    search_failed = not has_audit
                     if has_audit:
                         last_seen = self._person_last_seen_utc.get((srv.id, person_id), utc_now)
-                        removal_entry = await self._find_recent_person_removal(
+                        removal_entry, search_failed = await self._find_recent_person_removal(
                             srv.id, person_id, since_utc=last_seen
                         )
+                        if search_failed:
+                            self.mark_catchup_pending((srv.id,))
                         if not self._config_is_current(generation):
                             return None
                     if removal_entry is not None:
@@ -2269,11 +2300,16 @@ class WatcherRuntime:
                                 self._person_removal_detail_code(resolved_entry, catchup=False),
                             )
                         )
+                    elif active_kind is IncidentKind.PERSON_REMOVED:
+                        people_removed.append((person_id, None))
                     else:
                         await self._resolve_person_name(srv.id, person_id, try_member=False)
                         if not self._config_is_current(generation):
                             return None
-                        people_left.append(person_id)
+                        left_detail = (
+                            PERSON_LEFT_UNAVAILABLE_DETAIL if search_failed else PERSON_LEFT_DETAIL
+                        )
+                        people_left.append((person_id, left_detail))
                 else:
                     self._readable_channel_ids.pop(srv.id, None)
                     return ServerPollObservation(
@@ -2458,7 +2494,7 @@ class WatcherRuntime:
             people_removed = [
                 item for item in people_removed if item[0] not in stale_removed_people
             ]
-            people_left = [p for p in people_left if p not in stale_removed_people]
+            people_left = [item for item in people_left if item[0] not in stale_removed_people]
 
         return ServerPollObservation(
             server_id=srv.id,
@@ -3295,13 +3331,13 @@ class _SetupGroup(app_commands.Group):
         description="Watch people for kicks, bans, leaves, and role changes in this server",
     )
     @app_commands.describe(
-        add="Member to watch (bots are refused; use /setup bot-add for bots)",
+        add="Member to watch (non-members and bots are refused; use /setup bot-add for bots)",
         remove="Watched person's user ID from this server",
     )
     async def people(
         self,
         interaction: discord.Interaction,
-        add: discord.Member | None = None,
+        add: discord.User | None = None,
         remove: str | None = None,
     ) -> None:
         ctx = await self._require_writable(interaction)
@@ -3315,23 +3351,31 @@ class _SetupGroup(app_commands.Group):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
+        add_user_id: str | None = None
         add_name = ""
         if add is not None:
-            if bool(getattr(add, "bot", False)):
-                await interaction.response.send_message(
-                    "Bots can't be watched as people. Use `/setup bot-add` to watch a bot.",
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
-            member_guild = getattr(add, "guild", None)
-            if member_guild is None or str(getattr(member_guild, "id", "")) != str(guild.id):
+            if not isinstance(add, discord.Member):
                 await interaction.response.send_message(
                     "That person isn't in this server.",
                     ephemeral=True,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return
+            if str(add.guild.id) != str(guild.id):
+                await interaction.response.send_message(
+                    "That person isn't in this server.",
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+            if add.bot:
+                await interaction.response.send_message(
+                    "Bots can't be watched as people. Use `/setup bot-add` to watch a bot.",
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+            add_user_id = str(add.id)
             add_name = _member_display_name(add)
         remove_name = ""
         if remove is not None:
@@ -3353,10 +3397,10 @@ class _SetupGroup(app_commands.Group):
         def _mutate(controller: SetupController) -> tuple[AppConfig, str]:
             summaries: list[str] = []
             new_cfg = controller.current_config()
-            if add is not None:
+            if add_user_id is not None:
                 new_cfg, msg = controller.add_person(
                     str(guild.id),
-                    user_id=str(add.id),
+                    user_id=add_user_id,
                     display_name=add_name,
                 )
                 summaries.append(msg)
