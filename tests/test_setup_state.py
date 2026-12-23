@@ -401,6 +401,27 @@ def test_setup_rejects_mention_injection_and_persists_explicit_clear_overrides(
         assert wh_d.mention_role is None
 
 
+def test_setup_controller_rejects_unknown_channel_override_and_bad_webhook_role(
+    tmp_path: Path,
+) -> None:
+    env = {"DISCORD_TOKEN": "FAKE_VALIDATE_SETUP_TOKEN", "WATCH_SERVERS": SERVER_1}
+    with Store(tmp_path / "validate_setup.db") as store:
+        ctrl = SetupController(store=store, env=env)
+        before_guilds = store.list_guild_setups()
+        with pytest.raises(ValueError, match="not in"):
+            ctrl.update_channels(SERVER_1, remove_override="600000000000000099")
+        assert store.list_guild_setups() == before_guilds
+
+        before_global = store.get_setup_global()
+        for bad_role in ("letters", "12345", "<@&222222222222222222>", "@everyone", SERVER_1):
+            with pytest.raises(ValueError, match="webhook_mention_role"):
+                ctrl.update_alert_options(
+                    discord_mention_role=bad_role,
+                    server_id=SERVER_1,
+                )
+            assert store.get_setup_global() == before_global
+
+
 def test_setup_escapes_markdown_links_and_isolates_custom_bot_names_per_guild(
     tmp_path: Path,
 ) -> None:

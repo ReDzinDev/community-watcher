@@ -19,6 +19,7 @@ import discord
 from discord import app_commands
 
 from community_watcher.alerts.model import Alert, AlertLink
+from community_watcher.alerts.render import escape_discord
 from community_watcher.config import (
     AppConfig,
     ChannelWatchConfig,
@@ -98,6 +99,24 @@ UNUSUAL_SENDER_NOTE = (
 
 _REMOVAL_ACTIONS = ("kick", "ban", "integration_delete")
 _FIRST_START_META_PREFIX = "audit_first_start:"
+_SETUP_STRIP_CHARS = " \t\r\n\ufeff"
+
+
+def _sanitize_gateway_label(text: str, *, max_len: int = 80) -> str:
+    cleaned = "".join(
+        " "
+        if (ch in "\r\n\t\ufeff\u0085\u2028\u2029" or ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F)
+        else ch
+        for ch in text
+    )
+    return " ".join(cleaned.split())[:max_len]
+
+
+def _autocomplete_label(text: str, suffix: str, *, prefix: str = "") -> str:
+    safe = _sanitize_gateway_label(text, max_len=200)
+    tail = f" ({suffix})"
+    room = max(0, 100 - len(prefix) - len(tail))
+    return f"{prefix}{safe[:room]}{tail}"[:100]
 
 
 class _PollConfigChanged(Exception):
@@ -2388,6 +2407,17 @@ class _SetupGroup(app_commands.Group):
             return None
         return guild
 
+    def _autocomplete_guild(self, interaction: discord.Interaction) -> discord.Guild | None:
+        guild = interaction.guild
+        owner_id = str(guild.owner_id) if guild is not None and guild.owner_id is not None else None
+        if (
+            guild is None
+            or not is_server_owner(str(interaction.user.id), owner_id)
+            or not self._client.is_trusted_guild(str(guild.id), owner_id)
+        ):
+            return None
+        return guild
+
     async def _run_setup_change(
         self,
         interaction: discord.Interaction,
@@ -2732,7 +2762,7 @@ class _SetupGroup(app_commands.Group):
         clear_member_role="Clear the configured member_role",
         include_channel="Force-watch a specific text/announcement channel",
         exclude_channel="Exclude a specific channel from channel watch",
-        remove_override="Remove a channel from include/exclude overrides",
+        remove_override="Channel ID from this server's include/exclude overrides",
     )
     async def channels(
         self,
@@ -2742,7 +2772,7 @@ class _SetupGroup(app_commands.Group):
         clear_member_role: bool = False,
         include_channel: discord.TextChannel | None = None,
         exclude_channel: discord.TextChannel | None = None,
-        remove_override: discord.TextChannel | None = None,
+        remove_override: str | None = None,
     ) -> None:
         ctx = await self._require_writable(interaction)
         if ctx is None:
@@ -2765,19 +2795,65 @@ class _SetupGroup(app_commands.Group):
             return
 
         def _mutate(controller: SetupController) -> tuple[AppConfig, str]:
-            return controller.update_channels(
+            new_cfg, summary = controller.update_channels(
                 str(guild.id),
                 auto=auto,
                 member_role=str(member_role.id) if member_role is not None else None,
                 clear_member_role=clear_member_role,
                 include_add=str(include_channel.id) if include_channel is not None else None,
                 exclude_add=str(exclude_channel.id) if exclude_channel is not None else None,
-                remove_override=str(remove_override.id) if remove_override is not None else None,
+                remove_override=remove_override,
             )
+            if remove_override is not None:
+                cleaned_id = remove_override.strip(_SETUP_STRIP_CHARS)
+                channel = guild.get_channel(int(cleaned_id))
+                if channel is None:
+                    summary += f" Removed deleted channel override ({cleaned_id})."
+                else:
+                    name = _sanitize_gateway_label(channel.name)
+                    if name:
+                        summary += (
+                            f" Removed channel override #{escape_discord(name)} ({cleaned_id})."
+                        )
+                    else:
+                        summary += f" Removed channel override ({cleaned_id})."
+            return new_cfg, summary
 
         await self._run_setup_change(
             interaction, guild, _mutate, invalid_prefix="Invalid channel option"
         )
+
+    @channels.autocomplete("remove_override")
+    async def _channel_override_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        guild = self._autocomplete_guild(interaction)
+        if guild is None:
+            return []
+        srv = next((s for s in self._client.current_config.servers if s.id == str(guild.id)), None)
+        if srv is None:
+            return []
+        saved_ids: list[str] = []
+        for channel_id in (*srv.channels.include, *srv.channels.exclude):
+            if channel_id not in saved_ids:
+                saved_ids.append(channel_id)
+        needle = current.strip().lower()
+        choices: list[app_commands.Choice[str]] = []
+        for channel_id in saved_ids:
+            channel = guild.get_channel(int(channel_id))
+            if channel is None:
+                label = f"Deleted channel ({channel_id})"
+            else:
+                label = (
+                    _autocomplete_label(channel.name, channel_id, prefix="#")
+                    if _sanitize_gateway_label(channel.name)
+                    else f"Channel ({channel_id})"
+                )
+            if not needle or needle in label.lower() or needle in channel_id:
+                choices.append(app_commands.Choice(name=label[:100], value=channel_id))
+        return choices[:25]
 
     @app_commands.command(
         name="alerts",
@@ -2787,7 +2863,7 @@ class _SetupGroup(app_commands.Group):
         dm_add="Add a Discord user to receive alert DMs",
         dm_remove="Remove a Discord user from alert DMs",
         telegram_chat_id="Numeric Telegram chat ID (requires TELEGRAM_BOT_TOKEN env var)",
-        webhook_mention_role="Role to ping on HIGH alerts via Discord alert webhook",
+        webhook_mention_role="Role ID to ping on HIGH alerts via Discord alert webhook",
         clear_webhook_mention_role="Clear the Discord webhook mention role",
         slack_mention="Slack mention string for HIGH alerts (e.g. <!here>, or 'none' to clear)",
         telegram_mention="Telegram mention string for HIGH alerts (or 'none' to clear)",
@@ -2800,7 +2876,7 @@ class _SetupGroup(app_commands.Group):
         dm_add: discord.User | None = None,
         dm_remove: discord.User | None = None,
         telegram_chat_id: str | None = None,
-        webhook_mention_role: discord.Role | None = None,
+        webhook_mention_role: str | None = None,
         clear_webhook_mention_role: bool = False,
         slack_mention: str | None = None,
         telegram_mention: str | None = None,
@@ -2855,21 +2931,60 @@ class _SetupGroup(app_commands.Group):
             ):
                 new_cfg, msg = controller.update_alert_options(
                     telegram_chat_id=telegram_chat_id,
-                    discord_mention_role=(
-                        str(webhook_mention_role.id) if webhook_mention_role is not None else None
-                    ),
+                    discord_mention_role=webhook_mention_role,
                     clear_discord_mention_role=clear_webhook_mention_role,
                     slack_mention=slack_mention,
                     telegram_mention=telegram_mention,
                     dest_type=destination,
                     min_severity=min_severity,
+                    server_id=str(guild.id),
                 )
                 summaries.append(msg)
+                if webhook_mention_role is not None and not clear_webhook_mention_role:
+                    cleaned_role = webhook_mention_role.strip(_SETUP_STRIP_CHARS)
+                    role = guild.get_role(int(cleaned_role))
+                    if role is None:
+                        summaries.append(
+                            f"Role ID {cleaned_role} isn't in this server, so it can't be "
+                            "checked from here; real HIGH alerts sent through the Discord "
+                            "alert webhook will ping it if that webhook's server has the role. "
+                            "`/setup test-alerts` sends [TEST] samples without mentions, so it "
+                            "doesn't show the ping."
+                        )
+                    else:
+                        name = _sanitize_gateway_label(role.name)
+                        if name:
+                            summaries.append(f"Role: {escape_discord(name)} ({cleaned_role}).")
             return new_cfg, " ".join(summaries)
 
         await self._run_setup_change(
             interaction, guild, _mutate, invalid_prefix="Invalid alert option"
         )
+
+    @alerts.autocomplete("webhook_mention_role")
+    async def _webhook_mention_role_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        guild = self._autocomplete_guild(interaction)
+        if guild is None:
+            return []
+        guild_id = str(guild.id)
+        needle = current.strip().lower()
+        choices: list[app_commands.Choice[str]] = []
+        for role in guild.roles:
+            role_id = str(role.id)
+            if role_id == guild_id:
+                continue
+            label = (
+                _autocomplete_label(role.name, role_id)
+                if _sanitize_gateway_label(role.name)
+                else f"Role ({role_id})"
+            )
+            if not needle or needle in label.lower() or needle in role_id:
+                choices.append(app_commands.Choice(name=label[:100], value=role_id))
+        return choices[:25]
 
     @app_commands.command(
         name="test-alerts",
