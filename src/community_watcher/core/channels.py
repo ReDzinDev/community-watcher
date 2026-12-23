@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as dt
 import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -24,6 +25,7 @@ FIRST_READ_LOOKBACK = dt.timedelta(days=183)
 FIRST_READ_MIN_MESSAGES = 50
 FIRST_READ_MAX_MESSAGES = 5_000
 FIRST_READ_CHECK_WINDOW = dt.timedelta(hours=24)
+SWEEP_MAX_MESSAGES = 5_000
 
 
 class ChannelKind(Enum):
@@ -359,7 +361,11 @@ class ChannelWatcher:
             (lambda: watcher_user_id) if isinstance(watcher_user_id, str) else watcher_user_id
         )
         self._locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
-        self._needs_sweep: set[str] = set()
+        self._needs_sweep: set[str] = set(store.list_channels_needing_sweep())
+
+    def _clear_needs_sweep(self, channel_id: str) -> None:
+        self._needs_sweep.discard(channel_id)
+        self._store.set_channel_needs_sweep(channel_id, False)
 
     def _current_watcher_user_id(self) -> str:
         return self._watcher_user_id_fn()
@@ -487,8 +493,13 @@ class ChannelWatcher:
         *,
         now: dt.datetime,
         commit_findings: FindingsCommit | None = None,
+        sweep_more: bool | None = None,
     ) -> tuple[UnusualSenderFinding, ...]:
-        """Check messages strictly after the stored watermark; never learn silently."""
+        """Check messages strictly after the stored watermark; never learn silently.
+
+        `sweep_more` is set only by sweeps: True keeps the persisted backlog flag until
+        another page is read, False clears it once the sweep read less than one full page.
+        """
         for msg in messages:
             if msg.channel_id != channel_id:
                 raise ValueError(
@@ -500,6 +511,8 @@ class ChannelWatcher:
         with self._store.transaction():
             row = self._store.get_channel(channel_id)
             if row is None or row.unwatched_since is not None:
+                if sweep_more is False:
+                    self._store.set_channel_needs_sweep(channel_id, False)
                 return ()
 
             current_wm = int(row.watermark)
@@ -510,6 +523,8 @@ class ChannelWatcher:
                     by_id[mid] = msg
 
             if not by_id:
+                if sweep_more is not None:
+                    self._store.set_channel_needs_sweep(channel_id, sweep_more)
                 return ()
 
             ordered = [by_id[mid] for mid in sorted(by_id)]
@@ -549,6 +564,8 @@ class ChannelWatcher:
                 first_watched_at=row.first_watched_at,
                 unwatched_since=None,
             )
+            if sweep_more is not None:
+                self._store.set_channel_needs_sweep(channel_id, sweep_more)
 
             if commit_findings is not None and findings:
                 commit_findings(tuple(findings))
@@ -660,7 +677,7 @@ class ChannelWatcher:
             if self._store.get_channel(channel.channel_id) is not None:
                 return FirstReadOutcome(failed_empty_read=False, findings=())
             # Left from before the row was purged. Without a row, live moves nothing anyway.
-            self._needs_sweep.discard(channel.channel_id)
+            self._clear_needs_sweep(channel.channel_id)
             history = await fetch_history()
             commit: FindingsCommit | None = None
             if prepare_alerts is not None:
@@ -678,23 +695,37 @@ class ChannelWatcher:
     ) -> tuple[UnusualSenderFinding, ...]:
         """Locked async entry point for per-poll channel sweeps after watermark."""
         async with self.lock_for(channel.channel_id):
-            self._needs_sweep.discard(channel.channel_id)
             try:
                 row = self._store.get_channel(channel.channel_id)
-                if row is None or row.unwatched_since is not None:
+                if row is None:
+                    self._clear_needs_sweep(channel.channel_id)
+                    return ()
+                if row.unwatched_since is not None:
                     return ()
                 messages = await fetch_after(row.watermark)
+                more_pages = len(messages) >= SWEEP_MAX_MESSAGES
                 commit: FindingsCommit | None = None
                 if prepare_alerts is not None:
                     candidates = self._preview_new_messages_candidates(
                         channel.channel_id, messages, now=now
                     )
                     commit = await prepare_alerts(candidates)
-                return self.process_new_messages(
-                    channel.channel_id, messages, now=now, commit_findings=commit
+                findings = self.process_new_messages(
+                    channel.channel_id,
+                    messages,
+                    now=now,
+                    commit_findings=commit,
+                    sweep_more=more_pages,
                 )
+                if more_pages:
+                    self._needs_sweep.add(channel.channel_id)
+                else:
+                    self._needs_sweep.discard(channel.channel_id)
+                return findings
             except BaseException:
                 self._needs_sweep.add(channel.channel_id)
+                with contextlib.suppress(Exception):
+                    self._store.set_channel_needs_sweep(channel.channel_id, True)
                 raise
 
     async def handle_live_message(
@@ -719,4 +750,6 @@ class ChannelWatcher:
                 )
         except BaseException:
             self._needs_sweep.add(channel_id)
+            with contextlib.suppress(Exception):
+                self._store.set_channel_needs_sweep(channel_id, True)
             raise

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 
 from community_watcher.core.channels import ChannelMessage, ChannelSnapshot
 from community_watcher.gateway import (
+    SWEEP_MAX_MESSAGES,
     AuditEntry,
     GuildSnapshot,
     MemberDetails,
@@ -190,4 +191,4 @@ class FakeDiscordBackend:
         after_int = int(after_id)
         msgs = [m for m in g.channel_history.get(channel_id, []) if int(m.message_id) > after_int]
         msgs.sort(key=lambda m: int(m.message_id))
-        return msgs
+        return msgs[:SWEEP_MAX_MESSAGES]

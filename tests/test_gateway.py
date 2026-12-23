@@ -54,6 +54,7 @@ from community_watcher.gateway import (
     AUDIT_CATCHUP_LIMIT,
     AUDIT_ENTRY_MAX_ATTEMPTS,
     DISCORD_STATUS_URL,
+    SWEEP_MAX_MESSAGES,
     AuditEntry,
     DiscordPyClient,
     MemberDetails,
@@ -6121,6 +6122,69 @@ def test_member_lookup_timeout_falls_back_and_does_not_block_poll_or_live(
             row = store.get_channel(ch_id)
             assert row is not None and row.watermark == msg2_id
             assert len(_outbox_payloads(store)) == 2
+
+    asyncio.run(_run())
+
+
+def test_sweep_cap_does_not_lose_attacker_message_after_live_message(tmp_path: Path) -> None:
+    async def _run() -> None:
+        clock = _FakeClock()
+        ch_id = "500000000000000099"
+        old_id = "100"
+        usual_uid = "333333333333333333"
+        attacker_uid = "444444444444444444"
+        history = [
+            _channel_message(
+                str(msg_id),
+                channel_id=ch_id,
+                created_at=clock.utc - dt.timedelta(minutes=5),
+                author_id=(attacker_uid if msg_id == 101 + SWEEP_MAX_MESSAGES + 2 else usual_uid),
+            )
+            for msg_id in range(101, 101 + SWEEP_MAX_MESSAGES + 5)
+        ]
+        backend = FakeDiscordBackend(watcher_user_id=WATCHER_ID)
+        guild = _make_guild(include_wick=False)
+        guild.channels = [_announcement(ch_id, last_message_id=history[-1].message_id)]
+        guild.channel_history[ch_id] = history
+        backend.guilds[SERVER_ID] = guild
+        emitted: list[Alert] = []
+        with Store(tmp_path / "sweep_cap_live.db") as store:
+            store.upsert_channel(
+                ch_id, SERVER_ID, old_id, first_watched_at=clock.utc - dt.timedelta(days=10)
+            )
+            store.upsert_usual_sender(ch_id, f"user:{usual_uid}", clock.utc - dt.timedelta(days=1))
+            rt = WatcherRuntime(
+                config=_make_config(
+                    bot_watch=False, offline=False, bot_added=False, channel_watch=True
+                ),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            await rt.run_poll()
+            row = store.get_channel(ch_id)
+            assert row is not None and row.watermark == str(101 + SWEEP_MAX_MESSAGES - 1)
+            assert emitted == []
+
+            live = _channel_message(
+                str(101 + SWEEP_MAX_MESSAGES + 5),
+                channel_id=ch_id,
+                created_at=clock.utc,
+                author_id=usual_uid,
+            )
+            history.append(live)
+            await rt.handle_live_message(live)
+            row = store.get_channel(ch_id)
+            assert row is not None and row.watermark == str(101 + SWEEP_MAX_MESSAGES - 1)
+
+            await rt.run_poll()
+            message_ids = [alert.links[0].url.rsplit("/", 1)[-1] for alert in emitted]
+            assert str(101 + SWEEP_MAX_MESSAGES + 2) in message_ids
+            row = store.get_channel(ch_id)
+            assert row is not None and row.watermark == live.message_id
 
     asyncio.run(_run())
 

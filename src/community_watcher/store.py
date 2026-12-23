@@ -16,6 +16,7 @@ SCHEMA_VERSION = 1
 USUAL_SENDER_RETENTION = dt.timedelta(days=183)
 UNWATCHED_CHANNEL_RETENTION = dt.timedelta(days=30)
 OUTBOX_RETENTION = dt.timedelta(hours=24)
+_CHANNEL_NEEDS_SWEEP_PREFIX = "channel_needs_sweep:"
 
 MigrationFn = Callable[[sqlite3.Connection], None]
 
@@ -550,6 +551,28 @@ class Store:
                 (channel_id,),
             )
 
+    def set_channel_needs_sweep(self, channel_id: str, needed: bool) -> None:
+        key = f"{_CHANNEL_NEEDS_SWEEP_PREFIX}{channel_id}"
+        with self.transaction() as conn:
+            if needed:
+                conn.execute(
+                    "INSERT INTO meta (key, value) VALUES (?, '1') "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (key,),
+                )
+            else:
+                conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+
+    def list_channels_needing_sweep(self) -> set[str]:
+        prefix = _CHANNEL_NEEDS_SWEEP_PREFIX
+        with self._lock:
+            self._ensure_open()
+            rows = self._conn.execute(
+                "SELECT key FROM meta WHERE substr(key, 1, ?) = ?",
+                (len(prefix), prefix),
+            ).fetchall()
+            return {str(row["key"])[len(prefix) :] for row in rows}
+
     def upsert_usual_sender(
         self, channel_id: str, sender_key: str, last_post_at: dt.datetime
     ) -> None:
@@ -702,6 +725,12 @@ class Store:
             cur_outbox = conn.execute(
                 "DELETE FROM outbox WHERE created_at <= ?",
                 (outbox_cutoff,),
+            )
+            sweep_prefix = _CHANNEL_NEEDS_SWEEP_PREFIX
+            conn.execute(
+                "DELETE FROM meta WHERE substr(key, 1, ?) = ? "
+                "AND substr(key, ?) NOT IN (SELECT channel_id FROM channels)",
+                (len(sweep_prefix), sweep_prefix, len(sweep_prefix) + 1),
             )
             return PurgeResult(
                 usual_senders=cur_senders.rowcount,
