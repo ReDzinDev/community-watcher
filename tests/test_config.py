@@ -87,6 +87,8 @@ heartbeat_url_env: HEARTBEAT_URL
 
 def test_valid_config_loads_typed_fields_and_strips_bom_and_newlines() -> None:
     cfg = load_config_from_text(_minimal_yaml(), env=_base_env())
+    assert cfg.modules.people_watch is False
+    assert cfg.servers[0].people == ()
 
     assert cfg.discord_token.get_secret_value() == SECRET_DISCORD_TOKEN.strip(" \t\r\n\ufeff")
     assert "SecretValue123456" not in repr(cfg)
@@ -128,6 +130,42 @@ def test_example_config_loads_with_dummy_env_vars() -> None:
     cfg = load_config(EXAMPLE_CONFIG, env=_base_env())
     assert len(cfg.servers) >= 1
     assert len(cfg.alerts) == 4
+    assert cfg.modules.people_watch is True
+
+
+def test_yaml_people_watch_and_people_ids_validate_duplicates_and_limit() -> None:
+    base = _minimal_yaml()
+    text = base.replace(
+        "  channel_watch: true\n",
+        "  channel_watch: true\n  people_watch: true\n",
+    ).replace(
+        '    bots: [wick-premium, dyno, "123456789012345678"]\n',
+        '    bots: [wick-premium, dyno, "123456789012345678"]\n'
+        '    people: ["777777777777777771", "777777777777777771", "777777777777777772"]\n',
+    )
+    cfg = load_config_from_text(text, env=_base_env())
+    assert cfg.modules.people_watch is True
+    assert cfg.servers[0].people == ("777777777777777771", "777777777777777772")
+
+    # Omitted people_watch stays off in YAML and omitted people defaults to empty.
+    default_cfg = load_config_from_text(_minimal_yaml(), env=_base_env())
+    assert default_cfg.modules.people_watch is False
+    assert default_cfg.servers[0].people == ()
+
+    bad_people = base.replace(
+        '    bots: [wick-premium, dyno, "123456789012345678"]\n',
+        '    bots: [wick-premium, dyno, "123456789012345678"]\n    people: ["not-an-id"]\n',
+    )
+    with pytest.raises(ConfigError, match=r"servers\[0\]\.people"):
+        load_config_from_text(bad_people, env=_base_env())
+
+    too_many = "[" + ", ".join(f'"{700000000000000000 + i}"' for i in range(26)) + "]"
+    over_limit = base.replace(
+        '    bots: [wick-premium, dyno, "123456789012345678"]\n',
+        f'    bots: [wick-premium, dyno, "123456789012345678"]\n    people: {too_many}\n',
+    )
+    with pytest.raises(ConfigError, match="at most 25"):
+        load_config_from_text(over_limit, env=_base_env())
 
 
 def test_refuses_unknown_preset_key() -> None:

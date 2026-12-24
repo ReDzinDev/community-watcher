@@ -112,6 +112,7 @@ _DEFAULT_ALL_MODULES = ModulesConfig(
     bot_watch=BotWatchModuleConfig(enabled=True, offline=True),
     bot_added=True,
     channel_watch=True,
+    people_watch=True,
 )
 
 
@@ -381,6 +382,7 @@ def render_discovered_config(
             {
                 "id": guild.guild_id,
                 "bots": bot_refs,
+                "people": [],
                 "channels": {
                     "auto": True,
                     "member_role": None,
@@ -467,6 +469,7 @@ def render_discovered_config(
             "bot_watch": {"offline": True, "offline_after": "10m"},
             "bot_added": True,
             "channel_watch": True,
+            "people_watch": True,
         },
     }
     if custom_bots:
@@ -758,7 +761,7 @@ async def _cmd_check(
                 "in the Discord Developer Portal."
             )
 
-        needs_audit = config.modules.bot_watch.enabled or config.modules.bot_added
+        needs_audit = config.modules.needs_audit_log
         needs_channels = config.modules.channel_watch
         for g in report.guilds:
             if not g.present:

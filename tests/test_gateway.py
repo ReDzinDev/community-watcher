@@ -66,6 +66,8 @@ from community_watcher.gateway import (
     convert_discord_message,
     convert_member_details,
     map_discord_fatal_error,
+    required_intent_names,
+    required_permission_names,
     required_permissions_int,
     utc_to_snowflake,
 )
@@ -97,6 +99,7 @@ def _make_config(
     offline: bool = True,
     bot_added: bool = True,
     channel_watch: bool = True,
+    people_watch: bool = False,
     bots: tuple[WatchedBotConfig, ...] = (
         WatchedBotConfig(
             user_id=WICK_ID,
@@ -105,6 +108,7 @@ def _make_config(
             status_page="https://wickbot.com/status",
         ),
     ),
+    people: tuple[str, ...] = (),
 ) -> AppConfig:
     return AppConfig(
         discord_token_env="DISCORD_TOKEN",
@@ -117,12 +121,14 @@ def _make_config(
             ),
             bot_added=bot_added,
             channel_watch=channel_watch,
+            people_watch=people_watch,
         ),
         servers=(
             ServerConfig(
                 id=SERVER_ID,
                 bots=bots,
                 channels=ChannelWatchConfig(auto=True),
+                people=people,
             ),
         ),
         alerts=(
@@ -169,6 +175,7 @@ def test_intents_and_permissions_match_exact_spec_matrix() -> None:
         bot_watch=BotWatchModuleConfig(enabled=True, offline=True),
         bot_added=True,
         channel_watch=True,
+        people_watch=True,
     )
     intents = build_intents(all_on)
     # Exact 4 intents: Guilds, Guild Moderation, Guild Presences, Guild Messages
@@ -217,6 +224,22 @@ def test_intents_and_permissions_match_exact_spec_matrix() -> None:
     assert build_intents(only_ch).presences is False
     assert build_intents(only_ch).guild_messages is True
     assert required_permissions_int(only_ch) == 1024 + 65536
+
+    # people_watch alone needs Guild Moderation + View Audit Log, no Presences/Messages.
+    only_people = ModulesConfig(
+        bot_watch=BotWatchModuleConfig(enabled=False, offline=False),
+        people_watch=True,
+    )
+    people_intents = build_intents(only_people)
+    assert people_intents.guilds is True
+    assert people_intents.moderation is True
+    assert people_intents.presences is False
+    assert people_intents.guild_messages is False
+    assert people_intents.members is False
+    assert people_intents.message_content is False
+    assert required_permissions_int(only_people) == 128
+    assert required_intent_names(only_people) == ("Guilds", "Guild Moderation")
+    assert required_permission_names(only_people) == ("View Audit Log",)
 
 
 def test_reconnect_empty_gateway_lookup_confirms_over_rest_no_false_removed(tmp_path: Path) -> None:
@@ -1919,6 +1942,7 @@ def test_setup_slash_commands_enforce_server_owner_and_hot_reload_without_leakin
                 "bot-add",
                 "bot-remove",
                 "bot-detect",
+                "people",
                 "channels",
                 "alerts",
                 "test-alerts",

@@ -60,6 +60,62 @@ class IncidentKind(Enum):
     BOT_REMOVED = "bot_removed"
     BOT_OFFLINE = "bot_offline"
     CHANNEL_UNWATCHABLE = "channel_unwatchable"
+    PERSON_REMOVED = "person_removed"
+    PERSON_LEFT = "person_left"
+
+
+PERSON_LEFT_DETAIL = "left"
+PERSON_LEFT_UNAVAILABLE_DETAIL = "left|audit_unavailable"
+
+
+@dataclass(frozen=True, slots=True)
+class PersonRemovalDetail:
+    """Decoded detail of a kick/ban incident (keeps the audit entry ID it came from)."""
+
+    action: str
+    entry_id: str
+    actor_id: str | None
+    occurred_utc: str
+    catchup: bool
+
+
+def encode_person_removal_detail(
+    *,
+    action: str,
+    entry_id: str,
+    actor_id: str | None,
+    occurred_at: dt.datetime,
+    catchup: bool,
+) -> str:
+    """Encode a person-removal incident detail without names or secrets."""
+    if occurred_at.tzinfo is None:
+        occurred_at = occurred_at.replace(tzinfo=dt.UTC)
+    occurred = occurred_at.astimezone(dt.UTC).strftime("%Y-%m-%d %H:%M")
+    mode = "catchup" if catchup else "live"
+    return f"{action}|{entry_id}|{actor_id or ''}|{occurred}|{mode}"
+
+
+def decode_person_removal_detail(detail: str) -> PersonRemovalDetail | None:
+    parts = detail.split("|")
+    if len(parts) != 5:
+        return None
+    action, entry_id, actor_id, occurred, mode = parts
+    if action not in {"kick", "ban"} or not entry_id:
+        return None
+    return PersonRemovalDetail(
+        action=action,
+        entry_id=entry_id,
+        actor_id=actor_id or None,
+        occurred_utc=occurred,
+        catchup=mode == "catchup",
+    )
+
+
+def _entry_id_is_newer(incoming: str, existing: str) -> bool:
+    try:
+        return int(incoming) > int(existing)
+    except ValueError:
+        return incoming > existing
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +181,9 @@ class ServerPollObservation:
     bots_offline: tuple[str, ...] = ()
     bots_removed: tuple[str, ...] = ()
     bot_removal_details: tuple[tuple[str, str], ...] = ()
+    people_online: tuple[str, ...] = ()
+    people_removed: tuple[tuple[str, str | None], ...] = ()
+    people_left: tuple[tuple[str, str | None], ...] = ()
     channels_ok: tuple[str, ...] = ()
     channels_unwatchable: tuple[str, ...] = ()
     channel_errors: tuple[tuple[str, str], ...] = ()
@@ -139,14 +198,23 @@ class PollObservation:
 
 def severity_for_kind(kind: IncidentKind) -> Severity:
     """Return the fixed spec severity for an incident kind."""
-    if kind in {IncidentKind.WATCHER_REMOVED, IncidentKind.BOT_REMOVED}:
+    if kind in {
+        IncidentKind.WATCHER_REMOVED,
+        IncidentKind.BOT_REMOVED,
+        IncidentKind.PERSON_REMOVED,
+    }:
         return Severity.HIGH
     return Severity.MEDIUM
 
 
 def timing_for_kind(kind: IncidentKind, *, offline_after_seconds: int) -> TimingPolicy:
     """Return timing windows for `kind` per spec sections 2 and 3."""
-    if kind in {IncidentKind.WATCHER_REMOVED, IncidentKind.BOT_REMOVED}:
+    if kind in {
+        IncidentKind.WATCHER_REMOVED,
+        IncidentKind.BOT_REMOVED,
+        IncidentKind.PERSON_REMOVED,
+        IncidentKind.PERSON_LEFT,
+    }:
         return TimingPolicy(open_after=0.0, forget_after=0.0, clear_grace=0.0)
     if kind is IncidentKind.LOST_AUDIT_LOG:
         return TimingPolicy(open_after=0.0, forget_after=FORGET_WINDOW_SECONDS, clear_grace=0.0)
@@ -393,10 +461,14 @@ class IncidentTracker:
             return []
         loaded: list[IncidentRecord] = []
         for row in self._store.list_incidents():
-            kind = IncidentKind(row.kind)
+            try:
+                kind = IncidentKind(row.kind)
+                state = IncidentState(row.state)
+                severity = Severity(row.severity)
+            except ValueError:
+                self._store.delete_incident(row.incident_key)
+                continue
             key = IncidentKey(kind=kind, server_id=row.server_id, target_id=row.target_id)
-            state = IncidentState(row.state)
-            severity = Severity(row.severity)
             payload = _decode_payload(row.payload_json)
 
             opened_elapsed = max(0.0, (utc_now - row.opened_at).total_seconds())
@@ -632,6 +704,79 @@ class IncidentTracker:
 
         return self._run_atomic(_work)
 
+    def _newer_person_removal_detail(self, existing_detail: str, incoming_detail: str) -> bool:
+        incoming = decode_person_removal_detail(incoming_detail)
+        if incoming is None:
+            return False
+        existing = decode_person_removal_detail(existing_detail)
+        if existing is None:
+            return True
+        return _entry_id_is_newer(incoming.entry_id, existing.entry_id)
+
+    def _replace_with_person_removed(
+        self,
+        *,
+        server_id: str,
+        person_id: str,
+        detail: str,
+        now: float,
+        utc_now: dt.datetime,
+        immediate_posts: dict[tuple[IncidentKind, bool], list[IncidentRecord]],
+    ) -> bool:
+        removed_key = IncidentKey(IncidentKind.PERSON_REMOVED, server_id, person_id)
+        left_key = IncidentKey(IncidentKind.PERSON_LEFT, server_id, person_id)
+        existing = self._active.get(removed_key)
+        if existing is not None:
+            if not self._newer_person_removal_detail(existing.detail, detail):
+                return False
+            self._drop_incident(removed_key)
+        else:
+            resolved_bucket = self._resolved_hold.get(IncidentKind.PERSON_REMOVED)
+            held = None if resolved_bucket is None else resolved_bucket.items.get(removed_key)
+            if held is not None and not self._newer_person_removal_detail(held.detail, detail):
+                return False
+        left_rec = self._active.get(left_key)
+        if left_rec is not None:
+            self._drop_incident(left_key)
+        self._apply_event(
+            removed_key,
+            IncidentEvent.OBSERVED,
+            now=now,
+            utc_now=utc_now,
+            detail=detail,
+            immediate_posts=immediate_posts,
+        )
+        return True
+
+    def record_live_person_removed(
+        self,
+        *,
+        server_id: str,
+        person_id: str,
+        detail: str,
+        now: float,
+        utc_now: dt.datetime,
+        on_posts: Callable[[list[IncidentPost]], None] | None = None,
+    ) -> list[IncidentPost]:
+        """Handle a live or catch-up kick/ban audit entry for a watched person."""
+
+        def _work() -> list[IncidentPost]:
+            immediate: dict[tuple[IncidentKind, bool], list[IncidentRecord]] = {}
+            self._replace_with_person_removed(
+                server_id=server_id,
+                person_id=person_id,
+                detail=detail,
+                now=now,
+                utc_now=utc_now,
+                immediate_posts=immediate,
+            )
+            posts = self._build_posts(immediate)
+            if on_posts is not None:
+                on_posts(posts)
+            return posts
+
+        return self._run_atomic(_work)
+
     def record_live_watcher_removed(
         self,
         *,
@@ -828,6 +973,63 @@ class IncidentTracker:
                 )
                 self._apply_event(
                     IncidentKey(IncidentKind.BOT_OFFLINE, sid, bot_id),
+                    IncidentEvent.ABSENT,
+                    now=now,
+                    utc_now=utc_now,
+                    detail=None,
+                    immediate_posts=immediate,
+                )
+
+            removed_people = dict(srv.people_removed)
+            left_people = {
+                person_id: detail
+                for person_id, detail in srv.people_left
+                if person_id not in removed_people
+            }
+            online_people = set(srv.people_online) - set(removed_people) - set(left_people)
+
+            for person_id in sorted(removed_people):
+                detail = removed_people[person_id]
+                if detail is None:
+                    # Preserve the existing incident; the poll did not find a newer entry.
+                    continue
+                self._replace_with_person_removed(
+                    server_id=sid,
+                    person_id=person_id,
+                    detail=detail,
+                    now=now,
+                    utc_now=utc_now,
+                    immediate_posts=immediate,
+                )
+            for person_id in sorted(left_people):
+                removed_key = IncidentKey(IncidentKind.PERSON_REMOVED, sid, person_id)
+                if removed_key in self._active:
+                    continue
+                left_key = IncidentKey(IncidentKind.PERSON_LEFT, sid, person_id)
+                existing_left = self._active.get(left_key)
+                if existing_left is not None and existing_left.posted:
+                    # Preserve the already posted incident and its detail.
+                    continue
+                detail = left_people[person_id] or PERSON_LEFT_DETAIL
+                self._apply_event(
+                    left_key,
+                    IncidentEvent.OBSERVED,
+                    now=now,
+                    utc_now=utc_now,
+                    detail=detail,
+                    immediate_posts=immediate,
+                )
+            for person_id in sorted(online_people):
+                self._apply_event(
+                    IncidentKey(IncidentKind.PERSON_REMOVED, sid, person_id),
+                    IncidentEvent.ABSENT,
+                    now=now,
+                    utc_now=utc_now,
+                    detail=None,
+                    immediate_posts=immediate,
+                )
+                self._apply_event(
+                    IncidentKey(IncidentKind.PERSON_LEFT, sid, person_id),
                     IncidentEvent.ABSENT,
                     now=now,
                     utc_now=utc_now,
