@@ -232,6 +232,10 @@ class DiscordBackend(Protocol):
 
     def get_guild(self, server_id: str) -> GuildSnapshot | None: ...
 
+    def guild_name(self, server_id: str) -> str | None: ...
+
+    def channel_name(self, server_id: str, channel_id: str) -> str | None: ...
+
     async def fetch_self_member(self, server_id: str) -> SelfMemberSnapshot: ...
 
     async def query_members_with_presences(
@@ -894,19 +898,15 @@ class WatcherRuntime:
         return None
 
     def _server_label(self, server_id: str) -> str:
-        guild = self._backend.get_guild(server_id)
-        if guild is not None and guild.name:
-            self._guild_names[server_id] = guild.name
-            return guild.name
+        name = self._backend.guild_name(server_id)
+        if name:
+            self._guild_names[server_id] = name
+            return name
         return self._guild_names.get(server_id, server_id)
 
     def _channel_label(self, server_id: str, channel_id: str) -> str:
-        guild = self._backend.get_guild(server_id)
-        if guild is not None:
-            for ch in guild.channels:
-                if ch.channel_id == channel_id:
-                    return ch.name
-        return channel_id
+        name = self._backend.channel_name(server_id, channel_id)
+        return channel_id if name is None else name
 
     async def _safe_fetch_member(
         self, server_id: str, user_id: str, *, timeout_seconds: float | None = None
@@ -4134,6 +4134,16 @@ class DiscordPyClient(discord.Client):
             role_permissions=role_perms,
             channels=_convert_channel_snapshots(str(guild.id), guild.channels),
         )
+
+    def guild_name(self, server_id: str) -> str | None:
+        """Name only: get_guild() converts every role and channel overwrite of the server."""
+        guild = super().get_guild(int(server_id))
+        return None if guild is None else guild.name
+
+    def channel_name(self, server_id: str, channel_id: str) -> str | None:
+        guild = super().get_guild(int(server_id))
+        channel = None if guild is None else guild.get_channel(int(channel_id))
+        return None if channel is None else channel.name
 
     async def shared_guild_ids_for_user(self, user_id: str) -> set[str]:
         """Return cached guild IDs where `user_id` is a member (checks unwatched guilds first)."""
