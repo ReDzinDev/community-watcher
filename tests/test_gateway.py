@@ -99,7 +99,6 @@ def _make_config(
     offline: bool = True,
     bot_added: bool = True,
     channel_watch: bool = True,
-    people_watch: bool = False,
     bots: tuple[WatchedBotConfig, ...] = (
         WatchedBotConfig(
             user_id=WICK_ID,
@@ -108,7 +107,6 @@ def _make_config(
             status_page="https://wickbot.com/status",
         ),
     ),
-    people: tuple[str, ...] = (),
 ) -> AppConfig:
     return AppConfig(
         discord_token_env="DISCORD_TOKEN",
@@ -121,14 +119,12 @@ def _make_config(
             ),
             bot_added=bot_added,
             channel_watch=channel_watch,
-            people_watch=people_watch,
         ),
         servers=(
             ServerConfig(
                 id=SERVER_ID,
                 bots=bots,
                 channels=ChannelWatchConfig(auto=True),
-                people=people,
             ),
         ),
         alerts=(
@@ -1804,8 +1800,6 @@ def test_hot_reload_runtime_and_delivery_updates_config_and_prunes_removed_incid
                 assert active_targets == {WICK_ID, beemo_id}
 
                 # Hot-reload: remove Beemo, lower offline_after to 240s, add Discord DM dest!
-                from community_watcher.config import DiscordDmAlertConfig
-
                 owner_id = "222222222222222222"
                 cfg_updated = AppConfig(
                     discord_token_env="DISCORD_TOKEN",
@@ -3358,7 +3352,6 @@ def test_setup_audit_alert_enqueued_before_hot_reload_and_bypasses_min_severity(
 def test_setup_status_view_and_autocomplete_enforce_live_owner_and_trust(
     tmp_path: Path,
 ) -> None:
-    import community_watcher.gateway as gw_mod
     from community_watcher.setup_state import SetupController
 
     class _Resp:
@@ -3375,7 +3368,7 @@ def test_setup_status_view_and_autocomplete_enforce_live_owner_and_trust(
             client = DiscordPyClient(config=cfg, setup_controller=ctrl)
             client.operator_ids = frozenset({OPERATOR_ID})
             try:
-                view_cls = cast(Any, gw_mod)._SetupStatusView
+                view_cls = cast(Any, gateway)._SetupStatusView
                 view = view_cls(client, guild_id=int(SERVER_ID))
                 stranger_id = 555555555555555555
 
@@ -4647,7 +4640,6 @@ def test_gateway_state_change_during_prefetch_aborts_stale_poll(tmp_path: Path) 
             )
             client = DiscordPyClient(config=cfg)
             client.runtime = rt
-            rt_box["rt"] = rt
             rt_box["client"] = client
             try:
                 tracker = cast(Any, rt)._tracker
@@ -6699,21 +6691,17 @@ def test_setup_modules_database_failure_at_each_step_rolls_back(
             )
             try:
                 if failure == "first_write":
-                    original = store.set_setup_global
 
                     def _fail_first(_payload: str) -> None:
                         raise RuntimeError("db down")
 
                     monkeypatch.setattr(store, "set_setup_global", _fail_first)
-                    _ = original
                 elif failure == "second_write":
-                    original_guild = store.set_guild_setup
 
                     def _fail_second(_sid: str, _payload: str) -> None:
                         raise RuntimeError("db down")
 
                     monkeypatch.setattr(store, "set_guild_setup", _fail_second)
-                    _ = original_guild
 
                 grp = cast(Any, client.tree.get_command("setup"))
                 inter = _Inter()

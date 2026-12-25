@@ -1013,45 +1013,10 @@ heartbeat_url_env: HEARTBEAT_URL
                 def is_connected(self) -> bool:
                     return False
 
-                def get_guild(self, server_id: str) -> GuildSnapshot | None:
-                    if server_id != WATCHED_SERVER:
-                        return None
-                    return GuildSnapshot(
-                        guild_id=WATCHED_SERVER,
-                        name="Example Server",
-                        available=True,
-                        everyone_role_id=WATCHED_SERVER,
-                        role_permissions={WATCHED_SERVER: 0, "555555555555555555": 128},
-                        channels=(),
-                    )
-
-                async def fetch_self_member(self, _server_id: str) -> SelfMemberSnapshot:
-                    return SelfMemberSnapshot(
-                        user_id=self.watcher_user_id,
-                        role_ids=(WATCHED_SERVER, "555555555555555555"),
-                    )
-
-                async def fetch_member(self, _server_id: str, user_id: str) -> MemberLookupOutcome:
-                    return MemberLookupOutcome(
-                        status=MemberLookupStatus.FOUND,
-                        member=MemberDetails(
-                            user_id=user_id,
-                            username="Wick",
-                            display_name="Wick",
-                            is_bot=True,
-                            role_ids=(WATCHED_SERVER,),
-                            role_names=(),
-                            joined_at=None,
-                        ),
-                    )
-
                 async def start(self, _token: str) -> None:
                     raise cli.SimulatedFatalDiscordError("privileged_intent_refused")
 
                 async def close(self) -> None:
-                    return None
-
-                async def send_dm(self, _u: str, _c: str, _a: dict[str, list[str]]) -> None:
                     return None
 
             def _make_senders(cfg: AppConfig) -> dict[str, Any]:

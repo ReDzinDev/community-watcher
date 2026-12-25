@@ -283,35 +283,6 @@ def test_person_kick_and_ban_live_are_high_with_mention_and_actor(tmp_path: Path
                 )
                 assert ACTOR_ID in backend.user_name_calls
 
-        # Catch-up kick marks the alert as found on catch-up.
-        clock = _FakeClock()
-        backend = FakeDiscordBackend(watcher_user_id=WATCHER_ID)
-        backend.guilds[SERVER_ID] = _make_guild(present=())
-        backend.user_names[PERSON_ID] = "CatchupPerson"
-        backend.user_names[ACTOR_ID] = "CatchupActor"
-        emitted = []
-        with Store(tmp_path / "catchup.db") as store:
-            rt = _runtime(
-                config=_make_config(),
-                store=store,
-                backend=backend,
-                emitted=emitted,
-                clock=clock,
-            )
-            await rt.handle_audit_log_entry(
-                SERVER_ID,
-                AuditEntry(
-                    entry_id="500000000000000101",
-                    action="kick",
-                    target_id=PERSON_ID,
-                    actor_id=ACTOR_ID,
-                    created_at=clock.utc,
-                ),
-                catchup=True,
-            )
-            assert len(emitted) == 1
-            assert "Found on catch-up; happened " in " ".join(emitted[0].lines)
-
     asyncio.run(_run())
 
 
@@ -2024,8 +1995,7 @@ def test_review_catchup_kick_and_role_alerts_say_when_it_happened_utc(
             )
             assert len(emitted) == 1
             kick_text = " ".join((emitted[0].title, *emitted[0].lines))
-            assert "Found on catch-up" in kick_text
-            assert "2026-12-22 09:15 UTC" in kick_text
+            assert "Found on catch-up; happened 2026-12-22 09:15 UTC" in kick_text
 
             role_time = dt.datetime(2026, 12, 22, 10, 30, tzinfo=UTC)
             await rt.handle_audit_log_entry(
