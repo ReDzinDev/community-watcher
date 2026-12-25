@@ -6193,6 +6193,159 @@ def test_catchup_inside_poll_does_not_drop_another_bot_removal_found_same_poll(
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("change", ["none", "restart", "channel", "role", "own_roles"])
+def test_message_left_unread_during_a_poll_is_checked_once_by_a_later_sweep(
+    tmp_path: Path, change: str
+) -> None:
+    """A poll sweeps channel after channel, and all go live when it ends. A message posted in
+    an already swept channel meanwhile was skipped if a later one moved the watermark first.
+    The same happened when a permission change kept the message from reaching the watcher.
+    """
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        swept, other = "500000000000000001", "500000000000000002"
+        usual_uid = "333333333333333333"
+
+        def _message(message_id: str, channel_id: str, author_id: str) -> ChannelMessage:
+            return _channel_message(
+                message_id, channel_id=channel_id, created_at=clock.utc, author_id=author_id
+            )
+
+        unread = _message("101", swept, "444444444444444444")
+        later = _message("102", swept, usual_uid)
+        backend = FakeDiscordBackend(watcher_user_id=WATCHER_ID)
+        guild = _make_guild(include_wick=False)
+        guild.channels = [_announcement(swept), _announcement(other)]
+        backend.guilds[SERVER_ID] = guild
+        cfg = _make_config(bot_watch=False, offline=False, bot_added=False, channel_watch=True)
+        client = DiscordPyClient(config=cfg)
+        emitted: list[Alert] = []
+        reads: list[str] = []
+
+        with Store(tmp_path / "unread.db") as store:
+            for channel_id in (swept, other):
+                store.upsert_channel(channel_id, SERVER_ID, "100", first_watched_at=clock.utc)
+                store.upsert_usual_sender(channel_id, f"user:{usual_uid}", clock.utc)
+
+            def _runtime() -> WatcherRuntime:
+                return WatcherRuntime(
+                    config=cfg,
+                    store=store,
+                    backend=backend,
+                    enqueue_alert=emitted.append,
+                    mono_clock=lambda: clock.mono,
+                    utc_clock=lambda: clock.utc,
+                    settle_delay_seconds=0.0,
+                )
+
+            async def _post_after_the_sweep(channel_id: str) -> None:
+                reads.append(channel_id)
+                if channel_id != other or swept in guild.channel_history:
+                    return
+                guild.channel_history[swept] = [unread]
+                discord_guild = SimpleNamespace(id=int(SERVER_ID))
+                before, after = (
+                    cast(
+                        Any,
+                        SimpleNamespace(
+                            id=int(swept),
+                            guild=discord_guild,
+                            overwrites=value,
+                            permissions=value,
+                            roles=value,
+                        ),
+                    )
+                    for value in (1, 2)
+                )
+                if change == "channel":
+                    await client.on_guild_channel_update(before, after)
+                elif change == "role":
+                    await client.on_guild_role_update(before, after)
+                elif change == "own_roles":
+                    await client.on_member_update(before, after)
+                else:
+                    await rt.handle_live_message(unread)
+
+            guild.on_channel_read = _post_after_the_sweep
+            rt = client.runtime = _runtime()
+            try:
+                await rt.run_poll()
+                if change == "restart":
+                    rt = client.runtime = _runtime()
+                guild.channel_history[swept].append(later)
+                await rt.handle_live_message(later)
+                assert emitted == []
+                assert cast(Any, store.get_channel(swept)).watermark == "100"
+
+                await rt.run_poll()
+                assert [a.links[0].url.rsplit("/", 1)[-1] for a in emitted] == ["101"]
+                assert cast(Any, store.get_channel(swept)).watermark == "102"
+
+                # Nothing is read or alerted twice, and live messages alert at once again.
+                reads.clear()
+                await rt.run_poll()
+                assert reads == [swept, other]
+                assert len(emitted) == 1
+                await rt.handle_live_message(_message("103", swept, "555555555555555555"))
+                assert len(emitted) == 2
+            finally:
+                await client.close()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("cause", ["new_client", "role_deleted"])
+def test_message_the_watcher_was_never_sent_is_checked_before_later_live_ones(
+    tmp_path: Path, cause: str
+) -> None:
+    """Between two polls. A client that crashes doesn't always report a disconnect."""
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        ch_id = "500000000000000001"
+        backend = FakeDiscordBackend(watcher_user_id=WATCHER_ID)
+        guild = _make_guild(include_wick=False)
+        guild.channels = [_announcement(ch_id)]
+        backend.guilds[SERVER_ID] = guild
+        cfg = _make_config(bot_watch=False, offline=False, bot_added=False, channel_watch=True)
+        client = DiscordPyClient(config=cfg)
+        emitted: list[Alert] = []
+        with Store(tmp_path / "gap.db") as store:
+            store.upsert_channel(ch_id, SERVER_ID, "100", first_watched_at=clock.utc)
+            rt = client.runtime = WatcherRuntime(
+                config=cfg,
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            try:
+                await rt.run_poll()
+                if cause == "new_client":
+                    rt.set_backend(backend)
+                else:
+                    role = SimpleNamespace(guild=SimpleNamespace(id=int(SERVER_ID)))
+                    await client.on_guild_role_delete(cast(Any, role))
+                missed, later = (
+                    _channel_message(
+                        message_id, channel_id=ch_id, created_at=clock.utc, author_id=author_id
+                    )
+                    for message_id, author_id in (("101", "444"), ("102", "555"))
+                )
+                guild.channel_history[ch_id] = [missed, later]
+                await rt.handle_live_message(later)
+                assert emitted == []
+                await rt.run_poll()
+                assert [a.links[0].url.rsplit("/", 1)[-1] for a in emitted] == ["101", "102"]
+            finally:
+                await client.close()
+
+    asyncio.run(_run())
+
+
 def test_sweep_cap_does_not_lose_attacker_message_after_live_message(tmp_path: Path) -> None:
     async def _run() -> None:
         clock = _FakeClock()

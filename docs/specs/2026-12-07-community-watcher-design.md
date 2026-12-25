@@ -119,6 +119,7 @@ The watermark is stored in SQLite and moves in the same transaction as the sende
 - **After that, including after every restart,** reads resume from the stored watermark, and everything after it is checked. Posts made while the watcher was down are checked, not learned.
 - **Sweep each poll:** every readable channel is read after its watermark, and anything found is checked. This catches gateway events lost during disconnects, so live events only make alerts faster.
 - **One at a time:** each channel has a lock, and every path takes it: the first read, the sweep and live messages. A live message that arrives during a read waits, then is skipped if it's at or below the watermark.
+- **No live check over a gap:** live messages move the watermark only if every earlier message was read. After a message the watcher left unread (its channel wasn't ready for the live check yet), a permission change or a new Discord client, the channel's live messages wait for the next sweep.
 - **Retention:** a usual sender stays usual until 183 days after their last post in that channel. After that, their next post alerts again. This matches "usual = posted here in the last 6 months" and limits how long user IDs are kept.
 
 ### Live check

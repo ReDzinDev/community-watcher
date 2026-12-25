@@ -24,6 +24,7 @@ from community_watcher.core.channels import (
     ChannelMessage,
     ChannelSnapshot,
     ChannelWatcher,
+    FindingsCommit,
     MessageKind,
     PermissionOverwrite,
     SenderKind,
@@ -809,6 +810,40 @@ def test_prepare_alerts_awaited_even_with_empty_preview_in_all_handles(tmp_path:
 
             assert called == [(), (), ()]
             assert committed == [("300",), ("200",), ("201",)]
+
+    asyncio.run(_run())
+
+
+def test_live_message_whose_channel_is_unwatched_meanwhile_is_checked_once_it_is_back(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        now = dt.datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
+        with Store(tmp_path / "watcher.db") as store:
+            watcher = ChannelWatcher(store=store, watcher_user_id=WATCHER_ID)
+            ch = ChannelSnapshot("12", "111", "ann", ChannelKind.ANNOUNCEMENT, ())
+            store.upsert_channel("12", "111", "100", first_watched_at=now)
+            first = _msg(101, created_at=now, author_id="55", channel_id="12")
+            later = _msg(102, created_at=now, author_id="66", channel_id="12")
+
+            async def _unwatched_during_lookup(_findings: object) -> FindingsCommit:
+                watcher.reconcile_watched_channels("111", set(), now=now)
+                return lambda _found: None
+
+            async def _fetch(after_id: str) -> list[ChannelMessage]:
+                assert after_id == "100"
+                return [first, later]
+
+            assert (
+                await watcher.handle_live_message(
+                    first, now=now, prepare_alerts=_unwatched_during_lookup
+                )
+                == ()
+            )
+            watcher.reconcile_watched_channels("111", {"12"}, now=now)
+            assert await watcher.handle_live_message(later, now=now) == ()
+            found = await watcher.handle_sweep(ch, _fetch, now=now)
+            assert [f.message.message_id for f in found] == ["101", "102"]
 
     asyncio.run(_run())
 
