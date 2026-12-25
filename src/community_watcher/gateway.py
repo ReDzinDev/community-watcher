@@ -517,6 +517,9 @@ class WatcherRuntime:
         )
         # Only currently readable watched channels accept live MESSAGE_CREATE events.
         self._readable_channel_ids: dict[str, set[str]] = {}
+        # Per server, channels cleared since its poll began (None: all). That poll may have
+        # swept them before the change, so it must not make them readable again.
+        self._cleared_since_poll: dict[str, set[str | None]] = {}
         self._guild_names: dict[str, str] = {}
         self._audit_locks: dict[str, asyncio.Lock] = {}
         self._seen_audit_ids: dict[str, None] = {}
@@ -668,6 +671,9 @@ class WatcherRuntime:
         if server_id is None:
             self._readable_channel_ids.clear()
             return
+        cleared = self._cleared_since_poll.get(server_id)
+        if cleared is not None:
+            cleared.add(channel_id)
         if channel_id is None:
             self._readable_channel_ids.pop(server_id, None)
             return
@@ -2157,15 +2163,15 @@ class WatcherRuntime:
         await self.run_audit_catchup(server_id)
 
     async def handle_live_message(self, msg: ChannelMessage) -> None:
-        """Handle a live guild message only if channel_watch is enabled and channel is readable."""
+        """Check a live guild message, or leave it to the next sweep if its channel isn't ready."""
         if not self._config.modules.channel_watch:
-            return
-        readable_ids = self._readable_channel_ids.get(msg.server_id)
-        if not readable_ids or msg.channel_id not in readable_ids:
             return
         try:
             await self._channel_watcher.handle_live_message(
-                msg, now=self._utc_clock(), prepare_alerts=self._prepare_unusual_sender_alerts
+                msg,
+                now=self._utc_clock(),
+                readable=msg.channel_id in self._readable_channel_ids.get(msg.server_id, ()),
+                prepare_alerts=self._prepare_unusual_sender_alerts,
             )
         except BaseException:
             self.trigger_poll()
@@ -2181,6 +2187,7 @@ class WatcherRuntime:
     ) -> ServerPollObservation | None:
         if not self._config_is_current(generation):
             return None
+        self._cleared_since_poll[srv.id] = set()
         wr_gen_start = self._live_watcher_removed_gen.get(srv.id, 0)
         removal_intent_start = self._live_removal_intents.get(srv.id, 0)
         person_intent_start = self._live_person_removal_intents.get(srv.id, 0)
@@ -2490,8 +2497,9 @@ class WatcherRuntime:
                 readable_now.add(ch.channel_id)
                 channels_ok.append(ch.channel_id)
 
-            if self._gateway_epoch == gateway_epoch:
-                self._readable_channel_ids[srv.id] = readable_now
+            cleared = self._cleared_since_poll[srv.id]
+            if self._gateway_epoch == gateway_epoch and None not in cleared:
+                self._readable_channel_ids[srv.id] = readable_now.difference(cleared)
             else:
                 self._readable_channel_ids.pop(srv.id, None)
 
@@ -4453,6 +4461,17 @@ class DiscordPyClient(discord.Client):
     ) -> None:
         if self.runtime is not None and before.overwrites != after.overwrites:
             self.runtime.clear_readable_channels(str(after.guild.id), channel_id=str(after.id))
+
+    # Discord sends no messages for a channel the watcher can't view, so after a permission
+    # change live messages wait for a sweep: some may have been posted unseen.
+    async def on_guild_role_update(self, before: discord.Role, after: discord.Role) -> None:
+        if self.runtime is not None and before.permissions != after.permissions:
+            self.runtime.clear_readable_channels(str(after.guild.id))
+
+    async def on_member_update(self, before: discord.Member, after: discord.Member) -> None:
+        # Without the Server Members intent, Discord sends this only for the watcher itself.
+        if self.runtime is not None and before.roles != after.roles:
+            self.runtime.clear_readable_channels(str(after.guild.id))
 
     async def on_resumed(self) -> None:
         self._gateway_connected = True

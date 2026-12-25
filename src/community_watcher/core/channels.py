@@ -733,13 +733,26 @@ class ChannelWatcher:
         msg: ChannelMessage,
         *,
         now: dt.datetime,
+        readable: bool = True,
         prepare_alerts: PrepareFindings | None = None,
     ) -> tuple[UnusualSenderFinding, ...]:
-        """Locked async entry point for live gateway message events."""
+        """Locked async entry point for live gateway message events.
+
+        A message left unread (`readable` False, or the channel not watched right now) makes
+        later live messages wait for a sweep: they would move the watermark past it.
+        """
         channel_id = msg.channel_id
         try:
             async with self.lock_for(channel_id):
                 if channel_id in self._needs_sweep:
+                    return ()
+                row = self._store.get_channel(channel_id)
+                if row is None:
+                    return ()  # The first read is still to come and will include it.
+                if not readable or row.unwatched_since is not None:
+                    # In memory only: after a restart every channel is swept before live messages.
+                    if int(msg.message_id) > int(row.watermark):
+                        self._needs_sweep.add(channel_id)
                     return ()
                 commit: FindingsCommit | None = None
                 if prepare_alerts is not None:

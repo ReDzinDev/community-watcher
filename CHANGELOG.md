@@ -21,6 +21,7 @@ All notable changes to this project will be documented in this file.
 - `/setup test-alerts` (command and status button) sends at most one batch of samples every 60 seconds.
 
 ### Fixed
+- A message posted while its channel was not yet ready for the live check, for example during the first poll after a reconnect, is now always checked by the next sweep. A later message could move the watermark past it. The same now holds after a permission change on a channel, a role or the watcher's own roles.
 - CI portability fixes: `requirements.lock` now pins the Python 3.13+ conditional `audioop-lts` dependency required by `discord.py` 2.7.1 so `--require-hashes` installs work on Python 3.13; the `Dockerfile` no longer pulls the unpinned `# syntax=docker/dockerfile:1` frontend image; and the release gate workflow no longer caches pip dependencies (satisfying zizmor's cache-poisoning audit).
 - A `/setup` hot reload that disables a server or module while a poll is in flight now discards the stale poll instead of emitting `WATCHER_REMOVED`/channel alerts or leaving non-expiring `channels`/`usual_senders` rows; stale audit catch-up runs also abort cleanly and stale live handlers do not alert for removed servers or bots.
 - `/setup` write commands (`modules`, `bot-add`, `bot-remove`, `channels`, `alerts`) defer their ephemeral acknowledgement before awaiting hot reload/old delivery worker shutdown, so Discord's 3-second deadline is not breached.
