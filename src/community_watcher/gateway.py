@@ -232,6 +232,10 @@ class DiscordBackend(Protocol):
 
     def get_guild(self, server_id: str) -> GuildSnapshot | None: ...
 
+    def guild_name(self, server_id: str) -> str | None: ...
+
+    def channel_name(self, server_id: str, channel_id: str) -> str | None: ...
+
     async def fetch_self_member(self, server_id: str) -> SelfMemberSnapshot: ...
 
     async def query_members_with_presences(
@@ -894,19 +898,15 @@ class WatcherRuntime:
         return None
 
     def _server_label(self, server_id: str) -> str:
-        guild = self._backend.get_guild(server_id)
-        if guild is not None and guild.name:
-            self._guild_names[server_id] = guild.name
-            return guild.name
+        name = self._backend.guild_name(server_id)
+        if name:
+            self._guild_names[server_id] = name
+            return name
         return self._guild_names.get(server_id, server_id)
 
     def _channel_label(self, server_id: str, channel_id: str) -> str:
-        guild = self._backend.get_guild(server_id)
-        if guild is not None:
-            for ch in guild.channels:
-                if ch.channel_id == channel_id:
-                    return ch.name
-        return channel_id
+        name = self._backend.channel_name(server_id, channel_id)
+        return channel_id if name is None else name
 
     async def _safe_fetch_member(
         self, server_id: str, user_id: str, *, timeout_seconds: float | None = None
@@ -1716,6 +1716,46 @@ class WatcherRuntime:
             self._persist_audit_cursor_if_newer(server_id, eid, utc_now)
         self._flush_deferred_audit_cursor(server_id)
 
+    def _is_routine_audit_entry(self, srv: ServerConfig, entry: AuditEntry) -> bool:
+        """Whether handling `entry` could only move the cursor: it can neither alert nor wait."""
+        modules = self._config.modules
+        if (
+            entry.action in _REMOVAL_ACTIONS
+            and modules.bot_watch.enabled
+            and _match_watched_bot_for_audit(entry, srv.bots) is not None
+        ):
+            return False
+        if (
+            entry.action in {"kick", "ban", "member_role_update"}
+            and modules.people_watch
+            and entry.target_id in srv.people
+        ):
+            return False
+        return entry.action != "bot_add" or not modules.bot_added
+
+    def _pass_routine_audit_entries(self, server_id: str, entries: Sequence[AuditEntry]) -> None:
+        """Handle consecutive routine catch-up entries (oldest first) with one cursor save."""
+        passed: list[int] = []
+        for entry in entries:
+            if self._mark_audit_seen(entry.entry_id):
+                passed.append(int(entry.entry_id))
+                self._forget_failed_audit_id(server_id, passed[-1])
+        if not passed:
+            return
+        utc_now = self._utc_clock()
+        unfinished = self._min_unfinished_audit_id(server_id)
+        try:
+            if unfinished is not None and passed[0] < unfinished < passed[-1]:
+                # The cursor may go no further than the last entry before the unfinished one.
+                before = max(eid for eid in passed if eid < unfinished)
+                self._advance_audit_cursor(server_id, str(before), utc_now, from_catchup=True)
+            self._advance_audit_cursor(server_id, str(passed[-1]), utc_now, from_catchup=True)
+        except Exception:
+            # Not saved: the retry must not take them for handled and leave the cursor behind.
+            for eid in passed:
+                self._seen_audit_ids.pop(str(eid), None)
+            raise
+
     async def handle_audit_log_entry(
         self,
         server_id: str,
@@ -1951,9 +1991,8 @@ class WatcherRuntime:
 
         async with self._audit_lock_for(server_id):
             generation = self._config_generation
-            if not self._config_is_current(generation) or not (
-                self._config.modules.needs_audit_log
-            ):
+            # The server may have left the config while this run waited for the lock.
+            if server_id not in self._servers_by_id or not self._config.modules.needs_audit_log:
                 return
             self._catchup_active.add(server_id)
             catchup_ok = False
@@ -2000,6 +2039,7 @@ class WatcherRuntime:
 
                     ordered = sorted(entries, key=lambda e: int(e.entry_id))
                     cursor_int = int(cursor) if cursor is not None else -1
+                    routine: list[AuditEntry] = []
                     for entry in ordered:
                         if int(entry.entry_id) <= cursor_int:
                             continue
@@ -2008,6 +2048,12 @@ class WatcherRuntime:
                                 self._catchup_pending.add(server_id)
                             return
                         retrying.discard(int(entry.entry_id))
+                        if self._is_routine_audit_entry(self._servers_by_id[server_id], entry):
+                            routine.append(entry)
+                            continue
+                        # Saved before anything below can wait, so nothing sees a stale cursor.
+                        self._pass_routine_audit_entries(server_id, routine)
+                        routine.clear()
                         try:
                             await self.handle_audit_log_entry(server_id, entry, catchup=True)
                         except Exception:
@@ -2017,6 +2063,7 @@ class WatcherRuntime:
                             if server_id in self._servers_by_id:
                                 self._catchup_pending.add(server_id)
                             return
+                    self._pass_routine_audit_entries(server_id, routine)
                     if (
                         len(entries) < AUDIT_CATCHUP_LIMIT
                         or int(ordered[-1].entry_id) <= cursor_int
@@ -4087,6 +4134,16 @@ class DiscordPyClient(discord.Client):
             role_permissions=role_perms,
             channels=_convert_channel_snapshots(str(guild.id), guild.channels),
         )
+
+    def guild_name(self, server_id: str) -> str | None:
+        """Name only: get_guild() converts every role and channel overwrite of the server."""
+        guild = super().get_guild(int(server_id))
+        return None if guild is None else guild.name
+
+    def channel_name(self, server_id: str, channel_id: str) -> str | None:
+        guild = super().get_guild(int(server_id))
+        channel = None if guild is None else guild.get_channel(int(channel_id))
+        return None if channel is None else channel.name
 
     async def shared_guild_ids_for_user(self, user_id: str) -> set[str]:
         """Return cached guild IDs where `user_id` is a member (checks unwatched guilds first)."""

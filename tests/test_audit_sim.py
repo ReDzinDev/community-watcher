@@ -8,9 +8,11 @@ survive (see `test_live_event_saves_the_cursor_past_an_entry_never_seen`).
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import os
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -18,6 +20,8 @@ from hypothesis import settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, initialize, precondition, rule
 
+from community_watcher.gateway import AuditEntry
+from community_watcher.store import StoreError
 from tests.audit_sim import ENTRY_KINDS, SERVER_IDS, AuditWorld
 
 
@@ -202,6 +206,152 @@ def test_entry_written_during_the_first_catchup_does_not_become_the_cursor(
         world.restart()
         world.check_clean_restart()
         assert world.handled[written_meanwhile] == 1
+    finally:
+        world.close()
+
+
+def test_catchup_waiting_for_the_lock_skips_a_server_removed_meanwhile(tmp_path: Path) -> None:
+    """It read the removed server's log and saved a cursor again, so adding the server back
+    later caught up from there instead of from 10 minutes before.
+    """
+    world = AuditWorld(tmp_path / "sim.db")
+    try:
+        (server,) = world.server_ids
+        world.start()
+        world.hold("audit", 1)
+        world.reconnect(resume=False)  # this catch-up holds the lock
+        world.reconnect(resume=False)  # this one waits for it
+        assert world.rt is not None
+        world.rt.update_config(replace(world.config, servers=()))
+        world.release()
+        assert world.store.get_audit_cursor(server) is None
+    finally:
+        world.close()
+
+
+def test_catchup_saves_the_cursor_once_for_a_run_of_entries_that_alert_nobody(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A busy server's backlog is nearly all entries nobody is alerted about.
+
+    Each of them cost a SQLite transaction. An entry that alerts still has the cursor saved
+    right before and right after it, so a crash in between repeats at most that one alert.
+    """
+    world = AuditWorld(tmp_path / "sim.db")
+    try:
+        (server,) = world.server_ids
+        world.start()
+        world.reconnect(resume=False)
+        before = [world.add_entry(server, "other", live=False) for _ in range(200)]
+        added = world.add_entry(server, "bot_add", live=False)
+        after = [world.add_entry(server, "other", live=False) for _ in range(200)]
+        saves: list[str] = []
+        save = world.store.set_audit_cursor
+
+        def _count(server_id: str, last_entry_id: str, updated_at: dt.datetime) -> None:
+            saves.append(last_entry_id)
+            save(server_id, last_entry_id, updated_at)
+
+        monkeypatch.setattr(world.store, "set_audit_cursor", _count)
+        world.reconnect(resume=False)
+        assert saves == [before[-1], added, after[-1]]
+        assert world.handled[added] == 1
+        world.check_clean_restart()
+    finally:
+        world.close()
+
+
+def test_catchup_saves_the_cursor_on_the_retry_after_a_failed_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = AuditWorld(tmp_path / "sim.db")
+    try:
+        (server,) = world.server_ids
+        world.start()
+        world.reconnect(resume=False)
+        entries = [world.add_entry(server, "other", live=False) for _ in range(5)]
+        with monkeypatch.context() as broken:
+
+            def _fail(*_args: object) -> None:
+                raise StoreError("disk full")
+
+            broken.setattr(world.store, "set_audit_cursor", _fail)
+            world.reconnect(resume=False)
+        assert world.store.get_audit_cursor(server) != entries[-1]
+        world.poll()
+        assert world.store.get_audit_cursor(server) == entries[-1]
+    finally:
+        world.close()
+
+
+def test_catchup_passes_an_unwatched_integration_whose_live_lookup_failed(tmp_path: Path) -> None:
+    """The failed lookup holds the cursor. Catch-up then reads that the integration is not a
+    watched bot's, which must end the hold, or the cursor stops there for good.
+    """
+    world = AuditWorld(tmp_path / "sim.db")
+    try:
+        (server,) = world.server_ids
+        world.start()
+        world.reconnect(resume=False)
+        removed = world.add_entry(server, "other")
+        entry = world.entries[removed].entry
+        assert entry is not None
+        unwatched = "888888888888888888"
+        entry = replace(
+            entry,
+            action="integration_delete",
+            target_id="600000000000000000",
+            account_id=unwatched,
+            application_id=unwatched,
+        )
+        world.entries[removed].entry = entry
+        world.backend.guilds[server].audit_log[-1] = entry
+        world.fail_audit_reads(server, 1)
+        world.deliver(server)
+        cursor = world.store.get_audit_cursor(server)
+        assert cursor is None or int(cursor) < int(removed)
+
+        newest = world.add_entry(server, "other", live=False)
+        world.poll()
+        assert world.store.get_audit_cursor(server) == newest
+    finally:
+        world.close()
+
+
+def test_catchup_run_of_routine_entries_stops_the_cursor_before_one_still_in_flight(
+    tmp_path: Path,
+) -> None:
+    """A live removal still being read over REST may turn out to be a watched bot's."""
+    world = AuditWorld(tmp_path / "sim.db")
+    try:
+        (server,) = world.server_ids
+        world.start()
+        world.reconnect(resume=False)
+        older = world.add_entry(server, "other", live=False)
+        in_flight = world.add_entry(server, "other", live=False)
+        newest = world.add_entry(server, "other", live=False)
+        entry = world.entries[in_flight].entry
+        assert entry is not None
+
+        async def _run() -> None:
+            rt = world.rt
+            assert rt is not None
+            details_read = asyncio.Event()
+
+            async def _enrich(live: AuditEntry) -> AuditEntry:
+                await details_read.wait()
+                return live
+
+            live = replace(entry, action="integration_delete")
+            handling = asyncio.create_task(rt.handle_audit_log_entry(server, live, enrich=_enrich))
+            await asyncio.sleep(0)
+            await rt.run_audit_catchup(server)
+            assert world.store.get_audit_cursor(server) == older
+            details_read.set()
+            await handling
+            assert world.store.get_audit_cursor(server) == newest
+
+        world.loop.run_until_complete(_run())
     finally:
         world.close()
 
