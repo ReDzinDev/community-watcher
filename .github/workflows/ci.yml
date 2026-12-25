@@ -71,8 +71,6 @@ jobs:
       - name: Run unit, fake-gateway, and property tests (and 1,000 Hypothesis examples on 3.12)
         env:
           PYTHON_VERSION: ${{ matrix.python-version }}
-          # The tests' SQLite files go to memory instead of the runner's disk.
-          TMPDIR: /dev/shm
         run: |
           set -uo pipefail
           logs="$(mktemp -d)"
