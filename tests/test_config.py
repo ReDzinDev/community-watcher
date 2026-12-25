@@ -87,6 +87,7 @@ heartbeat_url_env: HEARTBEAT_URL
 
 def test_valid_config_loads_typed_fields_and_strips_bom_and_newlines() -> None:
     cfg = load_config_from_text(_minimal_yaml(), env=_base_env())
+    # Omitted people_watch stays off in YAML and omitted people defaults to empty.
     assert cfg.modules.people_watch is False
     assert cfg.servers[0].people == ()
 
@@ -146,11 +147,6 @@ def test_yaml_people_watch_and_people_ids_validate_duplicates_and_limit() -> Non
     cfg = load_config_from_text(text, env=_base_env())
     assert cfg.modules.people_watch is True
     assert cfg.servers[0].people == ("777777777777777771", "777777777777777772")
-
-    # Omitted people_watch stays off in YAML and omitted people defaults to empty.
-    default_cfg = load_config_from_text(_minimal_yaml(), env=_base_env())
-    assert default_cfg.modules.people_watch is False
-    assert default_cfg.servers[0].people == ()
 
     bad_people = base.replace(
         '    bots: [wick-premium, dyno, "123456789012345678"]\n',

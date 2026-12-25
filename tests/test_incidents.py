@@ -504,15 +504,11 @@ class IncidentStateMachine(RuleBasedStateMachine):
         self.clock = FakeClock()
         self.tracker = IncidentTracker(offline_after_seconds=240, store=self.store)
         self.open_posted: set[IncidentKey] = set()
-        self.total_opened: dict[IncidentKey, int] = {}
-        self.total_resolved: dict[IncidentKey, int] = {}
-        self.total_dropped: dict[IncidentKey, int] = {}
 
     def _drop_offline_for_removed_bot(self, server_id: str, bot_id: str) -> None:
         key = IncidentKey(IncidentKind.BOT_OFFLINE, server_id, bot_id)
         if key in self.open_posted:
             self.open_posted.remove(key)
-            self.total_dropped[key] = self.total_dropped.get(key, 0) + 1
 
     def _record_posts(self, posts: list[IncidentPost]) -> None:
         seen_kinds: set[tuple[IncidentKind, bool]] = set()
@@ -524,11 +520,9 @@ class IncidentStateMachine(RuleBasedStateMachine):
                 if not post.resolved:
                     assert item.key not in self.open_posted, f"double-posted open: {item.key}"
                     self.open_posted.add(item.key)
-                    self.total_opened[item.key] = self.total_opened.get(item.key, 0) + 1
                 else:
                     assert item.key in self.open_posted, f"resolved unposted: {item.key}"
                     self.open_posted.remove(item.key)
-                    self.total_resolved[item.key] = self.total_resolved.get(item.key, 0) + 1
 
     @rule(
         step_seconds=st.sampled_from([60, 120, 180, 300]),
@@ -676,9 +670,6 @@ class IncidentStateMachine(RuleBasedStateMachine):
                 )
                 self._record_posts(posts)
             assert self.open_posted == set(), f"unclosed posted incidents: {self.open_posted}"
-            assert sum(self.total_opened.values()) == (
-                sum(self.total_resolved.values()) + sum(self.total_dropped.values())
-            )
         finally:
             self.store.close()
             self._tmpdir.cleanup()

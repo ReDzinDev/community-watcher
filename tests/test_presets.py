@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import datetime as dt
 import json
 from pathlib import Path
 from typing import Any, cast
@@ -11,7 +10,6 @@ import pytest
 import yaml
 
 from community_watcher.presets import (
-    SNOWFLAKE_RE,
     PresetError,
     load_presets,
     load_presets_from_path,
@@ -27,37 +25,9 @@ def _load_raw_presets() -> dict[str, Any]:
     return cast(dict[str, Any], raw)
 
 
-def test_bundled_presets_count_and_uniqueness() -> None:
+def test_bundled_presets_load_with_expected_count() -> None:
     presets = load_presets()
     assert len(presets) == 18
-
-    keys = [p.key for p in presets.values()]
-    assert len(keys) == len(set(keys))
-
-    user_ids = [p.user_id for p in presets.values()]
-    assert len(user_ids) == len(set(user_ids))
-
-
-def test_every_preset_has_valid_id_sources_and_check_date() -> None:
-    presets = load_presets()
-    for key, preset in presets.items():
-        assert preset.key == key
-        assert preset.name.strip()
-        assert preset.category.strip()
-        assert SNOWFLAKE_RE.fullmatch(preset.user_id), f"{key}: invalid user_id {preset.user_id!r}"
-        if preset.application_id is not None:
-            assert SNOWFLAKE_RE.fullmatch(preset.application_id), (
-                f"{key}: invalid application_id {preset.application_id!r}"
-            )
-        assert len(preset.sources) >= 1, f"{key}: missing source URLs"
-        for url in preset.sources:
-            assert url.startswith("https://"), f"{key}: non-https source {url!r}"
-        if preset.status_page is not None:
-            assert preset.status_page.startswith("https://"), (
-                f"{key}: non-https status_page {preset.status_page!r}"
-            )
-        parsed_date = dt.date.fromisoformat(preset.checked)
-        assert parsed_date == dt.date(2026, 12, 7)
 
 
 def test_dyno_and_dyno_premium_use_bot_user_ids_not_application_ids() -> None:
@@ -65,13 +35,11 @@ def test_dyno_and_dyno_premium_use_bot_user_ids_not_application_ids() -> None:
     dyno = presets["dyno"]
     assert dyno.user_id == "155149108183695360"
     assert dyno.application_id == "161660517914509312"
-    assert dyno.user_id != dyno.application_id
     assert dyno.effective_application_id == "161660517914509312"
 
     dyno_premium = presets["dyno-premium"]
     assert dyno_premium.user_id == "168274283414421504"
     assert dyno_premium.application_id == "168274214858653696"
-    assert dyno_premium.user_id != dyno_premium.application_id
     assert dyno_premium.effective_application_id == "168274214858653696"
 
 

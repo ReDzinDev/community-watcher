@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as dt
 import logging
 import socket
@@ -337,7 +338,6 @@ def test_refusal_50007_partial_retry_and_recovery(tmp_path: Path, caplog: Any) -
     async def _run() -> None:
         slack_texts: list[str] = []
         wh_status = 403
-        wh_requests = 0
 
         async def handle_slack(request: web.Request) -> web.Response:
             body = await request.json()
@@ -345,8 +345,6 @@ def test_refusal_50007_partial_retry_and_recovery(tmp_path: Path, caplog: Any) -
             return web.Response(text="ok")
 
         async def handle_wh(request: web.Request) -> web.Response:
-            nonlocal wh_requests
-            wh_requests += 1
             return web.Response(status=wh_status, text="forbidden" if wh_status == 403 else "")
 
         app = web.Application()
@@ -647,6 +645,7 @@ def test_http_safety_redirect_refused_4xx_not_retried_1mb_cap_timeout_and_all_fa
     tmp_path: Path,
 ) -> None:
     async def _run() -> None:
+        release = asyncio.Event()
         redirect_target_hits = 0
         fourxx_hits = 0
 
@@ -667,7 +666,8 @@ def test_http_safety_redirect_refused_4xx_not_retried_1mb_cap_timeout_and_all_fa
             return web.Response(body=b"A" * (MAX_RESPONSE_BYTES + 200_000))
 
         async def handle_slow(request: web.Request) -> web.Response:
-            await asyncio.sleep(1.0)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(release.wait(), timeout=5.0)
             return web.Response(text="too slow")
 
         app = web.Application()
@@ -721,6 +721,7 @@ def test_http_safety_redirect_refused_4xx_not_retried_1mb_cap_timeout_and_all_fa
                 finally:
                     await mgr.stop()
         finally:
+            release.set()
             await runner.cleanup()
 
     asyncio.run(_run())
@@ -854,8 +855,6 @@ def test_worker_catches_unexpected_sender_exception_without_leaking_text(
             self.calls += 1
             if self.calls == 1:
                 raise RuntimeError("INTERNAL_SECRET_CRASH_PAYLOAD_777")
-            from community_watcher.delivery.base import Delivered
-
             return Delivered()
 
     async def _run() -> None:
@@ -913,8 +912,6 @@ def test_outbox_hot_reload_preserves_concurrent_enqueue_and_revokes_dm_recipient
                 old_calls += 1
                 in_send.set()
                 await release_send.wait()
-                from community_watcher.delivery.base import Delivered
-
                 return Delivered()
 
         class _RecordingSender:
@@ -924,8 +921,6 @@ def test_outbox_hot_reload_preserves_concurrent_enqueue_and_revokes_dm_recipient
 
             async def send(self, payload_json: str, *, session: aiohttp.ClientSession) -> Any:
                 new_payloads.append(payload_json)
-                from community_watcher.delivery.base import Delivered
-
                 return Delivered()
 
         cfg_v1 = SlackAlertConfig(
@@ -989,8 +984,6 @@ def test_outbox_hot_reload_preserves_concurrent_enqueue_and_revokes_dm_recipient
                 '{"content":"hi","users":["111111111111111111","222222222222222222"]}',
                 session=session,
             )
-            from community_watcher.delivery.base import Delivered
-
             assert isinstance(out, Delivered)
             assert delivered_to == ["111111111111111111"]
 
@@ -1012,8 +1005,6 @@ def test_outbox_worker_survives_sqlite_error_and_marks_destination_failing(
 
             async def send(self, payload_json: str, *, session: aiohttp.ClientSession) -> Any:
                 delivered.append(payload_json)
-                from community_watcher.delivery.base import Delivered
-
                 return Delivered()
 
         slack_cfg = SlackAlertConfig(
@@ -1063,8 +1054,6 @@ def test_hot_reload_disabled_destination_enqueues_notice_once(tmp_path: Path) ->
             startup_disabled_reason = None
 
             async def send(self, payload_json: str, *, session: aiohttp.ClientSession) -> Any:
-                from community_watcher.delivery.base import Delivered
-
                 delivered.append(payload_json)
                 return Delivered()
 
@@ -1180,8 +1169,6 @@ def test_old_worker_outcome_cannot_mark_replacement_destination_failing(tmp_path
             startup_disabled_reason = None
 
             async def send(self, payload_json: str, *, session: aiohttp.ClientSession) -> Any:
-                from community_watcher.delivery.base import Delivered
-
                 return Delivered()
 
         class _OtherSender:
@@ -1190,8 +1177,6 @@ def test_old_worker_outcome_cannot_mark_replacement_destination_failing(tmp_path
             startup_disabled_reason = None
 
             async def send(self, payload_json: str, *, session: aiohttp.ClientSession) -> Any:
-                from community_watcher.delivery.base import Delivered
-
                 other_payloads.append(payload_json)
                 return Delivered()
 
@@ -1282,6 +1267,7 @@ def test_sanitize_telegram_description_scrubs_control_chars_and_line_separators(
 
 def test_discord_webhook_and_telegram_senders_refuse_redirects_4xx_timeouts_and_429() -> None:
     async def _run() -> None:
+        release = asyncio.Event()
         redirected_hits = 0
 
         async def handle_redirect(request: web.Request) -> web.Response:
@@ -1296,8 +1282,9 @@ def test_discord_webhook_and_telegram_senders_refuse_redirects_4xx_timeouts_and_
             return web.Response(status=400, text="bad request")
 
         async def handle_slow(request: web.Request) -> web.Response:
-            await asyncio.sleep(1.0)
-            return web.Response(text="too slow")
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(release.wait(), timeout=5.0)
+            return web.json_response({"ok": True})
 
         async def handle_wh_429(request: web.Request) -> web.Response:
             return web.json_response({"retry_after": 7.0}, status=429)
@@ -1394,6 +1381,7 @@ def test_discord_webhook_and_telegram_senders_refuse_redirects_4xx_timeouts_and_
                 assert isinstance(tg_rl, RateLimited)
                 assert tg_rl.retry_after == 9.0
         finally:
+            release.set()
             await runner.cleanup()
 
     asyncio.run(_run())

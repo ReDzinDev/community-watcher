@@ -8,7 +8,6 @@ from typing import Any, cast
 
 from aiohttp import web
 from scripts.check_presets import (
-    PresetCheckResult,
     check_presets,
     render_drift_markdown,
     run_cli,
@@ -102,7 +101,6 @@ def test_check_presets_passes_when_rpc_and_invite_sources_match(tmp_path: Path) 
                 source_url_overrides={"https://vendor.example/invite": f"{base}/invite"},
                 check_sources=True,
             )
-            assert isinstance(result, PresetCheckResult)
             assert result.checked_count == 2
             assert result.drifts == ()
             assert result.ok is True
@@ -298,6 +296,4 @@ def test_check_presets_normalizes_parenthetical_display_names() -> None:
     assert names_match("Carl-bot", "carl-bot", "Carl-bot") is True
     assert names_match("Bleed", "bleed", "bleed") is True
     assert names_match("Wick", "TotallyDifferentBot", "OtherUser") is False
-    # Handle Any cleanly without unused import warnings.
-    sample: Any = names_match("Dyno Premium", "Dyno Premium", "Dyno")
-    assert sample is True
+    assert names_match("Dyno Premium", "Dyno Premium", "Dyno") is True

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as dt
 import logging
 import socket
@@ -68,11 +69,7 @@ def _unused_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _make_config(
-    *,
-    alerts: tuple[Any, ...],
-    heartbeat_url: SecretStr | None = None,
-) -> AppConfig:
+def _make_config(*, alerts: tuple[Any, ...]) -> AppConfig:
     return AppConfig(
         discord_token_env="DISCORD_TOKEN",
         discord_token=SecretStr("fake-token"),
@@ -89,7 +86,6 @@ def _make_config(
             ),
         ),
         alerts=alerts,
-        heartbeat_url=heartbeat_url,
     )
 
 
@@ -139,6 +135,7 @@ def test_heartbeat_pings_stops_when_all_failing_and_never_leaks_secret_across_er
     secret_tok = "SECRET_HEARTBEAT_UUID_999"
 
     async def _run() -> None:
+        release = asyncio.Event()
         pings = 0
         redirect_target_hits = 0
         mode = "ok"
@@ -154,7 +151,8 @@ def test_heartbeat_pings_stops_when_all_failing_and_never_leaks_secret_across_er
                 return web.Response(status=500, text="err")
             if mode == "302":
                 return web.Response(status=302, headers={"Location": "/redirected"})
-            await asyncio.sleep(1.0)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(release.wait(), timeout=5.0)
             return web.Response(status=200, text="late")
 
         async def handle_redirected(request: web.Request) -> web.Response:
@@ -219,6 +217,7 @@ def test_heartbeat_pings_stops_when_all_failing_and_never_leaks_secret_across_er
                 # Connection refused -> ClientConnectorError caught, logged without URL
                 assert await dead_pinger.ping(session) is False
         finally:
+            release.set()
             await runner.cleanup()
 
     with caplog.at_level(logging.DEBUG):
@@ -509,6 +508,7 @@ def test_fetch_discord_webhook_guild_id_validation_errors_and_secret_safety(capl
     secret_tok = "SECRET_WH_CHECK_TOKEN_888"
 
     async def _run() -> None:
+        release = asyncio.Event()
         mode = "ok"
         redirect_hits = 0
 
@@ -523,8 +523,9 @@ def test_fetch_discord_webhook_guild_id_validation_errors_and_secret_safety(capl
                 return web.Response(status=500, text="boom")
             if mode == "302":
                 return web.Response(status=302, headers={"Location": "/redir"})
-            await asyncio.sleep(1.0)
-            return web.Response(text="late")
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(release.wait(), timeout=5.0)
+            return web.json_response({"guild_id": WATCHED_SERVER})
 
         async def handle_redir(request: web.Request) -> web.Response:
             nonlocal redirect_hits
@@ -588,6 +589,7 @@ def test_fetch_discord_webhook_guild_id_validation_errors_and_secret_safety(capl
                     is None
                 )
         finally:
+            release.set()
             await runner.cleanup()
 
     with caplog.at_level(logging.DEBUG):
@@ -599,8 +601,6 @@ def test_fetch_discord_webhook_guild_id_validation_errors_and_secret_safety(capl
 
 
 def test_static_startup_warnings_cover_missing_destinations_and_half_telegram() -> None:
-    from community_watcher.health import collect_static_startup_warnings
-
     cfg = _make_config(alerts=())
     codes = {w.code for w in collect_static_startup_warnings(cfg)}
     assert "no_alert_destinations" in codes
