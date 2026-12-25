@@ -6295,6 +6295,57 @@ def test_message_left_unread_during_a_poll_is_checked_once_by_a_later_sweep(
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("cause", ["new_client", "role_deleted"])
+def test_message_the_watcher_was_never_sent_is_checked_before_later_live_ones(
+    tmp_path: Path, cause: str
+) -> None:
+    """Between two polls. A client that crashes doesn't always report a disconnect."""
+
+    async def _run() -> None:
+        clock = _FakeClock()
+        ch_id = "500000000000000001"
+        backend = FakeDiscordBackend(watcher_user_id=WATCHER_ID)
+        guild = _make_guild(include_wick=False)
+        guild.channels = [_announcement(ch_id)]
+        backend.guilds[SERVER_ID] = guild
+        cfg = _make_config(bot_watch=False, offline=False, bot_added=False, channel_watch=True)
+        client = DiscordPyClient(config=cfg)
+        emitted: list[Alert] = []
+        with Store(tmp_path / "gap.db") as store:
+            store.upsert_channel(ch_id, SERVER_ID, "100", first_watched_at=clock.utc)
+            rt = client.runtime = WatcherRuntime(
+                config=cfg,
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+                mono_clock=lambda: clock.mono,
+                utc_clock=lambda: clock.utc,
+                settle_delay_seconds=0.0,
+            )
+            try:
+                await rt.run_poll()
+                if cause == "new_client":
+                    rt.set_backend(backend)
+                else:
+                    role = SimpleNamespace(guild=SimpleNamespace(id=int(SERVER_ID)))
+                    await client.on_guild_role_delete(cast(Any, role))
+                missed, later = (
+                    _channel_message(
+                        message_id, channel_id=ch_id, created_at=clock.utc, author_id=author_id
+                    )
+                    for message_id, author_id in (("101", "444"), ("102", "555"))
+                )
+                guild.channel_history[ch_id] = [missed, later]
+                await rt.handle_live_message(later)
+                assert emitted == []
+                await rt.run_poll()
+                assert [a.links[0].url.rsplit("/", 1)[-1] for a in emitted] == ["101", "102"]
+            finally:
+                await client.close()
+
+    asyncio.run(_run())
+
+
 def test_sweep_cap_does_not_lose_attacker_message_after_live_message(tmp_path: Path) -> None:
     async def _run() -> None:
         clock = _FakeClock()

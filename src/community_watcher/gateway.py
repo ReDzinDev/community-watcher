@@ -567,6 +567,7 @@ class WatcherRuntime:
         """Swap the underlying Discord backend (e.g. after a fresh client retry)."""
         self._backend = backend
         self._gateway_epoch += 1
+        self.clear_readable_channels()  # Messages may have been missed since the old client.
 
     def note_gateway_state_change(self) -> None:
         """Invalidate in-flight poll observations after a gateway availability/backend change."""
@@ -4467,6 +4468,10 @@ class DiscordPyClient(discord.Client):
     async def on_guild_role_update(self, before: discord.Role, after: discord.Role) -> None:
         if self.runtime is not None and before.permissions != after.permissions:
             self.runtime.clear_readable_channels(str(after.guild.id))
+
+    async def on_guild_role_delete(self, role: discord.Role) -> None:
+        if self.runtime is not None:
+            self.runtime.clear_readable_channels(str(role.guild.id))
 
     async def on_member_update(self, before: discord.Member, after: discord.Member) -> None:
         # Without the Server Members intent, Discord sends this only for the watcher itself.
