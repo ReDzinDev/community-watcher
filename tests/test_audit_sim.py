@@ -284,6 +284,40 @@ def test_catchup_saves_the_cursor_on_the_retry_after_a_failed_save(
         world.close()
 
 
+def test_catchup_passes_an_unwatched_integration_whose_live_lookup_failed(tmp_path: Path) -> None:
+    """The failed lookup holds the cursor. Catch-up then reads that the integration is not a
+    watched bot's, which must end the hold, or the cursor stops there for good.
+    """
+    world = AuditWorld(tmp_path / "sim.db")
+    try:
+        (server,) = world.server_ids
+        world.start()
+        world.reconnect(resume=False)
+        removed = world.add_entry(server, "other")
+        entry = world.entries[removed].entry
+        assert entry is not None
+        unwatched = "888888888888888888"
+        entry = replace(
+            entry,
+            action="integration_delete",
+            target_id="600000000000000000",
+            account_id=unwatched,
+            application_id=unwatched,
+        )
+        world.entries[removed].entry = entry
+        world.backend.guilds[server].audit_log[-1] = entry
+        world.fail_audit_reads(server, 1)
+        world.deliver(server)
+        cursor = world.store.get_audit_cursor(server)
+        assert cursor is None or int(cursor) < int(removed)
+
+        newest = world.add_entry(server, "other", live=False)
+        world.poll()
+        assert world.store.get_audit_cursor(server) == newest
+    finally:
+        world.close()
+
+
 def test_catchup_run_of_routine_entries_stops_the_cursor_before_one_still_in_flight(
     tmp_path: Path,
 ) -> None:
