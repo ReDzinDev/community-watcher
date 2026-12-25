@@ -78,18 +78,22 @@ jobs:
           start() {
             local name="$1"
             shift
-            pytest -q "$@" >"$logs/$name" 2>&1 &
+            pytest -q --durations=5 "$@" >"$logs/$name" 2>&1 &
             pids[$name]=$!
           }
           start audit-sim tests/test_audit_sim.py
           start gateway tests/test_gateway.py tests/test_people_watch.py
-          start rest --ignore=tests/test_audit_sim.py --ignore=tests/test_gateway.py \
-            --ignore=tests/test_people_watch.py
+          rest=(--ignore=tests/test_audit_sim.py --ignore=tests/test_gateway.py
+            --ignore=tests/test_people_watch.py)
           if [ "$PYTHON_VERSION" = "3.12" ]; then
+            # The same tests as elsewhere, with 1,000 examples instead of 100.
             start property-1000-incidents --hypothesis-profile=ci tests/test_incidents.py
             start property-1000-other --hypothesis-profile=ci \
               tests/test_channels.py tests/test_alerts.py
+            rest+=(--ignore=tests/test_incidents.py --ignore=tests/test_channels.py
+              --ignore=tests/test_alerts.py)
           fi
+          start rest "${rest[@]}"
           failed=0
           for name in "${!pids[@]}"; do
             if ! wait "${pids[$name]}"; then

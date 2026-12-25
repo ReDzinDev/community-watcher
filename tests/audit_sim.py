@@ -22,8 +22,10 @@ import asyncio
 import datetime as dt
 import random
 import re
+from bisect import bisect_right
 from collections.abc import Coroutine
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -114,9 +116,34 @@ class _SimBackend(FakeDiscordBackend):
             raise SimFailure("audit log read failed")
         if not self._world.has_permission(server_id):
             raise SimFailure("403 missing View Audit Log")
-        return await super().fetch_audit_logs(
-            server_id, after_id=after_id, after_time=after_time, actions=actions, limit=limit
-        )
+        guild = self.guilds[server_id]
+        full = guild.audit_log
+        guild.audit_log = self._readable_part(full, after_id, after_time, actions, limit)
+        try:
+            return await super().fetch_audit_logs(
+                server_id, after_id=after_id, after_time=after_time, actions=actions, limit=limit
+            )
+        finally:
+            guild.audit_log = full
+
+    @staticmethod
+    def _readable_part(
+        full: list[AuditEntry],
+        after_id: str | None,
+        after_time: dt.datetime | None,
+        actions: Any,
+        limit: int,
+    ) -> list[AuditEntry]:
+        """The entries this read can return. A simulated log only grows, so it is in ID order;
+        the fake sorts and filters all of it on every read, up to thousands of entries.
+        """
+        if after_id is not None and actions is None:
+            start = bisect_right(full, int(after_id), key=lambda e: int(e.entry_id))
+            return full[start : start + limit]
+        if after_id is None and after_time is None and actions is not None and len(actions) == 1:
+            newest = (e for e in reversed(full) if e.action == actions[0])
+            return list(islice(newest, limit))
+        return full
 
     async def fetch_member(self, server_id: str, user_id: str) -> MemberLookupOutcome:
         if user_id != BOT_ID:
