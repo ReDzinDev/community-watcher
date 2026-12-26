@@ -11,7 +11,7 @@ import time
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Literal, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 from urllib.parse import urlparse
 
 import aiohttp
@@ -103,6 +103,15 @@ UNUSUAL_SENDER_NOTE = (
 
 _REMOVAL_ACTIONS = ("kick", "ban", "integration_delete")
 _FIRST_START_META_PREFIX = "audit_first_start:"
+_ENROLL_FAILED_META_PREFIX = "enroll_failed_since:"
+_UNKNOWN_GUILD = 10004  # Discord error code
+_WATCHED_AUDIT_ACTIONS: dict[discord.AuditLogAction, str] = {
+    discord.AuditLogAction.kick: "kick",
+    discord.AuditLogAction.ban: "ban",
+    discord.AuditLogAction.bot_add: "bot_add",
+    discord.AuditLogAction.integration_delete: "integration_delete",
+    discord.AuditLogAction.member_role_update: "member_role_update",
+}
 _SETUP_STRIP_CHARS = " \t\r\n\ufeff"
 
 
@@ -220,6 +229,8 @@ class AuditEntry:
     account_id: str | None = None
     roles_added: tuple[AuditRoleChange, ...] = ()
     roles_removed: tuple[AuditRoleChange, ...] = ()
+    # discord.py failed on its details: only the ID, action and time are known.
+    unreadable: bool = False
 
 
 class DiscordBackend(Protocol):
@@ -696,6 +707,15 @@ class WatcherRuntime:
                 if self._store.get_audit_cursor(sid) is None:
                     self._first_start_lookback(sid)
 
+    def note_enroll_failure(self, server_id: str) -> None:
+        """Keep when enrolling first failed: once enrolled, however, catch-up starts from then."""
+        key = _ENROLL_FAILED_META_PREFIX + server_id
+        if self._store.get_meta(key) is None:
+            self._store.set_meta(key, format_utc(self._utc_clock()))
+
+    def forget_enroll_failure(self, server_id: str) -> None:
+        self._store.delete_meta(_ENROLL_FAILED_META_PREFIX + server_id)
+
     def _first_start_lookback(self, server_id: str) -> dt.datetime:
         """Start of a server's first catch-up: 10 minutes before it was first marked pending.
 
@@ -707,8 +727,12 @@ class WatcherRuntime:
         saved = self._store.get_meta(key)
         if saved:
             return parse_utc(saved)
-        lookback_from = self._utc_clock() - AUDIT_FIRST_START_LOOKBACK
-        self._store.set_meta(key, format_utc(lookback_from))
+        failed_since = self._store.get_meta(_ENROLL_FAILED_META_PREFIX + server_id)
+        started = parse_utc(failed_since) if failed_since else self._utc_clock()
+        lookback_from = started - AUDIT_FIRST_START_LOOKBACK
+        with self._store.transaction():
+            self._store.set_meta(key, format_utc(lookback_from))
+            self.forget_enroll_failure(server_id)
         return lookback_from
 
     def catchup_failing(self) -> tuple[tuple[str, dt.datetime], ...]:
@@ -1723,8 +1747,21 @@ class WatcherRuntime:
             self._persist_audit_cursor_if_newer(server_id, eid, utc_now)
         self._flush_deferred_audit_cursor(server_id)
 
+    def _may_hide_an_alert(self, srv: ServerConfig, entry: AuditEntry) -> bool:
+        """Whether `entry` is unreadable and of a kind this server is alerted about."""
+        if not entry.unreadable:
+            return False
+        modules = self._config.modules
+        if entry.action == "bot_add":
+            return modules.bot_added
+        if entry.action in _REMOVAL_ACTIONS and modules.bot_watch.enabled and srv.bots:
+            return True
+        return entry.action != "integration_delete" and modules.people_watch and bool(srv.people)
+
     def _is_routine_audit_entry(self, srv: ServerConfig, entry: AuditEntry) -> bool:
         """Whether handling `entry` could only move the cursor: it can neither alert nor wait."""
+        if self._may_hide_an_alert(srv, entry):
+            return False
         modules = self._config.modules
         if (
             entry.action in _REMOVAL_ACTIONS
@@ -1812,6 +1849,9 @@ class WatcherRuntime:
                 self._seen_audit_ids.pop(entry.entry_id, None)
                 return
             srv = self._servers_by_id[server_id]
+            if self._may_hide_an_alert(srv, entry):
+                # Fail it like any other: catch-up reads it again, then alerts and moves on.
+                raise LookupError("audit-log entry details not readable")
             now = self._mono_clock()
             utc_now = self._utc_clock()
 
@@ -2740,19 +2780,81 @@ def convert_audit_entry(
     entry: discord.AuditLogEntry, *, include_other: bool = False
 ) -> AuditEntry | None:
     """Convert an AuditLogEntry to plain AuditEntry, preserving user_id & account dicts."""
-    action_map: dict[discord.AuditLogAction, str] = {
-        discord.AuditLogAction.kick: "kick",
-        discord.AuditLogAction.ban: "ban",
-        discord.AuditLogAction.bot_add: "bot_add",
-        discord.AuditLogAction.integration_delete: "integration_delete",
-        discord.AuditLogAction.member_role_update: "member_role_update",
-    }
-    action_name = action_map.get(entry.action)
+    action_name = _WATCHED_AUDIT_ACTIONS.get(entry.action)
     if action_name is None:
         if not include_other:
             return None
-        action_name = "other"
+        # Only its ID is used, to move the cursor. Its details stay unread: discord.py builds
+        # them on access and raises on some entries (an invite edit without all its fields).
+        return AuditEntry(
+            entry_id=str(entry.id),
+            action="other",
+            target_id="",
+            created_at=entry.created_at.astimezone(dt.UTC),
+        )
+    try:
+        return _convert_watched_audit_entry(entry, action_name)
+    except Exception as exc:
+        # Raising would fail the whole read, and with it every other entry on the page.
+        return _unreadable_audit_entry(entry.guild.id, entry.id, action_name, exc)
 
+
+def _unreadable_audit_entry(
+    server_id: int, entry_id: int, action_name: str, exc: Exception
+) -> AuditEntry:
+    logger.warning(
+        "audit_entry_unreadable server=%s entry=%s action=%s error=%s",
+        server_id,
+        entry_id,
+        action_name,
+        type(exc).__name__,
+    )
+    return AuditEntry(
+        entry_id=str(entry_id),
+        action=action_name,
+        target_id="",
+        created_at=discord.utils.snowflake_time(entry_id),
+        unreadable=True,
+    )
+
+
+def _convert_raw_audit_entry(
+    guild: discord.Guild, raw: Mapping[str, Any], *, include_other: bool
+) -> AuditEntry | None:
+    """Convert one entry as Discord sent it, for a page discord.py failed on as a whole."""
+    if raw["action_type"] is None:  # discord.py skips these too
+        return None
+    entry_id = int(raw["id"])
+    action = discord.enums.try_enum(discord.AuditLogAction, raw["action_type"])
+    action_name = _WATCHED_AUDIT_ACTIONS.get(action)
+    if action_name is None:
+        if not include_other:
+            return None
+        return AuditEntry(
+            entry_id=str(entry_id),
+            action="other",
+            target_id="",
+            created_at=discord.utils.snowflake_time(entry_id),
+        )
+    try:
+        if action_name == "integration_delete":
+            # Which bot it was is in the page's list of integrations, which isn't read here.
+            raise LookupError("integration details not read")
+        entry = discord.AuditLogEntry(
+            data=cast(Any, raw),
+            users={},
+            integrations={},
+            app_commands={},
+            automod_rules={},
+            webhooks={},
+            guild=guild,
+        )
+    except Exception as exc:
+        return _unreadable_audit_entry(guild.id, entry_id, action_name, exc)
+    return convert_audit_entry(entry)
+
+
+def _convert_watched_audit_entry(entry: discord.AuditLogEntry, action_name: str) -> AuditEntry:
     target = entry.target
     target_id = str(getattr(target, "id", "")) if target is not None else ""
     target_name = str(getattr(target, "name", "")) if target is not None else ""
@@ -2856,7 +2958,11 @@ async def _detect_guild_bots(
     guild: discord.Guild,
     watcher_uid: str,
 ) -> tuple[tuple[DiscoveredBot, ...], tuple[DiscoveredBot, ...]]:
-    """Detect preset and other bots in `guild` via role tags + REST (zero Members intent)."""
+    """Detect preset and other bots in `guild` via role tags + REST (zero Members intent).
+
+    Only Discord's "not found" means a bot isn't here. Any other error is raised: a list
+    without the bots that couldn't be checked would look complete.
+    """
     presets = load_presets()
     candidate_ids: set[str] = {p.user_id for p in presets.values()}
     for role in guild.roles:
@@ -2870,7 +2976,9 @@ async def _detect_guild_bots(
     for cid in sorted(candidate_ids):
         try:
             member = await guild.fetch_member(int(cid))
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        except discord.NotFound as exc:
+            if exc.code == _UNKNOWN_GUILD:  # the watcher itself was removed meanwhile
+                raise
             continue
         if not member.bot:
             continue
@@ -2886,6 +2994,23 @@ async def _detect_guild_bots(
     found_presets.sort(key=lambda b: b.preset_key or b.user_id)
     found_others.sort(key=lambda b: b.user_id)
     return tuple(found_presets), tuple(found_others)
+
+
+async def _detect_for_reply(
+    interaction: discord.Interaction, guild: discord.Guild, watcher_uid: str
+) -> tuple[tuple[DiscoveredBot, ...], tuple[DiscoveredBot, ...]] | None:
+    """Detect bots for a deferred `/setup` reply; on an error answer it and return None."""
+    try:
+        return await _detect_guild_bots(guild, watcher_uid)
+    except (discord.DiscordException, aiohttp.ClientError, TimeoutError, OSError) as exc:
+        logger.warning("bot_detect_failed server=%s error=%s", guild.id, type(exc).__name__)
+        await interaction.followup.send(
+            "Discord had an error while the bots in this server were being checked, so nothing "
+            "was changed. Try again in a few minutes.",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return None
 
 
 class _SetupStatusView(discord.ui.View):
@@ -2946,7 +3071,10 @@ class _SetupStatusView(discord.ui.View):
             )
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
-        preset_bots, _ = await _detect_guild_bots(guild, self._client.watcher_user_id)
+        detected = await _detect_for_reply(interaction, guild, self._client.watcher_user_id)
+        if detected is None:
+            return
+        preset_bots, _ = detected
         preset_keys = tuple(b.preset_key for b in preset_bots if b.preset_key is not None)
 
         def _mutate(controller: SetupController) -> tuple[AppConfig, str]:
@@ -3360,7 +3488,10 @@ class _SetupGroup(app_commands.Group):
             return
         guild, _ = ctx
         await interaction.response.defer(ephemeral=True, thinking=True)
-        preset_bots, other_bots = await _detect_guild_bots(guild, self._client.watcher_user_id)
+        detected = await _detect_for_reply(interaction, guild, self._client.watcher_user_id)
+        if detected is None:
+            return
+        preset_bots, other_bots = detected
         preset_keys = tuple(b.preset_key for b in preset_bots if b.preset_key is not None)
         extra_pairs = tuple((b.user_id, b.name) for b in other_bots) if include_other_bots else ()
 
@@ -3822,6 +3953,7 @@ class DiscordPyClient(discord.Client):
         self._operator_loaded_at: float | None = None
         self._operator_is_team = False
         self._operator_lookup_in_flight = False
+        self._enroll_retry_ids: set[int] = set()
         self._mono_clock: Callable[[], float] = time.monotonic
         self._last_test_alerts_at: float | None = None
 
@@ -3859,7 +3991,13 @@ class DiscordPyClient(discord.Client):
         )
 
     async def retry_operator_lookup(self) -> None:
-        """Retry a failed owner lookup once its backoff has passed, or refresh team membership."""
+        """After each poll: retry servers whose bot scan failed, then the owner lookup.
+
+        A failed lookup is retried once its backoff has passed; team membership is refreshed.
+        """
+        for guild in list(self.guilds):
+            if guild.id in self._enroll_retry_ids and not guild.unavailable:
+                await self._auto_enroll_guild(guild)
         if self.operator_ids:
             if self._operator_team_refresh_due():
                 await self._lookup_operators()
@@ -4087,7 +4225,10 @@ class DiscordPyClient(discord.Client):
         *,
         skip_server_ids: Collection[str] = (),
     ) -> list[tuple[str, str | None, tuple[str, ...]]]:
-        """Detect preset security bots in newly seen joined guilds for Zero-YAML auto-enroll."""
+        """Detect preset security bots in newly seen joined guilds for Zero-YAML auto-enroll.
+
+        A server whose scan fails is left out, and enrolled after a later poll instead.
+        """
         skip = set(skip_server_ids)
         results: list[tuple[str, str | None, tuple[str, ...]]] = []
         for guild in self.guilds:
@@ -4097,7 +4238,11 @@ class DiscordPyClient(discord.Client):
             owner_id = str(guild.owner_id) if guild.owner_id is not None else None
             if not self.is_trusted_guild(sid, owner_id):
                 continue
-            preset_bots, _ = await _detect_guild_bots(guild, self.watcher_user_id)
+            try:
+                preset_bots, _ = await _detect_guild_bots(guild, self.watcher_user_id)
+            except Exception as exc:
+                self._note_enroll_failure(guild.id, exc)
+                continue
             preset_keys = tuple(b.preset_key for b in preset_bots if b.preset_key is not None)
             results.append((sid, owner_id, preset_keys))
         return results
@@ -4273,46 +4418,71 @@ class DiscordPyClient(discord.Client):
 
         action_arg: discord.AuditLogAction = discord.utils.MISSING
         if actions is not None and len(actions) == 1:
-            reverse_map: Mapping[str, discord.AuditLogAction] = {
-                "kick": discord.AuditLogAction.kick,
-                "ban": discord.AuditLogAction.ban,
-                "bot_add": discord.AuditLogAction.bot_add,
-                "integration_delete": discord.AuditLogAction.integration_delete,
-                "member_role_update": discord.AuditLogAction.member_role_update,
-            }
+            reverse_map = {name: action for action, name in _WATCHED_AUDIT_ACTIONS.items()}
             found_action = reverse_map.get(actions[0])
             if found_action is not None:
                 action_arg = found_action
 
-        after_arg: discord.abc.Snowflake | dt.datetime = discord.utils.MISSING
+        after_arg: discord.abc.Snowflake = discord.utils.MISSING
         if after_id is not None:
             after_arg = discord.Object(id=int(after_id))
         elif after_time is not None:
-            after_arg = after_time
+            after_arg = discord.Object(id=discord.utils.time_snowflake(after_time, high=True))
 
         results: list[AuditEntry] = []
         action_filter = None if actions is None else set(actions)
         include_other = actions is None
         bounded = after_arg is not discord.utils.MISSING
-        async for raw_entry in guild.audit_logs(
-            # discord.py counts entries with no action type against `limit` but skips them,
-            # so after a bound read until `limit` are kept: a short list means the end.
-            limit=None if bounded else limit,
-            after=after_arg,
-            action=action_arg,
-            # Catch-up (an `after` bound) reads the oldest entries first, so a capped read
-            # never skips entries between the cursor and the ones returned.
-            oldest_first=bounded,
-        ):
-            converted = convert_audit_entry(raw_entry, include_other=include_other)
-            if converted is None:
-                continue
-            if action_filter is not None and converted.action not in action_filter:
-                continue
-            results.append(converted)
-            if len(results) >= limit:
-                break
-        return results
+
+        def _keep(converted: AuditEntry | None) -> bool:
+            """Add a wanted entry to the results; return whether they are full."""
+            if converted is not None and (
+                action_filter is None or converted.action in action_filter
+            ):
+                results.append(converted)
+            return len(results) >= limit
+
+        while True:
+            try:
+                async for raw_entry in guild.audit_logs(
+                    # discord.py counts entries with no action type against `limit` but skips
+                    # them, so after a bound read until `limit` are kept: a short list means
+                    # the end.
+                    limit=None if bounded else limit,
+                    after=after_arg,
+                    action=action_arg,
+                    # Catch-up (an `after` bound) reads the oldest entries first, so a capped
+                    # read never skips entries between the cursor and the ones returned.
+                    oldest_first=bounded,
+                ):
+                    if _keep(convert_audit_entry(raw_entry, include_other=include_other)):
+                        return results
+                    if bounded:
+                        after_arg = raw_entry
+                return results
+            except (discord.DiscordException, aiohttp.ClientError, TimeoutError, OSError):
+                raise
+            except Exception as exc:
+                # discord.py can't build one of the page's entries, or what comes with them.
+                # Read that page entry by entry, so the odd one doesn't take the rest with it.
+                logger.warning(
+                    "audit_page_unreadable server=%s error=%s", server_id, type(exc).__name__
+                )
+            page = await self.http.get_audit_logs(
+                guild.id,
+                limit=100,
+                after=after_arg.id if bounded else None,
+                action_type=None if action_arg is discord.utils.MISSING else action_arg.value,
+            )
+            if not bounded:
+                results.clear()  # a short read, done again from the newest entry
+            raw_page = page["audit_log_entries"]
+            for raw in raw_page:
+                if _keep(_convert_raw_audit_entry(guild, raw, include_other=include_other)):
+                    return results
+            if not bounded or not raw_page:
+                return results
+            after_arg = discord.Object(id=int(raw_page[-1]["id"]))
 
     async def fetch_channel_history_first_read(
         self,
@@ -4397,6 +4567,8 @@ class DiscordPyClient(discord.Client):
             self.runtime.trigger_poll()
 
     async def on_guild_join(self, guild: discord.Guild) -> None:
+        if self.runtime is not None:
+            self.runtime.forget_enroll_failure(str(guild.id))  # from an earlier stay
         await self._sync_setup_commands_for_guild(guild)
         await self._auto_enroll_guild(guild)
         sid = str(guild.id)
@@ -4420,6 +4592,7 @@ class DiscordPyClient(discord.Client):
                     operator_ids=self.operator_ids,
                     detected_presets=preset_keys,
                 )
+                self._enroll_retry_ids.discard(guild.id)
                 if enrolled:
                     logger.info(
                         "guild_auto_enrolled server=%s presets=%d", guild.id, len(preset_keys)
@@ -4431,11 +4604,19 @@ class DiscordPyClient(discord.Client):
                     if self.runtime is not None:
                         await self.runtime.run_audit_catchup(sid)
             except Exception as exc:
-                logger.warning(
-                    "guild_auto_enroll_failed server=%s error=%s",
-                    guild.id,
-                    type(exc).__name__,
-                )
+                self._note_enroll_failure(guild.id, exc)
+
+    def _note_enroll_failure(self, guild_id: int, exc: Exception) -> None:
+        """Have it tried again after each poll. Warn once per outage; the retries log at debug."""
+        log = logger.debug if guild_id in self._enroll_retry_ids else logger.warning
+        log(
+            "guild_auto_enroll_failed server=%s error=%s retry=next_poll",
+            guild_id,
+            type(exc).__name__,
+        )
+        self._enroll_retry_ids.add(guild_id)
+        if self.runtime is not None:
+            self.runtime.note_enroll_failure(str(guild_id))
 
     async def on_guild_update(self, before: discord.Guild, after: discord.Guild) -> None:
         if before.owner_id == after.owner_id or self._setup_controller is None:
@@ -4513,6 +4694,7 @@ class DiscordPyClient(discord.Client):
         self._synced_guild_ids.discard(guild.id)
         self.tree.clear_commands(guild=guild)
         if self.runtime is not None:
+            self.runtime.forget_enroll_failure(str(guild.id))
             await self.runtime.handle_guild_remove(str(guild.id), server_name=guild.name)
 
     async def on_audit_log_entry_create(self, entry: discord.AuditLogEntry) -> None:
@@ -4852,6 +5034,7 @@ async def inspect_for_discover(token: str) -> DiscoveryReport:
             try:
                 full_guild = await client.fetch_guild(partial_guild.id)
                 raw_channels = await full_guild.fetch_channels()
+                found_presets, found_others = await _detect_guild_bots(full_guild, watcher_uid)
             except discord.HTTPException as exc:
                 logger.warning(
                     "discover_guild_failed server=%s status=%d", partial_guild.id, exc.status
@@ -4859,8 +5042,6 @@ async def inspect_for_discover(token: str) -> DiscoveryReport:
                 continue
 
             guild_id = str(full_guild.id)
-            found_presets, found_others = await _detect_guild_bots(full_guild, watcher_uid)
-
             ch_snaps = _convert_channel_snapshots(guild_id, raw_channels)
             role_perms = {str(r.id): r.permissions.value for r in full_guild.roles}
             auto_res = compute_watched_channels(
