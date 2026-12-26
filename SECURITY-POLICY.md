@@ -18,7 +18,7 @@ This document records the security policy enforced by `community-watcher`, deriv
    - `community-watcher` never reads `message.content`, `message.embeds`, or `message.attachments`. Channel watch inspects only message metadata (message ID, timestamp, type, author/bot flags, `webhook_id`, `interaction_metadata.user`, and crosspost flag).
 
 4. **Bounded storage and retention.**
-   - SQLite (`/data/watcher.db`, WAL mode, single writer) stores only IDs, timestamps, alert text in the outbox, non-secret `/setup` preferences in `meta`, and operational cursors/incidents.
+   - SQLite (`/data/watcher.db`, WAL mode, single writer) stores only IDs, timestamps, alert text in the outbox, non-secret `/setup` preferences in `meta`, and operational cursors/incidents. `meta` also holds a short SHA-256 hash of each alert destination, to notice when one is renamed. It is made from the destination's type, the names of its environment variables, and its Telegram chat ID or Discord user IDs, never from the webhook URL or token.
    - Retention windows are enforced on every poll:
      - `usual_senders`: deleted 183 days after last post.
      - `channels`: deleted 30 days after a channel stops being watched.

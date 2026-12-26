@@ -159,6 +159,7 @@ class _DestinationState:
     ever_failed: bool = False
     busy: bool = False
     stopped: bool = False
+    disabled_reported: bool = False
     # What a send led to, kept here until it is saved. While the database can't be written, a
     # finished row isn't sent again and an unfinished one is still retried.
     finished: tuple[int, Delivered | DeliveredWithRefusal | Refused] | None = None
@@ -322,7 +323,6 @@ class DeliveryManager:
             desired: dict[str, AlertDestinationConfig] = {d.name: d for d in destinations}
 
             to_stop: list[_DestinationState] = []
-            to_start: list[_DestinationState] = []
 
             # Build and swap new/modified states BEFORE awaiting old worker shutdown so
             # concurrent enqueue() calls never see a gap where a modified destination is absent.
@@ -333,16 +333,12 @@ class DeliveryManager:
                 elif existing.config != desired[name]:
                     to_stop.append(existing)
                     dest = desired[name]
-                    replacement = self._new_state(dest, senders)
-                    self._states[dest.name] = replacement
-                    to_start.append(replacement)
+                    self._states[dest.name] = self._new_state(dest, senders)
 
             for dest in destinations:
                 if dest.name in self._states:
                     continue
-                added = self._new_state(dest, senders)
-                self._states[dest.name] = added
-                to_start.append(added)
+                self._states[dest.name] = self._new_state(dest, senders)
 
             self._try_follow_renames()
             for st in to_stop:
@@ -355,13 +351,16 @@ class DeliveryManager:
                 st.task = None
 
             if self._started:
-                for st in to_start:
-                    if not st.sender.is_enabled:
-                        self._mark_startup_disabled(st)
-                    else:
+                # Every one, not just those added above: an earlier reload may have failed after
+                # swapping some in. Workers first, since the notices can fail.
+                for name, st in self._states.items():
+                    if st.task is None and st.sender.is_enabled:
                         st.task = asyncio.create_task(
-                            self._worker_loop(st), name=f"delivery-{st.config.name}"
+                            self._worker_loop(st), name=f"delivery-{name}"
                         )
+                for st in self._states.values():
+                    if not st.sender.is_enabled and not st.disabled_reported:
+                        self._mark_startup_disabled(st)
             self._persist_failing_state()
             if self._started:
                 self._report_unowned_rows()
@@ -441,6 +440,7 @@ class DeliveryManager:
                 exclude_destination=name,
             )
         )
+        st.disabled_reported = True
 
     def _is_current_state(self, st: _DestinationState) -> bool:
         return self._states.get(st.config.name) is st
