@@ -355,13 +355,16 @@ class DeliveryManager:
                 st.task = None
 
             if self._started:
+                # All without a worker, not just `to_start`: an earlier reload may have failed
+                # after swapping some in. Workers first, since the notices below can fail.
+                for name, st in self._states.items():
+                    if st.task is None and st.sender.is_enabled:
+                        st.task = asyncio.create_task(
+                            self._worker_loop(st), name=f"delivery-{name}"
+                        )
                 for st in to_start:
                     if not st.sender.is_enabled:
                         self._mark_startup_disabled(st)
-                    else:
-                        st.task = asyncio.create_task(
-                            self._worker_loop(st), name=f"delivery-{st.config.name}"
-                        )
             self._persist_failing_state()
             if self._started:
                 self._report_unowned_rows()

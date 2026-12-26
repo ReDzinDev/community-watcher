@@ -104,6 +104,10 @@ UNUSUAL_SENDER_NOTE = (
 _REMOVAL_ACTIONS = ("kick", "ban", "integration_delete")
 _FIRST_START_META_PREFIX = "audit_first_start:"
 _ENROLL_FAILED_META_PREFIX = "enroll_failed_since:"
+SETUP_NOT_ACTIVE_YET = (
+    "Saved, but not active yet: the watcher hit an error while applying it. "
+    "It tries again after every check, about every 2 minutes."
+)
 _UNKNOWN_GUILD = 10004  # Discord error code
 _WATCHED_AUDIT_ACTIONS: dict[discord.AuditLogAction, str] = {
     discord.AuditLogAction.kick: "kick",
@@ -593,6 +597,10 @@ class WatcherRuntime:
 
         self._config = new_config
         self._servers_by_id = {s.id: s for s in new_config.servers}
+        if new_config.modules.needs_audit_log:
+            # Before anything below can fail: until their catch-up has run, live entries
+            # must not move the cursor past the ones it still has to read.
+            self._catchup_pending.update(self._servers_by_id.keys() - prev_servers.keys())
         self._tracker.set_offline_after_seconds(new_config.modules.bot_watch.offline_after_seconds)
         self._tracker.prune_unmonitored(self._is_incident_monitored)
 
@@ -712,6 +720,12 @@ class WatcherRuntime:
         key = _ENROLL_FAILED_META_PREFIX + server_id
         if self._store.get_meta(key) is None:
             self._store.set_meta(key, format_utc(self._utc_clock()))
+
+    def note_unapplied_servers(self, config: AppConfig) -> None:
+        """Do that for each server in `config`, which can't be applied, that isn't watched yet."""
+        for srv in config.servers:
+            if srv.id not in self._servers_by_id:
+                self.note_enroll_failure(srv.id)
 
     def forget_enroll_failure(self, server_id: str) -> None:
         self._store.delete_meta(_ENROLL_FAILED_META_PREFIX + server_id)
@@ -3991,12 +4005,13 @@ class DiscordPyClient(discord.Client):
         )
 
     async def retry_operator_lookup(self) -> None:
-        """After each poll: retry servers whose bot scan failed, then the owner lookup.
+        """After each poll: set up servers that aren't yet, then retry the owner lookup.
 
+        A server is left over when its bot scan failed or it was unavailable at startup.
         A failed lookup is retried once its backoff has passed; team membership is refreshed.
         """
         for guild in list(self.guilds):
-            if guild.id in self._enroll_retry_ids and not guild.unavailable:
+            if not guild.unavailable:
                 await self._auto_enroll_guild(guild)
         if self.operator_ids:
             if self._operator_team_refresh_due():
@@ -4165,6 +4180,8 @@ class DiscordPyClient(discord.Client):
         A failed mutation or audit write rolls back the transaction before anything is
         reloaded. If the running hot reload fails after commit, restore the saved state,
         remove the audit alert written for it, and restore the previous running config.
+        If the saved state can't be restored either, the change stands: say so, and leave
+        applying it to the retry after the next poll.
         """
         controller = self._setup_controller
         if controller is None:
@@ -4183,14 +4200,24 @@ class DiscordPyClient(discord.Client):
                 self._config = new_config
                 if self._on_config_updated is not None:
                     await self._on_config_updated(new_config)
-            except BaseException:
-                self._config = old_config
-                with contextlib.suppress(Exception):
+            except BaseException as exc:
+                try:
                     controller.rollback_state(
                         saved_snapshot,
                         outbox_after=outbox_before,
                         outbox_through=outbox_through,
                     )
+                except Exception as rollback_exc:
+                    logger.warning(
+                        "setup_apply_failed server=%s error=%s rollback_error=%s retry=next_poll",
+                        guild.id,
+                        type(exc).__name__,
+                        type(rollback_exc).__name__,
+                    )
+                    if isinstance(exc, Exception):
+                        return f"{SETUP_NOT_ACTIVE_YET}\n{summary}"
+                    raise exc from None
+                self._config = old_config
                 if self._on_config_updated is not None:
                     with contextlib.suppress(Exception):
                         await self._on_config_updated(old_config)
@@ -4689,6 +4716,9 @@ class DiscordPyClient(discord.Client):
         _note_gateway_state_change(self.runtime)
         if self.runtime is not None:
             await self.runtime.handle_guild_available(str(guild.id))
+        if self._gateway_connected:  # while connecting, on_ready does this for every server
+            await self._sync_setup_commands_for_guild(guild)
+            await self._auto_enroll_guild(guild)
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         self._synced_guild_ids.discard(guild.id)
