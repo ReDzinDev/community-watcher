@@ -1248,10 +1248,13 @@ async def _cmd_run(
             applied_config = new_cfg
 
         async def _apply_saved_config(controller: SetupController) -> None:
-            """After each poll: apply saved settings that couldn't be applied when saved."""
+            """After each poll: apply saved settings that differ from the ones in use."""
             nonlocal apply_retry_failing, apply_failure_told
             saved: AppConfig | None = None
+            turn_off_untrusted = getattr(client, "turn_off_untrusted_servers", None)
             try:
+                if turn_off_untrusted is not None:
+                    turn_off_untrusted()  # first, so that none of them is applied below
                 saved = mask_config_for_intents(
                     controller.current_config(), getattr(client, "intents", None)
                 )
