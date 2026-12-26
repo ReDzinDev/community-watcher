@@ -428,6 +428,10 @@ class AuditWorld:
         rt.load_persisted_state()
         rt.mark_catchup_pending()
         self.rt = rt
+
+        async def _all_trusted() -> None:
+            """What the real one does without a setup controller: nothing."""
+
         # Enough of a DiscordPyClient for its event handlers to run unchanged.
         self.client = SimpleNamespace(
             runtime=rt,
@@ -440,6 +444,7 @@ class AuditWorld:
             _ready_once=True,
             _on_ready_callback=None,
             _config=self.config,
+            _check_owners=_all_trusted,
         )
 
     def _note_handled(self, entry_id: str) -> None:

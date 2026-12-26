@@ -750,14 +750,28 @@ class SetupController:
 
     def rollback_state(
         self,
-        snapshot: tuple[str | None, dict[str, str]],
+        before: tuple[str | None, dict[str, str]],
+        after: tuple[str | None, dict[str, str]],
         *,
         outbox_after: int,
         outbox_through: int,
     ) -> None:
-        """Undo a saved change and any audit alert written for it."""
-        global_raw, guild_setups = snapshot
+        """Undo the saved change from `before` to `after` and any audit alert written for it.
+
+        Settings that aren't as in `after` any more were saved by something else since, such as
+        turning off a server that lost its trust. They stay.
+        """
         with self._store.transaction():
+            global_raw, guild_setups = self.snapshot_state()
+            if global_raw == after[0]:
+                global_raw = before[0]
+            for sid in before[1].keys() | after[1].keys():
+                if guild_setups.get(sid) != after[1].get(sid):
+                    continue
+                if sid in before[1]:
+                    guild_setups[sid] = before[1][sid]
+                else:
+                    guild_setups.pop(sid, None)
             self._store.delete_outbox_range(after_id=outbox_after, through_id=outbox_through)
             self._store.restore_setup_state(global_raw, guild_setups)
 

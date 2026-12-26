@@ -1229,9 +1229,16 @@ async def _cmd_run(
         apply_retry_failing = False
         apply_failure_told = False
 
+        def _usable(cfg: AppConfig) -> AppConfig:
+            """What this client can and may watch of the saved settings."""
+            cfg = mask_config_for_intents(cfg, getattr(client, "intents", None))
+            without_untrusted = getattr(client, "without_untrusted_servers", None)
+            return cfg if without_untrusted is None else without_untrusted(cfg)
+
         async def _apply_hot_config(new_cfg: AppConfig) -> None:
             nonlocal config, applied_config
-            new_cfg = mask_config_for_intents(new_cfg, getattr(client, "intents", None))
+            set_up = {srv.id for srv in new_cfg.servers}
+            new_cfg = _usable(new_cfg)
             config = new_cfg
             applied_config = None
             _register_handler_secrets(handler, new_cfg.secret_values())
@@ -1242,21 +1249,24 @@ async def _cmd_run(
                 senders=new_senders,
             )
             if runtime is not None:
-                runtime.update_config(new_cfg)
+                runtime.update_config(
+                    new_cfg, left_out=set_up - {srv.id for srv in new_cfg.servers}
+                )
             if client is not None and hasattr(client, "update_config"):
                 client.update_config(new_cfg)
             applied_config = new_cfg
 
         async def _apply_saved_config(controller: SetupController) -> None:
-            """After each poll: apply saved settings that couldn't be applied when saved."""
+            """After each poll: apply saved settings that differ from the ones in use."""
             nonlocal apply_retry_failing, apply_failure_told
             saved: AppConfig | None = None
+            stop_untrusted = getattr(client, "stop_watching_untrusted_servers", None)
             try:
-                saved = mask_config_for_intents(
-                    controller.current_config(), getattr(client, "intents", None)
-                )
+                if stop_untrusted is not None:
+                    await stop_untrusted()
+                saved = _usable(controller.current_config())
                 if saved != applied_config:
-                    await _apply_hot_config(saved)
+                    await _apply_hot_config(controller.current_config())
                     logger.info("saved_config_applied servers=%d", len(saved.servers))
             except Exception as exc:
                 # Warn and alert once per outage; the retries that follow log at debug.
@@ -1295,22 +1305,24 @@ async def _cmd_run(
                             frozenset[str],
                             getattr(ready_client, "operator_ids", frozenset[str]()),
                         )
-                        for gid, owner_id, preset_keys in joined_info:
-                            latest_cfg, enrolled = setup_controller.auto_enroll_guild(
-                                gid,
-                                owner_id=owner_id,
-                                operator_ids=operator_ids,
-                                detected_presets=preset_keys,
-                            )
-                            if enrolled:
-                                any_enrolled = True
-                                logger.info(
-                                    "guild_auto_enrolled server=%s presets=%d",
+                        # Not while a `/setup` change may still be undone.
+                        async with getattr(ready_client, "apply_lock", contextlib.nullcontext()):
+                            for gid, owner_id, preset_keys in joined_info:
+                                latest_cfg, enrolled = setup_controller.auto_enroll_guild(
                                     gid,
-                                    len(preset_keys),
+                                    owner_id=owner_id,
+                                    operator_ids=operator_ids,
+                                    detected_presets=preset_keys,
                                 )
-                        if any_enrolled:
-                            await _apply_hot_config(latest_cfg)
+                                if enrolled:
+                                    any_enrolled = True
+                                    logger.info(
+                                        "guild_auto_enrolled server=%s presets=%d",
+                                        gid,
+                                        len(preset_keys),
+                                    )
+                            if any_enrolled:
+                                await _apply_hot_config(latest_cfg)
                     except Exception as exc:
                         # What wasn't saved or applied is done after the next poll.
                         logger.warning("guild_auto_enroll_scan_failed error=%s", type(exc).__name__)
