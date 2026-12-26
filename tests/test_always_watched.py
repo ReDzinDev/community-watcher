@@ -407,7 +407,8 @@ def test_reload_starts_the_destination_an_earlier_one_could_not(
             await mgr.stop()
 
     asyncio.run(_run())
-    assert any("Wick was removed" in payload for payload in sent)
+    assert sum("Wick was removed" in payload for payload in sent) == 1
+    assert sum("off is disabled" in payload for payload in sent) == 1
 
 
 # --- A server that Discord reports as unavailable at startup ---
@@ -431,9 +432,9 @@ def test_new_server_unavailable_at_startup_is_set_up_when_it_returns(
         guild.come_back()
         if seen == "event":
             await client.on_guild_available(cast(Any, guild))
-            assert client.synced == [guild.id]  # `/setup` works there too
-        else:  # it returned while startup was still going on
+        else:  # it returned while the connection was down, or startup was still going on
             await client.polls(1)
+        assert client.synced == [guild.id]  # `/setup` works there too
         assert set(saved()) == {SERVER_ID}
         assert client.watched() == {SERVER_ID}
 
@@ -483,3 +484,46 @@ def test_new_server_waits_for_catchup_even_when_applying_stops_halfway(tmp_path:
             runtime.update_config(config)
         cast(Any, runtime)._advance_audit_cursor(SERVER_ID, "600000000000000009", NOW)
         assert store.get_audit_cursor(SERVER_ID) is None
+
+
+def test_audit_modules_turned_back_on_catch_up_even_when_applying_stops_halfway(
+    tmp_path: Path,
+) -> None:
+    with Store(tmp_path / "w.db") as store:
+        ctrl = SetupController(store=store, env=ENV)
+        ctrl.set_server_enabled(SERVER_ID, enabled=True)
+        on = ctrl.current_config()
+        off, _ = ctrl.update_modules(bot_watch=False, bot_added=False, people_watch=False)
+        runtime = WatcherRuntime(
+            config=off,
+            store=store,
+            backend=FakeDiscordBackend(watcher_user_id=WATCHER_ID),
+            enqueue_alert=lambda _alert: None,
+        )
+        store.set_audit_cursor(SERVER_ID, "600000000000000001", NOW)
+
+        def _locked(_active: set[str]) -> int:
+            raise LOCKED
+
+        cast(Any, store).purge_removed_servers = _locked
+        with pytest.raises(sqlite3.OperationalError):
+            runtime.update_config(on)
+        cast(Any, runtime)._advance_audit_cursor(SERVER_ID, "600000000000000009", NOW)
+        assert store.get_audit_cursor(SERVER_ID) == "600000000000000001"
+
+
+def test_turning_a_server_off_forgets_since_when_it_could_not_be_watched(tmp_path: Path) -> None:
+    """Turned on again weeks later, it must not report what happened while it was off."""
+    with Store(tmp_path / "w.db") as store:
+        ctrl = SetupController(store=store, env=ENV)
+        runtime = WatcherRuntime(
+            config=ctrl.current_config(),
+            store=store,
+            backend=FakeDiscordBackend(watcher_user_id=WATCHER_ID),
+            enqueue_alert=lambda _alert: None,
+        )
+        on, _ = ctrl.set_server_enabled(SERVER_ID, enabled=True)
+        runtime.note_unapplied_servers(on)
+        assert store.get_meta(f"enroll_failed_since:{SERVER_ID}") is not None
+        ctrl.set_server_enabled(SERVER_ID, enabled=False)
+        assert store.get_meta(f"enroll_failed_since:{SERVER_ID}") is None

@@ -66,6 +66,7 @@ from community_watcher.delivery.discord_dm import DmSendError
 from community_watcher.health import EX_CONFIG as EX_CONFIG
 from community_watcher.presets import load_presets, preset_by_user_id
 from community_watcher.setup_state import (
+    ENROLL_FAILED_META_PREFIX,
     SetupController,
     format_config_status_summary,
     is_server_owner,
@@ -103,7 +104,6 @@ UNUSUAL_SENDER_NOTE = (
 
 _REMOVAL_ACTIONS = ("kick", "ban", "integration_delete")
 _FIRST_START_META_PREFIX = "audit_first_start:"
-_ENROLL_FAILED_META_PREFIX = "enroll_failed_since:"
 SETUP_NOT_ACTIVE_YET = (
     "Saved, but not active yet: the watcher hit an error while applying it. "
     "It tries again after every check, about every 2 minutes."
@@ -600,7 +600,8 @@ class WatcherRuntime:
         if new_config.modules.needs_audit_log:
             # Before anything below can fail: until their catch-up has run, live entries
             # must not move the cursor past the ones it still has to read.
-            self._catchup_pending.update(self._servers_by_id.keys() - prev_servers.keys())
+            known = prev_servers.keys() if was_audit else ()
+            self._catchup_pending.update(self._servers_by_id.keys() - known)
         self._tracker.set_offline_after_seconds(new_config.modules.bot_watch.offline_after_seconds)
         self._tracker.prune_unmonitored(self._is_incident_monitored)
 
@@ -717,7 +718,7 @@ class WatcherRuntime:
 
     def note_enroll_failure(self, server_id: str) -> None:
         """Keep when enrolling first failed: once enrolled, however, catch-up starts from then."""
-        key = _ENROLL_FAILED_META_PREFIX + server_id
+        key = ENROLL_FAILED_META_PREFIX + server_id
         if self._store.get_meta(key) is None:
             self._store.set_meta(key, format_utc(self._utc_clock()))
 
@@ -728,7 +729,7 @@ class WatcherRuntime:
                 self.note_enroll_failure(srv.id)
 
     def forget_enroll_failure(self, server_id: str) -> None:
-        self._store.delete_meta(_ENROLL_FAILED_META_PREFIX + server_id)
+        self._store.delete_meta(ENROLL_FAILED_META_PREFIX + server_id)
 
     def _first_start_lookback(self, server_id: str) -> dt.datetime:
         """Start of a server's first catch-up: 10 minutes before it was first marked pending.
@@ -741,7 +742,7 @@ class WatcherRuntime:
         saved = self._store.get_meta(key)
         if saved:
             return parse_utc(saved)
-        failed_since = self._store.get_meta(_ENROLL_FAILED_META_PREFIX + server_id)
+        failed_since = self._store.get_meta(ENROLL_FAILED_META_PREFIX + server_id)
         started = parse_utc(failed_since) if failed_since else self._utc_clock()
         lookback_from = started - AUDIT_FIRST_START_LOOKBACK
         with self._store.transaction():
@@ -3961,6 +3962,7 @@ class DiscordPyClient(discord.Client):
         self._ready_once = False
         self._gateway_connected = False
         self._synced_guild_ids: set[int] = set()
+        self._sync_tried_ids: set[int] = set()
         self.operator_ids: frozenset[str] = frozenset()
         self._operator_lookup_failures = 0
         self._operator_retry_at = 0.0
@@ -4012,6 +4014,8 @@ class DiscordPyClient(discord.Client):
         """
         for guild in list(self.guilds):
             if not guild.unavailable:
+                if guild.id not in self._sync_tried_ids:  # one that fails waits for a reconnect
+                    await self._sync_setup_commands_for_guild(guild)
                 await self._auto_enroll_guild(guild)
         if self.operator_ids:
             if self._operator_team_refresh_due():
@@ -4037,6 +4041,7 @@ class DiscordPyClient(discord.Client):
             if not self.is_trusted_guild(sid, owner_id):
                 latest_cfg, _ = ctrl.set_server_enabled(sid, enabled=False)
                 self._synced_guild_ids.discard(guild.id)
+                self._sync_tried_ids.discard(guild.id)
                 self.tree.clear_commands(guild=guild)
                 changed = True
                 logger.info("guild_trust_revoked server=%s", sid)
@@ -4281,6 +4286,7 @@ class DiscordPyClient(discord.Client):
         owner_id = str(raw_owner) if raw_owner is not None else None
         if not self.is_trusted_guild(str(guild.id), owner_id):
             return
+        self._sync_tried_ids.add(guild.id)
         try:
             self.tree.copy_global_to(guild=guild)
             await self.tree.sync(guild=guild)
@@ -4656,6 +4662,7 @@ class DiscordPyClient(discord.Client):
         if self.operator_lookup_pending:
             return
         self._synced_guild_ids.discard(after.id)
+        self._sync_tried_ids.discard(after.id)
         self.tree.clear_commands(guild=after)
         if any(s.id == sid for s in self._config.servers):
             new_cfg, _ = self._setup_controller.set_server_enabled(sid, enabled=False)
@@ -4722,6 +4729,7 @@ class DiscordPyClient(discord.Client):
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         self._synced_guild_ids.discard(guild.id)
+        self._sync_tried_ids.discard(guild.id)
         self.tree.clear_commands(guild=guild)
         if self.runtime is not None:
             self.runtime.forget_enroll_failure(str(guild.id))
