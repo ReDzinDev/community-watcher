@@ -704,6 +704,29 @@ class Store:
                 attempts=int(row["attempts"]),
             )
 
+    def outbox_counts(self, *, created_after: dt.datetime) -> dict[str, int]:
+        """How many rows each destination name has queued, without the expired ones."""
+        with self._lock:
+            self._ensure_open()
+            rows = self._conn.execute(
+                "SELECT destination, COUNT(*) FROM outbox WHERE created_at > ? "
+                "GROUP BY destination ORDER BY destination",
+                (format_utc(created_after),),
+            ).fetchall()
+            return {str(row[0]): int(row[1]) for row in rows}
+
+    def rename_outbox_destinations(self, renamed: Mapping[str, str]) -> int:
+        """Move queued rows from each old destination name to its new one, all at once."""
+        cases = " ".join("WHEN ? THEN ?" for _ in renamed)
+        olds = ",".join("?" for _ in renamed)
+        with self.transaction() as conn:
+            cur = conn.execute(
+                f"UPDATE outbox SET destination = CASE destination {cases} END "  # noqa: S608
+                f"WHERE destination IN ({olds})",
+                (*(name for pair in renamed.items() for name in pair), *renamed),
+            )
+            return int(cur.rowcount)
+
     def reschedule_outbox(
         self,
         row_id: int,

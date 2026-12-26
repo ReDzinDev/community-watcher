@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import hashlib
 import json
 import logging
 import traceback
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import cast
 from urllib.parse import quote
 
@@ -27,6 +28,7 @@ from community_watcher.delivery.base import (
     Delivered,
     DeliveredWithRefusal,
     DestinationSender,
+    PartialRetry,
     RateLimited,
     Refused,
     TransientError,
@@ -35,7 +37,7 @@ from community_watcher.delivery.discord_dm import DiscordDmSender, DmTransportFn
 from community_watcher.delivery.discord_webhook import DiscordWebhookSender
 from community_watcher.delivery.slack import SlackSender
 from community_watcher.delivery.telegram import TelegramSender
-from community_watcher.store import OUTBOX_RETENTION, Store
+from community_watcher.store import OUTBOX_RETENTION, OutboxRow, Store
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +45,8 @@ BACKOFF_INITIAL_SECONDS = 5.0
 BACKOFF_MAX_SECONDS = 300.0
 STALL_ALERT_DELAY = dt.timedelta(minutes=15)
 _FAILING_META_KEY = "delivery_failing"
+_TARGETS_META_KEY = "delivery_targets"
+_REMOVED_SUFFIX = " (removed)"
 
 
 def compute_backoff_seconds(attempts: int) -> float:
@@ -59,6 +63,17 @@ def _parse_failing_names(raw: str) -> set[str]:
     if not isinstance(parsed, list):
         return set()
     return {name for name in cast(list[object], parsed) if isinstance(name, str)}
+
+
+def _parse_targets(raw: str | None) -> dict[str, str]:
+    try:
+        parsed: object = json.loads(raw or "{}")
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    items = cast(dict[str, object], parsed).items()
+    return {name: target for name, target in items if isinstance(target, str)}
 
 
 def _expand_redaction_variants(secrets: Sequence[str]) -> set[str]:
@@ -144,7 +159,24 @@ class _DestinationState:
     ever_failed: bool = False
     busy: bool = False
     stopped: bool = False
+    # What a send led to, kept here until it is saved. While the database can't be written, a
+    # finished row isn't sent again and an unfinished one is still retried.
+    finished: tuple[int, Delivered | DeliveredWithRefusal | Refused] | None = None
+    to_retry: OutboxRow | None = None
     task: asyncio.Task[None] | None = None
+
+
+def _target_id(dest: AlertDestinationConfig) -> str:
+    """Where `dest` sends to, whatever its name is, as a hash: only ever compared."""
+    if isinstance(dest, SlackAlertConfig):
+        parts = (dest.type, dest.webhook_env)
+    elif isinstance(dest, TelegramAlertConfig):
+        parts = (dest.type, dest.token_env, dest.chat_id)
+    elif isinstance(dest, DiscordWebhookAlertConfig):
+        parts = (dest.type, dest.url_env)
+    else:
+        parts = (dest.type, *sorted(dest.users))
+    return hashlib.sha256("\0".join(parts).encode()).hexdigest()[:16]
 
 
 class DeliveryManager:
@@ -177,15 +209,61 @@ class DeliveryManager:
         for dest in destinations:
             self._states[dest.name] = self._new_state(dest, senders)
         self._persisted_failing: set[str] = set()
-        self._load_failing_state()
+        self._reported_unowned: set[str] = set()
+        self._load_failing_state(self._try_follow_renames())
 
-    def _load_failing_state(self) -> None:
+    def _try_follow_renames(self) -> dict[str, str]:
+        """Follow renames now or, if they can't be saved, before anything is queued or sent."""
+        self._renames_saved = False
+        try:
+            renamed = self._follow_renames()
+        except Exception as exc:
+            logger.error("delivery error=%s", type(exc).__name__)
+            return {}
+        self._renames_saved = True
+        return renamed
+
+    def _follow_renames(self) -> dict[str, str]:
+        """Give queued alerts the name their destination has now; return the changed names.
+
+        A destination without a `name` is called after its type and place in the list, so
+        adding another one can rename it, or give its old name to the new one. Alerts of a
+        destination that is gone are set aside: nobody else gets them, but it does if it returns.
+        """
+        saved = _parse_targets(self._store.get_meta(_TARGETS_META_KEY))
+        targets = {name: _target_id(st.config) for name, st in self._states.items()}
+        names = {target: name for name, target in reversed(targets.items())}
+        queued = self._store.outbox_counts(created_after=self._clock() - OUTBOX_RETENTION)
+        record = dict(targets)
+        renamed: dict[str, str] = {}
+        for old, target in saved.items():
+            if targets.get(old) == target:
+                continue
+            if target in names:
+                renamed[old] = names[target]
+            elif old not in targets or targets[old] in saved.values():
+                aside = f"{old.removesuffix(_REMOVED_SUFFIX)}{_REMOVED_SUFFIX}"
+                renamed[old] = aside
+                if old in queued:
+                    record[aside] = target
+        if renamed:
+            with self._store.transaction():
+                self._store.rename_outbox_destinations(renamed)
+                self._store.set_meta(_TARGETS_META_KEY, json.dumps(record))
+        elif record != saved:
+            try:
+                self._store.set_meta(_TARGETS_META_KEY, json.dumps(record))
+            except Exception as exc:  # nothing to move, so nothing has to wait for this
+                logger.error("delivery error=%s", type(exc).__name__)
+        return renamed
+
+    def _load_failing_state(self, renamed: Mapping[str, str]) -> None:
         """Restore which destinations were failing: a restart proves nothing until one delivers."""
         raw = self._store.get_meta(_FAILING_META_KEY)
         if raw is None:
             return
         self._persisted_failing = _parse_failing_names(raw)
-        for name in self._persisted_failing & self._states.keys():
+        for name in {renamed.get(n, n) for n in self._persisted_failing} & self._states.keys():
             self._states[name].failing = True
         self._persist_failing_state()
 
@@ -266,6 +344,7 @@ class DeliveryManager:
                 self._states[dest.name] = added
                 to_start.append(added)
 
+            self._try_follow_renames()
             for st in to_stop:
                 st.stopped = True
                 st.wakeup.set()
@@ -284,6 +363,8 @@ class DeliveryManager:
                             self._worker_loop(st), name=f"delivery-{st.config.name}"
                         )
             self._persist_failing_state()
+            if self._started:
+                self._report_unowned_rows()
 
     def destination_had_failure(self, name: str) -> bool:
         """Return True if destination `name` was disabled, refused, or stalled during this run."""
@@ -307,6 +388,8 @@ class DeliveryManager:
         """Render `alert` for each eligible enabled destination and persist to SQLite outbox."""
         ts = self._clock() if now is None else now
         enqueued = 0
+        if not self._renames_saved:
+            self._follow_renames()
         with self._store.transaction():
             for name, st in self._states.items():
                 if not st.sender.is_enabled:
@@ -411,6 +494,34 @@ class DeliveryManager:
                 self._mark_startup_disabled(st)
                 continue
             st.task = asyncio.create_task(self._worker_loop(st), name=f"delivery-{name}")
+        self._report_unowned_rows()
+
+    def _report_unowned_rows(self) -> None:
+        """Say once per run which queued alerts nobody will get: their destination is gone."""
+        if not self._renames_saved:
+            return  # some may only have an old name; the worker that saves the new ones asks again
+        try:
+            queued = self._store.outbox_counts(created_after=self._clock() - OUTBOX_RETENTION)
+            for name in queued.keys() - self._states.keys() - self._reported_unowned:
+                logger.warning(
+                    "delivery destination=%s error=NoSuchDestination queued=%d", name, queued[name]
+                )
+                self.enqueue(
+                    Alert(
+                        severity=Severity.MEDIUM,
+                        title=f"Queued alerts can't be sent to {name}",
+                        lines=(
+                            f"{queued[name]} alert(s) are queued for {name}, which isn't in the "
+                            "settings now.",
+                            "They are sent if it is added back, and deleted 24 hours after they "
+                            "were queued.",
+                        ),
+                        bypass_min_severity=True,
+                    )
+                )
+                self._reported_unowned.add(name)
+        except Exception as exc:
+            logger.error("delivery error=%s", type(exc).__name__)
 
     async def stop(self) -> None:
         """Stop all delivery workers and close the shared aiohttp session cleanly."""
@@ -466,6 +577,53 @@ class DeliveryManager:
                     t.cancel()
             await asyncio.gather(wait_wake, wait_stop, return_exceptions=True)
 
+    def _remove_finished(self, st: _DestinationState) -> None:
+        """Remove the row last sent from the queue. Raises while that fails."""
+        if st.finished is None:
+            return
+        row_id, outcome = st.finished
+        self._store.delete_outbox(row_id)
+        st.finished = None
+        if not self._is_current_state(st):
+            return
+        if isinstance(outcome, Delivered):
+            self._notify_recovered(st.config.name)
+        else:
+            self._notify_cant_deliver(st.config.name)
+
+    def _reschedule(
+        self,
+        st: _DestinationState,
+        row: OutboxRow,
+        outcome: RateLimited | TransientError | PartialRetry,
+    ) -> None:
+        now = self._clock()
+        partial = outcome if isinstance(outcome, PartialRetry) else None
+        error = outcome.outcome if isinstance(outcome, PartialRetry) else outcome
+        delay = (
+            error.retry_after
+            if isinstance(error, RateLimited)
+            else compute_backoff_seconds(row.attempts)
+        )
+        st.to_retry = replace(
+            row,
+            next_attempt_at=now + dt.timedelta(seconds=delay),
+            attempts=row.attempts + 1,
+            payload_json=row.payload_json if partial is None else partial.remaining_payload_json,
+        )
+        self._store.reschedule_outbox(
+            row.id,
+            next_attempt_at=st.to_retry.next_attempt_at,
+            attempts=st.to_retry.attempts,
+            payload_json=st.to_retry.payload_json,
+        )
+        st.to_retry = None
+        if self._is_current_state(st) and (
+            now - row.created_at >= self._stall_after
+            or (partial is not None and partial.refused_any)
+        ):
+            self._notify_cant_deliver(st.config.name)
+
     async def _worker_loop(self, st: _DestinationState) -> None:
         session = self._session
         if session is None:
@@ -473,7 +631,12 @@ class DeliveryManager:
         dest_name = st.config.name
         while not self._stop_event.is_set() and not st.stopped:
             try:
-                row = self._store.peek_oldest_outbox(dest_name)
+                if not self._renames_saved:
+                    self._follow_renames()
+                    self._renames_saved = True
+                    self._report_unowned_rows()
+                self._remove_finished(st)
+                row = st.to_retry or self._store.peek_oldest_outbox(dest_name)
                 if row is None:
                     await self._sleep_interruptible(st, 1.0)
                     continue
@@ -481,6 +644,7 @@ class DeliveryManager:
                 now = self._clock()
                 if now - row.created_at >= OUTBOX_RETENTION:
                     logger.warning("delivery destination=%s error=OutboxRowExpired", dest_name)
+                    st.to_retry = None
                     self._store.delete_outbox(row.id)
                     continue
 
@@ -501,49 +665,12 @@ class DeliveryManager:
                 finally:
                     st.busy = False
 
-                now_after = self._clock()
-                is_current = self._is_current_state(st)
-                if isinstance(outcome, Delivered):
-                    self._store.delete_outbox(row.id)
-                    if is_current:
-                        self._notify_recovered(dest_name)
-                elif isinstance(outcome, (DeliveredWithRefusal, Refused)):
-                    self._store.delete_outbox(row.id)
-                    if is_current:
-                        self._notify_cant_deliver(dest_name)
-                elif isinstance(outcome, RateLimited):
-                    self._store.reschedule_outbox(
-                        row.id,
-                        next_attempt_at=now_after + dt.timedelta(seconds=outcome.retry_after),
-                        attempts=row.attempts + 1,
-                    )
-                    if is_current and now_after - row.created_at >= self._stall_after:
-                        self._notify_cant_deliver(dest_name)
-                elif isinstance(outcome, TransientError):
-                    delay = compute_backoff_seconds(row.attempts)
-                    self._store.reschedule_outbox(
-                        row.id,
-                        next_attempt_at=now_after + dt.timedelta(seconds=delay),
-                        attempts=row.attempts + 1,
-                    )
-                    if is_current and now_after - row.created_at >= self._stall_after:
-                        self._notify_cant_deliver(dest_name)
+                if isinstance(outcome, (RateLimited, TransientError, PartialRetry)):
+                    self._reschedule(st, row, outcome)
                 else:
-                    if is_current and outcome.refused_any:
-                        self._notify_cant_deliver(dest_name)
-                    delay = (
-                        outcome.outcome.retry_after
-                        if isinstance(outcome.outcome, RateLimited)
-                        else compute_backoff_seconds(row.attempts)
-                    )
-                    self._store.reschedule_outbox(
-                        row.id,
-                        next_attempt_at=now_after + dt.timedelta(seconds=delay),
-                        attempts=row.attempts + 1,
-                        payload_json=outcome.remaining_payload_json,
-                    )
-                    if is_current and now_after - row.created_at >= self._stall_after:
-                        self._notify_cant_deliver(dest_name)
+                    st.to_retry = None
+                    st.finished = (row.id, outcome)
+                    self._remove_finished(st)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
