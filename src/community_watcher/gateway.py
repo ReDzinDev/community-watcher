@@ -3976,6 +3976,7 @@ class DiscordPyClient(discord.Client):
         self._gateway_connected = False
         self._synced_guild_ids: set[int] = set()
         self._syncing_guild_ids: set[int] = set()
+        self._untrusted_owners: dict[str, str | None] = {}  # by server ID
         self._sync_failures: dict[int, tuple[int, float]] = {}  # how many, when to retry
         self.operator_ids: frozenset[str] = frozenset()
         self._operator_lookup_failures = 0
@@ -4041,12 +4042,19 @@ class DiscordPyClient(discord.Client):
         await self._lookup_operators()
 
     def _has_untrusted_owner(self, server_id: str) -> bool:
-        """Whether the watcher is in this server and its owner isn't one the host trusts."""
+        """Whether this server's owner, or the last one seen of a left-out server, isn't trusted."""
         guild = super().get_guild(int(server_id))
-        if guild is None or guild.unavailable:
+        if guild is not None and not guild.unavailable:
+            owner_id = str(guild.owner_id) if guild.owner_id is not None else None
+        elif server_id in self._untrusted_owners:
+            owner_id = self._untrusted_owners[server_id]
+        else:
             return False
-        owner_id = str(guild.owner_id) if guild.owner_id is not None else None
-        return not self.is_trusted_guild(server_id, owner_id)
+        if self.is_trusted_guild(server_id, owner_id):
+            self._untrusted_owners.pop(server_id, None)
+            return False
+        self._untrusted_owners[server_id] = owner_id
+        return True
 
     def without_untrusted_servers(self, config: AppConfig) -> AppConfig:
         """What may be watched of `config`: not the servers whose owner the host doesn't trust."""
@@ -4077,6 +4085,7 @@ class DiscordPyClient(discord.Client):
         for srv in saved.servers:
             if srv.id not in kept:
                 ctrl.set_server_enabled(srv.id, enabled=False)
+                self._untrusted_owners.pop(srv.id, None)
                 self._forget_command_sync(int(srv.id))
                 logger.info("guild_trust_revoked server=%s", srv.id)
         # Brings back those the lookup cleared and forgets where the others' audit logs were.
@@ -4812,7 +4821,9 @@ class DiscordPyClient(discord.Client):
         _note_gateway_state_change(self.runtime)
         if self._gateway_connected:  # while connecting, on_ready does this for every server
             await self._check_owners()
-            if self.runtime is not None and not self._has_untrusted_owner(str(guild.id)):
+            if self.runtime is not None and (
+                self.operator_lookup_pending or not self._has_untrusted_owner(str(guild.id))
+            ):
                 await self.runtime.handle_guild_available(str(guild.id))
             await self._sync_setup_commands_for_guild(guild)
             await self._auto_enroll_guild(guild)

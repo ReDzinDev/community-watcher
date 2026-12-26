@@ -794,6 +794,44 @@ def test_server_handed_over_is_left_out_before_the_operator_lookup_answers(
     _run_watcher(tmp_path, monkeypatch, _script, first, second)
 
 
+@pytest.mark.parametrize("gone", ["removed", "unavailable"])
+@pytest.mark.parametrize("cleared", [False, True], ids=["stranger", "new-team-member"])
+def test_left_out_server_stays_out_while_the_watcher_can_not_see_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gone: str, cleared: bool
+) -> None:
+    first, second = _Guild(), _Guild(OTHER_SERVER_ID)
+
+    async def _script(client: _Client) -> None:
+        now = [1000.0]
+        cast(Any, client)._mono_clock = lambda: now[0]
+        await client.on_ready()
+        ctrl = client.setup_controller
+        assert ctrl is not None
+        session = type(client)
+        session.operators = None
+        await _transfer(client, second, STRANGER_ID)
+        if gone == "removed":
+            session.guild_list = (first,)
+            del cast(Any, client)._connection._guilds[second.id]
+            await client.on_guild_remove(cast(Any, second))
+        else:
+            second.unavailable = True
+            await client.on_guild_unavailable(cast(Any, second))
+        await client.polls(3)
+        await asyncio.sleep(0.1)
+        assert client.watched() == {SERVER_ID}
+        assert client.told(second.name) == 0
+
+        session.operators = frozenset({OWNER_ID, STRANGER_ID} if cleared else {OWNER_ID})
+        now[0] += 900.0
+        await client.polls(2)
+        kept = {SERVER_ID, OTHER_SERVER_ID} if cleared else {SERVER_ID}
+        assert client.watched() == kept
+        assert {s.id for s in ctrl.current_config().servers} == kept
+
+    _run_watcher(tmp_path, monkeypatch, _script, first, second)
+
+
 def test_operator_lookup_that_never_answers_does_not_stop_the_polls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
