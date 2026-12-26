@@ -61,6 +61,32 @@ def build_startup_notice(
     )
 
 
+def build_apply_failed_alert() -> Alert:
+    """Say that saved settings, maybe a whole server, aren't in effect. Sent once per outage."""
+    return Alert(
+        severity=Severity.MEDIUM,
+        title="Saved settings aren't active yet",
+        lines=(
+            "The watcher hit an error while applying them, so a server or setting saved "
+            "recently may not be watched or used.",
+            "It tries again after every check, about every 2 minutes, and says when it worked.",
+        ),
+        mention=False,
+        bypass_min_severity=True,
+    )
+
+
+def build_apply_recovered_alert() -> Alert:
+    return Alert(
+        severity=Severity.MEDIUM,
+        title="Saved settings are active",
+        lines=("Every saved server and setting is now in effect.",),
+        mention=False,
+        is_resolved=True,
+        bypass_min_severity=True,
+    )
+
+
 def watcher_unhealthy_reason(
     *,
     watched_server_count: int,

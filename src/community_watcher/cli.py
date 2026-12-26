@@ -81,6 +81,8 @@ from community_watcher.health import (
     EX_CONFIG,
     HeartbeatPinger,
     StartupWarning,
+    build_apply_failed_alert,
+    build_apply_recovered_alert,
     build_startup_notice,
     collect_live_startup_warnings,
     collect_static_startup_warnings,
@@ -1223,11 +1225,15 @@ async def _cmd_run(
         carried_over: list[str] = []
         startup_notice_sent = False
         gateway_retry_attempt = 0
+        applied_config: AppConfig | None = config  # None: the last attempt didn't finish
+        apply_retry_failing = False
+        apply_failure_told = False
 
         async def _apply_hot_config(new_cfg: AppConfig) -> None:
-            nonlocal config
+            nonlocal config, applied_config
             new_cfg = mask_config_for_intents(new_cfg, getattr(client, "intents", None))
             config = new_cfg
+            applied_config = None
             _register_handler_secrets(handler, new_cfg.secret_values())
             new_senders = deps.sender_factory(new_cfg) if deps.sender_factory is not None else None
             await active_delivery.update_destinations(
@@ -1239,6 +1245,34 @@ async def _cmd_run(
                 runtime.update_config(new_cfg)
             if client is not None and hasattr(client, "update_config"):
                 client.update_config(new_cfg)
+            applied_config = new_cfg
+
+        async def _apply_saved_config(controller: SetupController) -> None:
+            """After each poll: apply saved settings that couldn't be applied when saved."""
+            nonlocal apply_retry_failing, apply_failure_told
+            saved: AppConfig | None = None
+            try:
+                saved = mask_config_for_intents(
+                    controller.current_config(), getattr(client, "intents", None)
+                )
+                if saved != applied_config:
+                    await _apply_hot_config(saved)
+                    logger.info("saved_config_applied servers=%d", len(saved.servers))
+            except Exception as exc:
+                # Warn and alert once per outage; the retries that follow log at debug.
+                log = logger.debug if apply_retry_failing else logger.warning
+                log("saved_config_apply_failed error=%s retry=next_poll", type(exc).__name__)
+                apply_retry_failing = True
+                with contextlib.suppress(Exception):
+                    if runtime is not None and saved is not None:
+                        runtime.note_unapplied_servers(saved)
+                    if applied_config is None and not apply_failure_told:
+                        apply_failure_told = active_delivery.enqueue(build_apply_failed_alert()) > 0
+                return
+            if apply_failure_told:
+                active_delivery.enqueue(build_apply_recovered_alert())
+                apply_failure_told = False
+            apply_retry_failing = False
 
         def _enqueue_setup_test_alerts() -> tuple[int, int]:
             return enqueue_test_alert_batch(active_delivery, build_test_alert_samples())
@@ -1255,31 +1289,31 @@ async def _cmd_run(
                             list[tuple[str, str | None, tuple[str, ...]]],
                             await discover_fn(skip_server_ids=already_enrolled),
                         )
-                    except Exception as exc:
-                        logger.warning("guild_auto_enroll_scan_failed error=%s", type(exc).__name__)
-                        joined_info = []
-                    any_enrolled = False
-                    latest_cfg = config
-                    operator_ids = cast(
-                        frozenset[str],
-                        getattr(ready_client, "operator_ids", frozenset[str]()),
-                    )
-                    for gid, owner_id, preset_keys in joined_info:
-                        latest_cfg, enrolled = setup_controller.auto_enroll_guild(
-                            gid,
-                            owner_id=owner_id,
-                            operator_ids=operator_ids,
-                            detected_presets=preset_keys,
+                        any_enrolled = False
+                        latest_cfg = config
+                        operator_ids = cast(
+                            frozenset[str],
+                            getattr(ready_client, "operator_ids", frozenset[str]()),
                         )
-                        if enrolled:
-                            any_enrolled = True
-                            logger.info(
-                                "guild_auto_enrolled server=%s presets=%d",
+                        for gid, owner_id, preset_keys in joined_info:
+                            latest_cfg, enrolled = setup_controller.auto_enroll_guild(
                                 gid,
-                                len(preset_keys),
+                                owner_id=owner_id,
+                                operator_ids=operator_ids,
+                                detected_presets=preset_keys,
                             )
-                    if any_enrolled:
-                        await _apply_hot_config(latest_cfg)
+                            if enrolled:
+                                any_enrolled = True
+                                logger.info(
+                                    "guild_auto_enrolled server=%s presets=%d",
+                                    gid,
+                                    len(preset_keys),
+                                )
+                        if any_enrolled:
+                            await _apply_hot_config(latest_cfg)
+                    except Exception as exc:
+                        # What wasn't saved or applied is done after the next poll.
+                        logger.warning("guild_auto_enroll_scan_failed error=%s", type(exc).__name__)
             if not startup_notice_sent:
                 overrides = deps.webhook_endpoint_overrides or {}
 
@@ -1370,6 +1404,8 @@ async def _cmd_run(
 
         async def _on_poll_complete() -> None:
             await heartbeat.ping(active_session)
+            if setup_controller is not None:
+                await _apply_saved_config(setup_controller)
             retry_lookup = getattr(client, "retry_operator_lookup", None)
             if retry_lookup is not None:
                 await retry_lookup()

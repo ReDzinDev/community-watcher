@@ -47,6 +47,7 @@ _STRIP_CHARS = " \t\r\n\ufeff"
 _VALID_DEST_TYPES = frozenset({"slack", "telegram", "discord_webhook", "discord_dm"})
 _ENV_DISCORD_KEY = "DISCORD_TOKEN"
 _ENV_TELEGRAM_KEY = "TELEGRAM_BOT_TOKEN"
+ENROLL_FAILED_META_PREFIX = "enroll_failed_since:"
 ZERO_YAML_SECRET_ENV_KEYS: tuple[str, ...] = (
     "DISCORD_TOKEN",
     "SLACK_WEBHOOK_URL",
@@ -844,7 +845,10 @@ class SetupController:
         """Enable or disable monitoring for one server (useful for unwatched DM-only servers)."""
         gs = self._load_or_init_guild(server_id)
         updated = replace(gs, enabled=enabled)
-        self._store.set_guild_setup(server_id, updated.to_json())
+        with self._store.transaction():
+            self._store.set_guild_setup(server_id, updated.to_json())
+            if not enabled:  # or enabling it later would report what happened while it was off
+                self._store.delete_meta(ENROLL_FAILED_META_PREFIX + server_id)
         state_txt = "enabled" if enabled else "disabled (unwatched)"
         return self.current_config(), f"Monitoring for this server is now {state_txt}."
 
