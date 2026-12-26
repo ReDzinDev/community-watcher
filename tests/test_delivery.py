@@ -7,11 +7,13 @@ import contextlib
 import datetime as dt
 import logging
 import socket
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any, cast
 
 import aiohttp
+import pytest
 from aiohttp import web
 
 from community_watcher.alerts.model import Alert
@@ -22,10 +24,14 @@ from community_watcher.config import (
     Severity,
     SlackAlertConfig,
     TelegramAlertConfig,
+    load_config_from_text,
 )
+from community_watcher.delivery import outbox
 from community_watcher.delivery.base import (
     MAX_RESPONSE_BYTES,
     Delivered,
+    DeliveryOutcome,
+    PartialRetry,
     RateLimited,
     Refused,
     TransientError,
@@ -456,7 +462,10 @@ def test_destination_accepts_severity_respects_min_severity_and_enabled_sender(
 
 
 def _meta_rows(store: Store) -> list[tuple[str, str]]:
-    rows = cast(Any, store)._conn.execute("SELECT key, value FROM meta ORDER BY key ASC").fetchall()
+    """Every meta row but `delivery_targets`, which is always there once a manager was built."""
+    rows = cast(Any, store)._conn.execute(
+        "SELECT key, value FROM meta WHERE key != 'delivery_targets' ORDER BY key ASC"
+    )
     return [(str(row[0]), str(row[1])) for row in rows]
 
 
@@ -1385,3 +1394,325 @@ def test_discord_webhook_and_telegram_senders_refuse_redirects_4xx_timeouts_and_
             await runner.cleanup()
 
     asyncio.run(_run())
+
+
+class _ScriptedSender:
+    """Records every payload and answers with the scripted outcomes, then with Delivered."""
+
+    is_enabled = True
+    startup_disabled_reason = None
+
+    def __init__(self, name: str, *outcomes: DeliveryOutcome) -> None:
+        self.name = name
+        self.outcomes = list(outcomes)
+        self.payloads: list[str] = []
+
+    async def send(self, payload_json: str, *, session: aiohttp.ClientSession) -> DeliveryOutcome:
+        self.payloads.append(payload_json)
+        return self.outcomes.pop(0) if self.outcomes else Delivered()
+
+
+def _slack(name: str) -> SlackAlertConfig:
+    return SlackAlertConfig(
+        name=name,
+        webhook_env="SLACK",
+        webhook_url=SecretStr(f"https://hooks.slack.com/services/T1/B1/{name}"),
+    )
+
+
+def _break_writes(store: Store, broken: dict[str, bool]) -> dict[str, int]:
+    """While broken["on"], a sent row can be neither removed nor rescheduled."""
+    tries = {"n": 0}
+
+    def _guard(real: Any) -> Any:
+        def _call(*args: Any, **kwargs: Any) -> Any:
+            if broken["on"]:
+                tries["n"] += 1
+                raise sqlite3.OperationalError("database or disk is full")
+            return real(*args, **kwargs)
+
+        return _call
+
+    raw = cast(Any, store)
+    raw.delete_outbox = _guard(store.delete_outbox)
+    raw.reschedule_outbox = _guard(store.reschedule_outbox)
+    return tries
+
+
+async def _until(condition: Any) -> None:
+    async with asyncio.timeout(5.0):
+        while not condition():
+            await asyncio.sleep(0.005)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected"),
+    [
+        (Delivered(), ["First"]),
+        (Refused(error_type="HttpRefused", status=404), ["First"]),
+        # Not delivered yet: still retried, once, and only for those who don't have it.
+        (TransientError(error_type="HttpServerError", status=502), ["First", "First"]),
+        (RateLimited(retry_after=0.0), ["First", "First"]),
+        (PartialRetry('{"rest": 1}', RateLimited(retry_after=0.0)), ["First", '{"rest": 1}']),
+    ],
+    ids=["delivered", "refused", "server-error", "rate-limited", "partial"],
+)
+def test_alert_is_delivered_once_while_the_database_cannot_be_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: DeliveryOutcome, expected: list[str]
+) -> None:
+    monkeypatch.setattr(outbox, "BACKOFF_INITIAL_SECONDS", 0.01)
+
+    async def _run() -> None:
+        sender = _ScriptedSender("slack", outcome)
+        broken = {"on": True}
+        with Store(tmp_path / "w.db") as store:
+            tries = _break_writes(store, broken)
+            mgr = DeliveryManager(
+                store=store, destinations=(_slack("slack"),), senders={"slack": sender}
+            )
+            await mgr.start()
+            try:
+                mgr.enqueue(Alert(severity=Severity.HIGH, title="First", lines=("x",)))
+                mgr.enqueue(Alert(severity=Severity.HIGH, title="Second", lines=("x",)))
+                await _until(lambda: tries["n"] >= 8)
+                assert len(sender.payloads) == len(expected)
+                assert _dest_failing(mgr, "slack") is True
+
+                broken["on"] = False
+                await mgr.wait_until_drained()
+                for payload, text in zip(sender.payloads, [*expected, "Second"], strict=True):
+                    assert text in payload
+                assert _dest_failing(mgr, "slack") is False
+            finally:
+                await mgr.stop()
+
+    asyncio.run(_run())
+
+
+def test_undeletable_alert_is_sent_once_per_start_and_never_after_24_hours(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(outbox, "BACKOFF_INITIAL_SECONDS", 0.01)
+
+    async def _run() -> None:
+        now = dt.datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
+        sender = _ScriptedSender("slack")
+        with Store(tmp_path / "w.db") as store:
+            store.enqueue_outbox("slack", '{"text": "x"}', created_at=now)
+            tries = _break_writes(store, {"on": True})
+            for hours, sent in ((0, 1), (1, 2), (24, 2), (25, 2)):
+                start_at = now + dt.timedelta(hours=hours)
+
+                def _clock(at: dt.datetime = start_at) -> dt.datetime:
+                    return at
+
+                mgr = DeliveryManager(
+                    store=store,
+                    destinations=(_slack("slack"),),
+                    senders={"slack": sender},
+                    clock=_clock,
+                )
+                tries["n"] = 0
+                await mgr.start()
+                await _until(lambda: tries["n"] >= 3)
+                await mgr.stop()
+                assert len(sender.payloads) == sent
+
+    asyncio.run(_run())
+
+
+def _load_alerts(*entries: str) -> tuple[Any, ...]:
+    """Slack destinations as the config file names them, from `<env var>[, name: <name>]`."""
+    env = {"DISCORD_TOKEN": "fake-token"}
+    lines: list[str] = []
+    for entry in entries:
+        env[entry.split(",")[0]] = f"https://hooks.slack.com/services/T1/B1/{entry[0]}"
+        lines.append(f"  - {{type: slack, webhook_env: {entry}}}")
+    text = "servers:\n  - {id: '111111111111111111', bots: [wick]}\nalerts:\n" + "\n".join(lines)
+    return load_config_from_text(text, env=env).alerts
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "expected"),
+    [
+        # Another unnamed Slack, below or above: `slack` becomes `slack-1` or `slack-2`.
+        (["A"], ["A", "B"], {"A": ["for A"], "B": []}),
+        (["A"], ["B", "A"], {"A": ["for A"], "B": []}),
+        (["A", "B"], ["B", "A"], {"A": ["for A"], "B": ["for B"]}),
+        (["A", "B"], ["C", "A", "B"], {"A": ["for A"], "B": ["for B"], "C": []}),
+        (["A"], ["A, name: staff"], {"A": ["for A"]}),
+        # Same name, new webhook: still the same destination.
+        (["A, name: staff"], ["B, name: staff"], {"B": ["for A"]}),
+        # A is gone and B took over its name: B's readers don't get A's alerts, but are told.
+        (["A", "B", "C"], ["B", "C"], {"B": ["for B", "(removed)"], "C": ["for C", "(removed)"]}),
+    ],
+)
+def test_queued_alerts_follow_their_destination_when_its_name_changes(
+    tmp_path: Path, before: list[str], after: list[str], expected: dict[str, list[str]]
+) -> None:
+    async def _run() -> None:
+        with Store(tmp_path / "w.db") as store:
+            old = _load_alerts(*before)
+            DeliveryManager(store=store, destinations=old)
+            for dest in old:
+                payload = f"for {dest.webhook_env}"
+                store.enqueue_outbox(dest.name, payload, created_at=dt.datetime.now(UTC))
+
+            new = _load_alerts(*after)
+            senders = {dest.name: _ScriptedSender(dest.name) for dest in new}
+            mgr = DeliveryManager(store=store, destinations=new, senders=senders)
+            await mgr.start()
+            try:
+                await mgr.wait_until_drained()
+            finally:
+                await mgr.stop()
+        assert {d.webhook_env for d in new} == expected.keys()
+        for dest in new:
+            sent = senders[dest.name].payloads
+            assert len(sent) == len(expected[dest.webhook_env])
+            for payload, text in zip(sent, expected[dest.webhook_env], strict=True):
+                assert text in payload
+
+    asyncio.run(_run())
+
+
+def _queue_for_each(store: Store, *entries: str) -> None:
+    for dest in _load_alerts(*entries):
+        store.enqueue_outbox(dest.name, f"for {dest.webhook_env}", created_at=dt.datetime.now(UTC))
+
+
+async def _run_with(store: Store, *entries: str) -> dict[str, list[str]]:
+    """Start with these destinations and return what each got, by its env var."""
+    dests = _load_alerts(*entries)
+    senders = {dest.name: _ScriptedSender(dest.name) for dest in dests}
+    mgr = DeliveryManager(store=store, destinations=dests, senders=senders)
+    await mgr.start()
+    try:
+        await mgr.wait_until_drained()
+    finally:
+        await mgr.stop()
+    return {dest.webhook_env: senders[dest.name].payloads for dest in dests}
+
+
+def test_alerts_of_a_removed_destination_wait_for_it_alone(tmp_path: Path) -> None:
+    async def _run() -> None:
+        with Store(tmp_path / "w.db") as store:
+            await _run_with(store, "A", "B")
+            _queue_for_each(store, "A", "B")
+            sent = await _run_with(store, "A")
+            assert len(sent["A"]) == 2  # its own and the notice
+            # C now has B's old name, then A has it.
+            for others in (("A", "C"), ("C", "A")):
+                sent = await _run_with(store, *others)
+                assert not any("for B" in p for payloads in sent.values() for p in payloads)
+            sent = await _run_with(store, "A", "C", "B")
+            assert sent["B"] == ["for B"]
+
+    asyncio.run(_run())
+
+
+def test_nothing_is_sent_or_queued_under_new_names_before_they_are_saved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Started with a locked database: A and B swapped names, so each would get the other's."""
+    monkeypatch.setattr(outbox, "BACKOFF_INITIAL_SECONDS", 0.01)
+
+    async def _run() -> None:
+        with Store(tmp_path / "w.db") as store:
+            await _run_with(store, "A", "B", "C")
+            _queue_for_each(store, "A", "B", "C")
+            cast(Any, store)._conn.execute("PRAGMA busy_timeout=0")
+            other = sqlite3.connect(tmp_path / "w.db", isolation_level=None)
+            other.execute("BEGIN IMMEDIATE")
+
+            dests = _load_alerts("B", "A")
+            senders = {dest.name: _ScriptedSender(dest.name) for dest in dests}
+            mgr = DeliveryManager(store=store, destinations=dests, senders=senders)
+            await mgr.start()
+            try:
+                await asyncio.sleep(0.05)
+                alert = Alert(severity=Severity.HIGH, title="New", lines=("x",))
+                with pytest.raises(sqlite3.OperationalError):
+                    mgr.enqueue(alert)
+                assert [s.payloads for s in senders.values()] == [[], []]
+                other.execute("ROLLBACK")
+                other.close()
+                mgr.enqueue(alert)
+                await mgr.wait_until_drained()
+            finally:
+                await mgr.stop()
+            for dest in dests:
+                own, *rest = senders[dest.name].payloads
+                assert own == f"for {dest.webhook_env}"
+                # C was removed: that is told once, under the name its alerts have now.
+                assert sum("slack-3 (removed)" in p for p in rest) == 1
+                assert any("New" in p for p in rest)
+
+            # The next start has nothing left to move.
+            _queue_for_each(store, "B", "A")
+            sent = await _run_with(store, "B", "A")
+            assert (sent["A"][0], sent["B"][0]) == ("for A", "for B")
+
+    asyncio.run(_run())
+
+
+def test_queued_alerts_do_not_wait_when_no_name_changed(tmp_path: Path) -> None:
+    """The first start after the update, with a locked database: there is only a record to save."""
+
+    async def _run() -> None:
+        with Store(tmp_path / "w.db") as store:
+            _queue_for_each(store, "A")
+            cast(Any, store)._conn.execute("PRAGMA busy_timeout=0")
+            with contextlib.closing(sqlite3.connect(tmp_path / "w.db", isolation_level=None)) as o:
+                o.execute("BEGIN IMMEDIATE")
+                sender = _ScriptedSender("slack")
+                mgr = DeliveryManager(
+                    store=store, destinations=_load_alerts("A"), senders={"slack": sender}
+                )
+                await mgr.start()
+                await _until(lambda: sender.payloads)
+                await mgr.stop()
+            assert sender.payloads == ["for A"]
+
+    asyncio.run(_run())
+
+
+def test_renamed_destination_that_was_failing_still_reports_its_recovery(tmp_path: Path) -> None:
+    async def _run() -> None:
+        with Store(tmp_path / "w.db") as store:
+            store.set_meta("delivery_failing", '["slack"]')
+            DeliveryManager(store=store, destinations=_load_alerts("A"))
+            mgr = DeliveryManager(store=store, destinations=_load_alerts("A", "B"))
+            assert _dest_failing(mgr, "slack-1") is True
+            assert _dest_failing(mgr, "slack-2") is False
+            assert store.get_meta("delivery_failing") == '["slack-1"]'
+
+    asyncio.run(_run())
+
+
+def test_alerts_queued_for_a_destination_that_is_gone_are_reported_once(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def _run() -> None:
+        now = dt.datetime.now(UTC)
+        sender = _ScriptedSender("slack")
+        with Store(tmp_path / "w.db") as store:
+            for hours in (1, 2, 25):  # the last one has expired
+                store.enqueue_outbox("gone", '"x"', created_at=now - dt.timedelta(hours=hours))
+            mgr = DeliveryManager(
+                store=store, destinations=(_slack("slack"),), senders={"slack": sender}
+            )
+            await mgr.start()
+            try:
+                await mgr.update_destinations((_slack("slack"),), allowed_status_urls=())
+                await mgr.wait_until_drained()
+            finally:
+                await mgr.stop()
+            assert store.outbox_counts(created_after=now - dt.timedelta(hours=24)) == {"gone": 2}
+        (notice,) = sender.payloads
+        assert "Queued alerts can't be sent to gone" in notice
+        assert "2 alert(s) are queued for gone" in notice
+
+    asyncio.run(_run())
+    logged = [r.getMessage() for r in caplog.records if "NoSuchDestination" in r.getMessage()]
+    assert logged == ["delivery destination=gone error=NoSuchDestination queued=2"]
