@@ -1237,6 +1237,7 @@ async def _cmd_run(
 
         async def _apply_hot_config(new_cfg: AppConfig) -> None:
             nonlocal config, applied_config
+            set_up = {srv.id for srv in new_cfg.servers}
             new_cfg = _usable(new_cfg)
             config = new_cfg
             applied_config = None
@@ -1248,7 +1249,9 @@ async def _cmd_run(
                 senders=new_senders,
             )
             if runtime is not None:
-                runtime.update_config(new_cfg)
+                runtime.update_config(
+                    new_cfg, left_out=set_up - {srv.id for srv in new_cfg.servers}
+                )
             if client is not None and hasattr(client, "update_config"):
                 client.update_config(new_cfg)
             applied_config = new_cfg
@@ -1263,7 +1266,7 @@ async def _cmd_run(
                     await stop_untrusted()
                 saved = _usable(controller.current_config())
                 if saved != applied_config:
-                    await _apply_hot_config(saved)
+                    await _apply_hot_config(controller.current_config())
                     logger.info("saved_config_applied servers=%d", len(saved.servers))
             except Exception as exc:
                 # Warn and alert once per outage; the retries that follow log at debug.

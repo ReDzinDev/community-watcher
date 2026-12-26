@@ -16,7 +16,7 @@ from typing import Any, cast
 import discord
 import pytest
 
-from community_watcher import cli
+from community_watcher import cli, gateway
 from community_watcher.alerts.model import Alert
 from community_watcher.config import AppConfig, SecretStr, Severity, SlackAlertConfig
 from community_watcher.delivery.base import Delivered
@@ -563,10 +563,10 @@ def _never_watch(monkeypatch: pytest.MonkeyPatch, server_id: str) -> list[str]:
     started: list[str] = []
     original = WatcherRuntime.update_config
 
-    def _update(self: WatcherRuntime, new_config: AppConfig) -> None:
+    def _update(self: WatcherRuntime, new_config: AppConfig, **kwargs: Any) -> None:
         if server_id in {s.id for s in new_config.servers}:
             started.append(server_id)
-        original(self, new_config)
+        original(self, new_config, **kwargs)
 
     monkeypatch.setattr(WatcherRuntime, "update_config", _update)
     return started
@@ -729,6 +729,9 @@ def test_server_handed_to_a_new_team_member_is_not_turned_off(
         await client.on_ready()
         ctrl = client.setup_controller
         assert ctrl is not None
+        store = cast(Any, client.runtime)._store
+        cursor = store.get_audit_cursor(SERVER_ID)
+        assert cursor is not None
         session = type(client)
         session.operators = frozenset({OWNER_ID, STRANGER_ID}) if lookup == "works" else None
         await client.on_disconnect()
@@ -739,15 +742,79 @@ def test_server_handed_to_a_new_team_member_is_not_turned_off(
 
         if lookup == "fails-first":
             assert client.watched() == set()  # nobody can say yet whether it is trusted
-            # Catch-up will start from here, so what happens meanwhile is still reported.
-            store = cast(Any, client.runtime)._store
-            assert store.get_meta(f"enroll_failed_since:{SERVER_ID}") is not None
             session.operators = frozenset({OWNER_ID, STRANGER_ID})
             now[0] += 900.0
             await client.polls(2)
         assert client.watched() == {SERVER_ID}
+        # Its place in the audit log was kept, so what happened meanwhile is still read.
+        assert store.get_audit_cursor(SERVER_ID) == cursor
 
     _run_watcher(tmp_path, monkeypatch, _script, guild)
+
+
+@pytest.mark.parametrize("saving", ["works", "fails"])
+def test_server_handed_over_is_left_out_before_the_operator_lookup_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saving: str
+) -> None:
+    first, second = _Guild(), _Guild(OTHER_SERVER_ID)
+
+    async def _script(client: _Client) -> None:
+        await client.on_ready()
+        ctrl = client.setup_controller
+        assert ctrl is not None
+        asked, answer = asyncio.Event(), asyncio.Event()
+        original = client.application_info
+
+        async def _slow() -> Any:
+            asked.set()
+            await answer.wait()
+            return await original()
+
+        cast(Any, client).application_info = _slow
+        handover = asyncio.create_task(_transfer(client, second, STRANGER_ID))
+        await asyncio.wait_for(asked.wait(), timeout=5)
+        assert client.watched() == {SERVER_ID}
+        if saving == "fails":
+
+            def _locked(*_args: Any, **_kwargs: Any) -> None:
+                raise LOCKED
+
+            monkeypatch.setattr(ctrl, "set_server_enabled", _locked)
+        answer.set()
+        await asyncio.gather(handover, return_exceptions=True)
+        await client.polls(2)
+        await client.on_disconnect()
+        await client.on_ready()  # the other server's catch-up still runs
+        assert client.watched() == {SERVER_ID}
+        assert cast(Any, client.runtime)._catchup_pending == set()
+        store = cast(Any, client.runtime)._store
+        if saving == "works":  # turned off for good: turned on again, it starts afresh
+            assert store.get_audit_cursor(OTHER_SERVER_ID) is None
+
+    _run_watcher(tmp_path, monkeypatch, _script, first, second)
+
+
+def test_operator_lookup_that_never_answers_does_not_stop_the_polls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first, second = _Guild(), _Guild(OTHER_SERVER_ID)
+    monkeypatch.setattr(gateway, "OPERATOR_LOOKUP_TIMEOUT_SECONDS", 0.05)
+
+    async def _script(client: _Client) -> None:
+        await client.on_ready()
+
+        async def _never() -> None:
+            await asyncio.Event().wait()
+
+        cast(Any, client).application_info = _never
+        await client.on_disconnect()
+        second.owner_id = int(STRANGER_ID)
+        await asyncio.wait_for(client.on_ready(), timeout=5)
+        await client.polls(2)
+        assert client.watched() == {SERVER_ID}
+        assert cast(Any, client.runtime)._catchup_pending == set()
+
+    _run_watcher(tmp_path, monkeypatch, _script, first, second)
 
 
 @pytest.mark.parametrize("returns", ["new-session", "available"])

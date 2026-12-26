@@ -444,7 +444,7 @@ class AuditWorld:
             _ready_once=True,
             _on_ready_callback=None,
             _config=self.config,
-            stop_watching_untrusted_servers=_all_trusted,
+            _check_owners=_all_trusted,
         )
 
     def _note_handled(self, entry_id: str) -> None:

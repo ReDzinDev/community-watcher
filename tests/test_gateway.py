@@ -3556,7 +3556,7 @@ def test_pre_trust_discovery_and_sync_skip_untrusted_guilds_and_ownership_transf
                 await client.on_guild_update(before_g, after_g)
                 assert not any(s.id == SERVER_ID for s in client.current_config.servers)
                 assert not any(s.id == SERVER_ID for s in ctrl.current_config().servers)
-                assert len(reloaded) == 1
+                assert not any(s.id == SERVER_ID for s in reloaded[-1].servers)
             finally:
                 await client.close()
 
