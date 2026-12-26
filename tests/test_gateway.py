@@ -3543,9 +3543,19 @@ def test_pre_trust_discovery_and_sync_skip_untrusted_guilds_and_ownership_transf
                 )
                 client.update_config(cfg)
                 before_g = cast(Any, SimpleNamespace(id=int(SERVER_ID), owner_id=int(OPERATOR_ID)))
-                after_g = cast(Any, SimpleNamespace(id=int(SERVER_ID), owner_id=stranger_id))
+                after_g = cast(
+                    Any,
+                    SimpleNamespace(id=int(SERVER_ID), owner_id=stranger_id, unavailable=False),
+                )
+                cast(Any, client)._connection._guilds[after_g.id] = after_g
+
+                async def _app_info() -> Any:
+                    return SimpleNamespace(team=None, owner=SimpleNamespace(id=int(OPERATOR_ID)))
+
+                cast(Any, client).application_info = _app_info
                 await client.on_guild_update(before_g, after_g)
                 assert not any(s.id == SERVER_ID for s in client.current_config.servers)
+                assert not any(s.id == SERVER_ID for s in ctrl.current_config().servers)
                 assert len(reloaded) == 1
             finally:
                 await client.close()

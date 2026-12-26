@@ -94,6 +94,7 @@ OPERATOR_RETRY_MAX_SECONDS = 900.0
 OPERATOR_REFRESH_INTERVAL_SECONDS = 900.0
 COMMAND_SYNC_RETRY_INITIAL_SECONDS = 120.0
 COMMAND_SYNC_RETRY_MAX_SECONDS = 900.0
+COMMAND_SYNC_TIMEOUT_SECONDS = 30.0
 QUERY_MEMBERS_BATCH_SIZE = 100
 SEEN_AUDIT_IDS_MAX = 2_000
 MEMBER_LOOKUP_TIMEOUT_SECONDS = 5.0
@@ -3959,11 +3960,12 @@ class DiscordPyClient(discord.Client):
         self._on_config_updated = on_config_updated
         self._enqueue_test_alerts = enqueue_test_alerts
         self._enqueue_audit_alert = enqueue_audit_alert
-        self._apply_lock = asyncio.Lock()
+        self.apply_lock = asyncio.Lock()
         self.runtime: WatcherRuntime | None = None
         self._ready_once = False
         self._gateway_connected = False
         self._synced_guild_ids: set[int] = set()
+        self._syncing_guild_ids: set[int] = set()
         self._sync_failures: dict[int, tuple[int, float]] = {}  # how many, when to retry
         self.operator_ids: frozenset[str] = frozenset()
         self._operator_lookup_failures = 0
@@ -4028,37 +4030,71 @@ class DiscordPyClient(discord.Client):
             return
         await self._lookup_operators()
 
-    def turn_off_untrusted_servers(self) -> bool:
-        """Save as turned off every joined server that lost host trust (e.g. team removal).
+    def _has_untrusted_owner(self, server_id: str) -> bool:
+        """Whether the watcher is in this server and its owner isn't one the host trusts."""
+        guild = super().get_guild(int(server_id))
+        if guild is None or guild.unavailable:
+            return False
+        owner_id = str(guild.owner_id) if guild.owner_id is not None else None
+        return not self.is_trusted_guild(server_id, owner_id)
 
-        Goes by the saved settings: a server that couldn't be applied yet isn't in `_config`.
+    def without_untrusted_servers(self, config: AppConfig) -> AppConfig:
+        """What may be watched of `config`: not the servers whose owner the host doesn't trust."""
+        if self._setup_controller is None or self.operator_lookup_pending:
+            return config
+        kept = tuple(s for s in config.servers if not self._has_untrusted_owner(s.id))
+        return config if len(kept) == len(config.servers) else replace(config, servers=kept)
+
+    async def stop_watching_untrusted_servers(self, *, refresh: bool = True) -> None:
+        """Turn off joined servers that lost host trust (handed over, or a team removal).
+
+        That is saved and lasts until an owner turns the server on again, so it takes a new
+        operator lookup: the new owner may have joined the team since the last one. If the lookup
+        fails, the server only isn't watched until one works.
         """
         ctrl = self._setup_controller
-        if ctrl is None or self.operator_lookup_pending:
-            return False
-        monitored_ids = {s.id for s in ctrl.current_config().servers}
-        changed = False
-        for guild in list(self.guilds):
-            sid = str(guild.id)
-            if guild.unavailable or sid not in monitored_ids:
-                continue
-            owner_id = str(guild.owner_id) if guild.owner_id is not None else None
-            if not self.is_trusted_guild(sid, owner_id):
-                ctrl.set_server_enabled(sid, enabled=False)
-                self._synced_guild_ids.discard(guild.id)
-                self._sync_failures.pop(guild.id, None)
-                self.tree.clear_commands(guild=guild)
-                changed = True
-                logger.info("guild_trust_revoked server=%s", sid)
-        return changed
-
-    async def _revoke_untrusted_monitored_guilds(self) -> None:
-        ctrl = self._setup_controller
-        if self.turn_off_untrusted_servers() and ctrl is not None:
-            latest_cfg = mask_config_for_intents(ctrl.current_config(), self.intents)
-            self._config = latest_cfg
+        if ctrl is None:
+            return
+        saved = ctrl.current_config()
+        if self.without_untrusted_servers(saved) is not saved and (
+            not refresh or await self._refresh_operators()
+        ):
+            saved = ctrl.current_config()
+            kept = {s.id for s in self.without_untrusted_servers(saved).servers}
+            for srv in saved.servers:
+                if srv.id not in kept:
+                    ctrl.set_server_enabled(srv.id, enabled=False)
+                    self._forget_command_sync(int(srv.id))
+                    logger.info("guild_trust_revoked server=%s", srv.id)
+        if self.without_untrusted_servers(self._config) is not self._config:
+            saved = mask_config_for_intents(ctrl.current_config(), self.intents)
+            self._config = self.without_untrusted_servers(saved)
+            if self.runtime is not None:
+                # Still saved as on: if a lookup clears them, catch-up starts from now.
+                for srv in saved.servers:
+                    if srv not in self._config.servers:
+                        self.runtime.note_enroll_failure(srv.id)
             if self._on_config_updated is not None:
-                await self._on_config_updated(latest_cfg)
+                await self._on_config_updated(self._config)
+
+    async def _refresh_operators(self) -> bool:
+        """Look up the operators now, unless a lookup is running or a failed one has to wait."""
+        ctrl = self._setup_controller
+        if ctrl is None or not ctrl.trusts_by_operator():
+            return True
+        waiting = self._operator_lookup_failures and self._mono_clock() < self._operator_retry_at
+        if self._operator_lookup_in_flight or waiting:
+            return False
+        self._operator_lookup_in_flight = True
+        try:
+            return await self._load_operator_ids()
+        finally:
+            self._operator_lookup_in_flight = False
+
+    def _forget_command_sync(self, guild_id: int) -> None:
+        self._synced_guild_ids.discard(guild_id)
+        self._sync_failures.pop(guild_id, None)
+        self.tree.clear_commands(guild=discord.Object(guild_id))
 
     async def _lookup_operators(self) -> None:
         """Look up the application's owner; after an earlier failure, enrol what it skipped."""
@@ -4073,7 +4109,7 @@ class DiscordPyClient(discord.Client):
                         if not guild.unavailable:
                             await self._sync_setup_commands_for_guild(guild)
                             await self._auto_enroll_guild(guild)
-                await self._revoke_untrusted_monitored_guilds()
+                await self.stop_watching_untrusted_servers(refresh=False)
         finally:
             self._operator_lookup_in_flight = False
 
@@ -4172,7 +4208,7 @@ class DiscordPyClient(discord.Client):
         summary: str,
     ) -> None:
         """Emit an un-suppressible audit trail alert before applying hot-reloaded config."""
-        async with self._apply_lock:
+        async with self.apply_lock:
             logger.info("setup_updated server=%s actor=%s", guild.id, actor_id)
             if self._setup_controller is not None:
                 new_config = self._setup_controller.current_config()
@@ -4202,7 +4238,7 @@ class DiscordPyClient(discord.Client):
         controller = self._setup_controller
         if controller is None:
             raise RuntimeError("Setup is unavailable in YAML config mode")
-        async with self._apply_lock:
+        async with self.apply_lock:
             # The server may have been handed over while this waited for its turn.
             owner_id = str(guild.owner_id) if guild.owner_id is not None else None
             if not is_server_owner(actor_id, owner_id) or not self.is_trusted_guild(
@@ -4244,11 +4280,11 @@ class DiscordPyClient(discord.Client):
                 self._config = old_config
                 # If this fails too, the saved settings are applied after the next poll.
                 with contextlib.suppress(Exception):
-                    self.turn_off_untrusted_servers()
-                    restored = mask_config_for_intents(controller.current_config(), self.intents)
-                    self._config = restored
+                    self._config = self.without_untrusted_servers(
+                        mask_config_for_intents(controller.current_config(), self.intents)
+                    )
                     if self._on_config_updated is not None:
-                        await self._on_config_updated(restored)
+                        await self._on_config_updated(self._config)
                 raise
             return summary
 
@@ -4307,15 +4343,17 @@ class DiscordPyClient(discord.Client):
         ]
 
     async def _sync_setup_commands_for_guild(self, guild: discord.Guild) -> None:
-        if guild.id in self._synced_guild_ids:
+        if guild.id in self._synced_guild_ids or guild.id in self._syncing_guild_ids:
             return
         raw_owner = getattr(guild, "owner_id", None)
         owner_id = str(raw_owner) if raw_owner is not None else None
         if not self.is_trusted_guild(str(guild.id), owner_id):
             return
+        self._syncing_guild_ids.add(guild.id)
         try:
             self.tree.copy_global_to(guild=guild)
-            await self.tree.sync(guild=guild)
+            async with asyncio.timeout(COMMAND_SYNC_TIMEOUT_SECONDS):  # polls wait for this
+                await self.tree.sync(guild=guild)
             self._synced_guild_ids.add(guild.id)
             if self._sync_failures.pop(guild.id, None) is not None:
                 logger.info("slash_command_sync_recovered server=%s", guild.id)
@@ -4333,6 +4371,8 @@ class DiscordPyClient(discord.Client):
                 guild.id,
                 type(exc).__name__,
             )
+        finally:
+            self._syncing_guild_ids.discard(guild.id)
 
     @property
     def watcher_user_id(self) -> str:
@@ -4630,6 +4670,8 @@ class DiscordPyClient(discord.Client):
         for guild in self.guilds:
             if not guild.unavailable:
                 await self._sync_setup_commands_for_guild(guild)
+        # Before the catch-up: no event says which servers changed hands during a disconnect.
+        await self.stop_watching_untrusted_servers()
         if self.runtime is not None:
             for srv in self._config.servers:
                 await self.runtime.run_audit_catchup(srv.id)
@@ -4655,24 +4697,26 @@ class DiscordPyClient(discord.Client):
             try:
                 preset_bots, _ = await _detect_guild_bots(guild, self.watcher_user_id)
                 preset_keys = tuple(b.preset_key for b in preset_bots if b.preset_key is not None)
-                new_cfg, enrolled = ctrl.auto_enroll_guild(
-                    sid,
-                    # Asked again: the server may have been handed over during the scan.
-                    owner_id=str(guild.owner_id) if guild.owner_id is not None else None,
-                    operator_ids=self.operator_ids,
-                    detected_presets=preset_keys,
-                )
-                self._enroll_retry_ids.discard(guild.id)
-                if enrolled:
-                    logger.info(
-                        "guild_auto_enrolled server=%s presets=%d", guild.id, len(preset_keys)
+                # Not while a `/setup` change may still be undone: that restores all settings.
+                async with self.apply_lock:
+                    new_cfg, enrolled = ctrl.auto_enroll_guild(
+                        sid,
+                        # Asked again: the server may have been handed over since the scan began.
+                        owner_id=str(guild.owner_id) if guild.owner_id is not None else None,
+                        operator_ids=self.operator_ids,
+                        detected_presets=preset_keys,
                     )
-                    new_cfg = mask_config_for_intents(new_cfg, self.intents)
-                    self._config = new_cfg
-                    if self._on_config_updated is not None:
-                        await self._on_config_updated(new_cfg)
-                    if self.runtime is not None:
-                        await self.runtime.run_audit_catchup(sid)
+                    self._enroll_retry_ids.discard(guild.id)
+                    if enrolled:
+                        logger.info(
+                            "guild_auto_enrolled server=%s presets=%d", guild.id, len(preset_keys)
+                        )
+                        new_cfg = mask_config_for_intents(new_cfg, self.intents)
+                        self._config = new_cfg
+                        if self._on_config_updated is not None:
+                            await self._on_config_updated(new_cfg)
+                if enrolled and self.runtime is not None:
+                    await self.runtime.run_audit_catchup(sid)
             except Exception as exc:
                 self._note_enroll_failure(guild.id, exc)
 
@@ -4698,17 +4742,9 @@ class DiscordPyClient(discord.Client):
             return
         if self.operator_lookup_pending:
             return
-        self._synced_guild_ids.discard(after.id)
-        self._sync_failures.pop(after.id, None)
-        self.tree.clear_commands(guild=after)
-        # The saved settings: a server that couldn't be applied yet isn't in `_config`.
-        if any(s.id == sid for s in self._setup_controller.current_config().servers):
-            new_cfg, _ = self._setup_controller.set_server_enabled(sid, enabled=False)
-            new_cfg = mask_config_for_intents(new_cfg, self.intents)
-            self._config = new_cfg
-            if self._on_config_updated is not None:
-                await self._on_config_updated(new_cfg)
-            logger.info("guild_ownership_trust_revoked server=%s", sid)
+        self._forget_command_sync(after.id)
+        await self.stop_watching_untrusted_servers()
+        await self._sync_setup_commands_for_guild(after)  # if that found the owner to be trusted
 
     async def on_guild_channel_update(
         self, before: discord.abc.GuildChannel, after: discord.abc.GuildChannel
@@ -4759,16 +4795,15 @@ class DiscordPyClient(discord.Client):
         if self.runtime is not None:
             self.runtime.mark_catchup_pending((str(guild.id),))
         _note_gateway_state_change(self.runtime)
-        if self.runtime is not None:
-            await self.runtime.handle_guild_available(str(guild.id))
         if self._gateway_connected:  # while connecting, on_ready does this for every server
+            await self.stop_watching_untrusted_servers()
+            if self.runtime is not None:
+                await self.runtime.handle_guild_available(str(guild.id))
             await self._sync_setup_commands_for_guild(guild)
             await self._auto_enroll_guild(guild)
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:
-        self._synced_guild_ids.discard(guild.id)
-        self._sync_failures.pop(guild.id, None)
-        self.tree.clear_commands(guild=guild)
+        self._forget_command_sync(guild.id)
         if self.runtime is not None:
             self.runtime.forget_enroll_failure(str(guild.id))
             await self.runtime.handle_guild_remove(str(guild.id), server_name=guild.name)

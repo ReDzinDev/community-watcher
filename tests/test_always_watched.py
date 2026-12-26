@@ -23,6 +23,7 @@ from community_watcher.delivery.base import Delivered
 from community_watcher.delivery.outbox import DeliveryManager
 from community_watcher.gateway import (
     SETUP_NOT_ACTIVE_YET,
+    AuditEntry,
     ChannelMessage,
     DiscordPyClient,
     GuildSnapshot,
@@ -77,6 +78,8 @@ class _Client(DiscordPyClient):
     dms: list[str]
     synced: list[int]
     sync_error: Exception | None = None
+    operators: frozenset[str] | None = frozenset({OWNER_ID})  # None: Discord doesn't answer
+    kicks: tuple[AuditEntry, ...] = ()
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -123,8 +126,17 @@ class _Client(DiscordPyClient):
     async def query_members_with_presences(self, server_id: str, user_ids: Any) -> Any:
         return dict.fromkeys(user_ids, PresenceState.ONLINE)
 
+    async def application_info(self) -> Any:
+        operators = type(self).operators
+        if operators is None:
+            raise TimeoutError("secret text")
+        accepted = discord.TeamMembershipState.accepted
+        members = [SimpleNamespace(id=int(o), membership_state=accepted) for o in operators]
+        return SimpleNamespace(team=SimpleNamespace(owner_id=None, members=members))
+
     async def fetch_audit_logs(self, server_id: str, **kwargs: Any) -> Any:
-        return []
+        after = int(kwargs.get("after_id") or 0)
+        return [e for e in type(self).kicks if int(e.entry_id) > after]
 
     async def fetch_channel_history_first_read(self, *args: Any, **kwargs: Any) -> Any:
         return list[ChannelMessage]()
@@ -685,7 +697,7 @@ def test_setup_change_waiting_its_turn_is_refused_once_the_server_was_handed_ove
     async def _script(client: _Client) -> None:
         await client.on_ready()
         started = _never_watch(monkeypatch, SERVER_ID)
-        lock = cast(Any, client)._apply_lock
+        lock = client.apply_lock
         async with lock:  # another change is still being applied
             waiting = asyncio.create_task(
                 client.apply_setup_mutation(
@@ -702,6 +714,153 @@ def test_setup_change_waiting_its_turn_is_refused_once_the_server_was_handed_ove
         assert client.watched() == set()
 
     _run_watcher(tmp_path, monkeypatch, _script, guild)
+
+
+@pytest.mark.parametrize("lookup", ["works", "fails-first"])
+def test_server_handed_to_a_new_team_member_is_not_turned_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lookup: str
+) -> None:
+    """Turning off is saved, so a list of operators from before they joined isn't enough."""
+    guild = _Guild()
+
+    async def _script(client: _Client) -> None:
+        now = [1000.0]
+        cast(Any, client)._mono_clock = lambda: now[0]
+        await client.on_ready()
+        ctrl = client.setup_controller
+        assert ctrl is not None
+        session = type(client)
+        session.operators = frozenset({OWNER_ID, STRANGER_ID}) if lookup == "works" else None
+        await client.on_disconnect()
+        guild.owner_id = int(STRANGER_ID)
+        await client.on_ready()
+        await client.polls(2)
+        assert [s.id for s in ctrl.current_config().servers] == [SERVER_ID]  # still set up
+
+        if lookup == "fails-first":
+            assert client.watched() == set()  # nobody can say yet whether it is trusted
+            # Catch-up will start from here, so what happens meanwhile is still reported.
+            store = cast(Any, client.runtime)._store
+            assert store.get_meta(f"enroll_failed_since:{SERVER_ID}") is not None
+            session.operators = frozenset({OWNER_ID, STRANGER_ID})
+            now[0] += 900.0
+            await client.polls(2)
+        assert client.watched() == {SERVER_ID}
+
+    _run_watcher(tmp_path, monkeypatch, _script, guild)
+
+
+@pytest.mark.parametrize("returns", ["new-session", "available"])
+def test_nothing_is_reported_from_a_server_handed_over_while_out_of_reach(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, returns: str
+) -> None:
+    guild = _Guild()
+
+    async def _script(client: _Client) -> None:
+        await client.on_ready()
+        await client.polls(1)
+        cursor = cast(Any, client.runtime)._store.get_audit_cursor(SERVER_ID)
+        type(client).kicks = (
+            AuditEntry(
+                entry_id=str(int(cursor) + 1),
+                action="kick",
+                target_id=WICK_ID,
+                actor_id=STRANGER_ID,
+                actor_name="Someone",
+                created_at=dt.datetime.now(dt.UTC),
+            ),
+        )
+        if returns == "new-session":
+            await client.on_disconnect()
+            guild.owner_id = int(STRANGER_ID)
+            await client.on_guild_available(cast(Any, guild))  # discord.py sends this first
+            await client.on_ready()
+        else:
+            guild.unavailable = True
+            await client.on_guild_unavailable(cast(Any, guild))
+            guild.unavailable = False
+            guild.owner_id = int(STRANGER_ID)
+            await client.on_guild_available(cast(Any, guild))
+        await client.polls(1)
+        await asyncio.sleep(0.1)
+        assert client.watched() == set()
+        assert client.told("Wick") == 0
+
+    _run_watcher(tmp_path, monkeypatch, _script, guild)
+
+
+def test_change_in_one_server_does_not_start_watching_another_that_lost_its_trust(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first, second = _Guild(), _Guild(OTHER_SERVER_ID)
+
+    async def _script(client: _Client) -> None:
+        guilds = cast(Any, client)._connection._guilds
+        del guilds[second.id]
+        await client.on_ready()
+        started = _never_watch(monkeypatch, OTHER_SERVER_ID)
+        guilds[second.id] = second
+        _break_apply(monkeypatch, "update_destinations", times=1, error=LOCKED)
+        await client.on_guild_join(cast(Any, second))
+        second.owner_id = int(STRANGER_ID)
+        await client.apply_setup_mutation(
+            guild=cast(Any, first),
+            actor_id=OWNER_ID,
+            mutate=lambda c: c.add_bot(SERVER_ID, ref="dyno"),
+        )
+        await client.polls(2)
+        assert started == []
+        assert client.watched() == {SERVER_ID}
+
+    _run_watcher(tmp_path, monkeypatch, _script, first, second)
+
+
+@pytest.mark.parametrize("change", ["modules", "first-destination"])
+def test_server_set_up_while_a_change_is_being_undone_keeps_its_alerts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    first, second = _Guild(), _Guild(OTHER_SERVER_ID)
+
+    async def _script(client: _Client) -> None:
+        guilds = cast(Any, client)._connection._guilds
+        del guilds[first.id], guilds[second.id]
+        await client.on_ready()  # nothing set up yet, so there is no alert destination
+        ctrl = client.setup_controller
+        assert ctrl is not None and ctrl.current_config().alerts == ()
+        original = DeliveryManager.update_destinations
+        waiting, resume = asyncio.Event(), asyncio.Event()
+
+        async def _fail_later(self: Any, *args: Any, **kwargs: Any) -> None:
+            monkeypatch.setattr(DeliveryManager, "update_destinations", original)
+            waiting.set()
+            await resume.wait()
+            raise LOCKED
+
+        def _mutate(c: SetupController) -> tuple[AppConfig, str]:
+            if change == "modules":
+                return c.update_modules(bot_watch=False)
+            return c.add_dm_user(STRANGER_ID)
+
+        monkeypatch.setattr(DeliveryManager, "update_destinations", _fail_later)
+        change_task = asyncio.create_task(
+            client.apply_setup_mutation(guild=cast(Any, first), actor_id=OWNER_ID, mutate=_mutate)
+        )
+        await waiting.wait()
+        guilds.update({first.id: first, second.id: second})
+        joining = asyncio.create_task(client.on_guild_join(cast(Any, second)))
+        await asyncio.sleep(0.05)
+        resume.set()
+        with pytest.raises(sqlite3.OperationalError):
+            await change_task
+        await joining
+        await client.polls(2)
+
+        assert OTHER_SERVER_ID in client.watched()
+        config = client.current_config
+        assert config.modules.bot_watch.enabled
+        assert [cast(Any, dest).users for dest in config.alerts] == [(OWNER_ID,)]
+
+    _run_watcher(tmp_path, monkeypatch, _script, first, second)
 
 
 # --- `/setup` commands Discord didn't accept ---
@@ -743,3 +902,29 @@ def test_failed_command_sync_is_retried_with_growing_pauses(
         f"slash_command_sync_failed server={SERVER_ID} error=TimeoutError",
         f"slash_command_sync_recovered server={SERVER_ID}",
     ]
+
+
+def test_command_syncs_for_one_server_do_not_overlap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    guild = _Guild()
+
+    async def _script(client: _Client) -> None:
+        answered = asyncio.Event()
+        calls: list[int] = []
+
+        async def _slow(*, guild: Any = None) -> list[Any]:
+            calls.append(guild.id)
+            await answered.wait()
+            return []
+
+        cast(Any, client.tree).sync = _slow
+        ready = asyncio.create_task(client.on_ready())
+        while not calls:
+            await asyncio.sleep(0.01)
+        await client.retry_operator_lookup()
+        answered.set()
+        await ready
+        assert calls == [guild.id]
+
+    _run_watcher(tmp_path, monkeypatch, _script, guild)
