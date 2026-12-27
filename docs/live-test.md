@@ -1,0 +1,93 @@
+# Live test
+
+The live test shows that Watcher works on the real Discord. Run it before a release. It takes about 45 minutes, plus about 15 minutes to prepare the first time. Your own part is about 10 minutes of clicking and typing in 16 short steps. The rest is waiting.
+
+A small program does the work: it starts Watcher, and a second bot (the helper) changes roles, kicks, posts and goes offline. The program looks for Watcher's alert after each action and measures how long it took.
+
+## Before you start
+
+You need a computer with Python and this repository installed as in CI (`.github/workflows/ci.yml`), and a second Discord account. Without a second account five checks are skipped.
+
+1. **Test server** (2 min). Create a new, empty server with your own account and let your second account join. Turn on Developer Mode in Discord's settings (Advanced), right-click the server and copy its ID. The helper kicks people here, so never use a server that matters.
+2. **Alert server** (2 min). Create another server with one text channel, for example `#alerts`. In the channel's settings, under Integrations, create a webhook and copy its link.
+3. **Watcher's bot** (2 min). In the [Developer Portal](https://discord.com/developers/applications), create an application. On its Bot page, turn on **Presence Intent**, leave the other two off, and create a token.
+4. **Helper bot** (2 min). Create a second application with the same account. On its Bot page, turn on **Message Content Intent** and create a token. The helper needs it to read the alerts.
+5. **Heartbeat** (2 min, optional). At a service such as healthchecks.io, create a check that expects a ping every 3 minutes, with 1 minute of grace. Copy its ping link.
+6. **Slack and Telegram** (optional). A Slack webhook link, or a Telegram bot token and a chat ID.
+
+Put each token and link in a file of its own, outside the repository. Never paste one into a chat, a command or an issue.
+
+## Run it
+
+From the root of the repository:
+
+```bash
+python -m scripts.live_test --server <test server ID> \
+  --watcher-token-file <file> --helper-token-file <file> \
+  --alert-webhook-file <file> --heartbeat-file <file>
+```
+
+For Slack, add `--slack-webhook-file`. For Telegram, add `--telegram-token-file` and `--telegram-chat`.
+
+It first prints a link that adds the helper to the alert server. After that, each step is written in the alert channel, with a ping for you. Open that channel and follow it.
+
+## Your steps
+
+| Step | What you do | What you should see | Time |
+|---|---|---|---|
+| 1 | Add Watcher to the test server | Five `[TEST]` alerts, then "Watching ..." | 30 s |
+| 2 | `/setup people add`, pick your second account | "Watcher setup updated" | 20 s |
+| 3 | Add the helper bot to the test server | A HIGH alert about the new bot | 30 s |
+| 4 | Confirm the test server's name with ✅ | | 10 s |
+| 5 | Give your second account a role with Administrator | A HIGH alert | 1 min |
+| 6 | As your second account, `/setup status` | It answers that only the server owner can | 1 min |
+| 7 | Add the security bot (Beemo) | A LOW alert about the new bot | 30 s |
+| 8 | `/setup bot-detect` | "Watcher setup updated" | 10 s |
+| 9 | `/setup bot-add`, pick the helper bot | "Watcher setup updated" | 20 s |
+| 10 | `/setup test-alerts` | Five `[TEST]` alerts | 10 s |
+| 11 | `/setup status` | The person and both bots, no token or link | 30 s |
+| 12 | Look for the same alert in your direct messages, Slack and Telegram | One copy in each | 30 s |
+| 13 | Add the security bot again | "... is back" within 6 minutes | 30 s |
+| 14 | Join again with your second account | "... is back" within 6 minutes | 30 s |
+| | Wait about 15 minutes for the offline check | One MEDIUM alert, then a restart | |
+| 15 | Leave the server with your second account | A MEDIUM alert within 6 minutes | 20 s |
+| | Wait about 15 minutes | One RESOLVED alert | |
+| 16 | Watcher is stopped: wait for your heartbeat service's warning | A warning within about 5 minutes | 5 min |
+
+If the helper's role is too low to kick, one more step asks you to drag it to the top.
+
+A step that isn't done within 15 minutes is skipped. Its checks say "not run" and the rest goes on.
+
+## The result
+
+The table is printed at the end and saved as `results.md` and `results.json` in `data/live-test/<date>/`, which Git ignores. Both leave out names, IDs and secrets. The exit code is 0 only if every check passed that the kit can do.
+
+| Result | Meaning |
+|---|---|
+| passed | The right alert came once, in time |
+| late | It came after the allowed time |
+| missing | It never came |
+| duplicate | It came more than once |
+| wrong | It came, but with the wrong content, or you answered no |
+| couldn't look | The kit couldn't read the alerts long enough to tell |
+| not run | A step was skipped, or something needed for it wasn't set up |
+| not testable by a bot | See below |
+
+Copy the times and the date into [the feature map](feature-map.md). The other files in the folder, `watcher.log` and `watcher-data`, hold IDs and names. Delete them when you no longer need them.
+
+Afterwards, reset both bot tokens, and delete the two servers or keep them for the next run. To run it again, first remove Watcher and the security bot from the test server.
+
+## Safety
+
+- The helper changes things only in the server you name with `--server`. It refuses one with more than 8 members, one you don't own, and any run while it is in a third server. It asks you to confirm the server's name before its first change and counts the members again before each kick.
+- It never kicks you, the owner.
+- Its roles and its channel are called `cw-live-...`. It deletes them at the end, also after an error, and leaves the test server. If the program is killed, the next run deletes them.
+- Watcher gets only the settings it needs, not the rest of your environment.
+
+## What it can't test
+
+- **An announcement channel.** Only servers with Community turned on have one. Watcher treats it like the read-only channel that is tested.
+- **The container.** Watcher runs from the checkout. CI builds the image and runs `check` in it. The heartbeat check stops the program instead of using `docker stop`.
+- **Secrets in `/setup` replies.** Only the person who typed the command sees them. The unit tests cover this, and step 11 asks you to look.
+- **Times in direct messages, Slack and Telegram, and of the heartbeat warning.** You confirm that they arrive. The kit doesn't measure how fast.
+- **A ping on your phone.** Watcher pings the helper's own role in the alert server.
