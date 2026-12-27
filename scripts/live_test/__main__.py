@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import codecs
 import datetime as dt
 import json
 import logging
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 
 import discord
@@ -50,7 +51,33 @@ def _parse(argv: Sequence[str] | None) -> argparse.Namespace:
 
 
 def _read_secret(path: Path | None) -> str:
-    return "" if path is None else path.read_text(encoding="utf-8-sig").strip()
+    if path is None:
+        return ""
+    raw = path.read_bytes()
+    utf_16 = raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))  # `>` in PowerShell 5
+    try:
+        return raw.decode("utf-16" if utf_16 else "utf-8-sig").strip()
+    except UnicodeDecodeError:
+        raise Refused("One of the files isn't plain text.") from None
+
+
+async def prepare(bot: HelperBot, sleep: Callable[[float], Awaitable[None]] = asyncio.sleep) -> str:
+    """Get the helper into the alert server. Returns the role that Watcher will ping."""
+    await bot.look_around()
+    await bot.refuse_other_servers()
+    if bot.alert_server not in await bot.servers():
+        print(f"Add the helper bot to the alert server: {bot.invite_url(bot.alert_server)}")
+        while bot.alert_server not in await bot.servers():
+            await sleep(5)
+    for _ in range(15):  # the role comes a moment after the bot
+        role = await bot.alert_role()
+        if role is not None:
+            return role
+        await sleep(2)
+    raise Refused(
+        "The helper bot has no role of its own in the alert server. Remove it there, run this "
+        "again, and leave every permission ticked when you add it."
+    )
 
 
 async def _run(args: argparse.Namespace) -> int:
@@ -76,14 +103,8 @@ async def _run(args: argparse.Namespace) -> int:
     try:
         await api.login()
         bot = HelperBot(api, test_server=args.server, webhook_url=settings["DISCORD_ALERT_WEBHOOK"])
-        await bot.look_around()
-        await bot.refuse_other_servers()
-        if bot.alert_server not in await bot.servers():
-            print(f"Add the helper bot to the alert server: {bot.invite_url(bot.alert_server)}")
-            while bot.alert_server not in await bot.servers():
-                await asyncio.sleep(5)
+        settings["DISCORD_WEBHOOK_MENTION_ROLE"] = await prepare(bot)
         settings["DISCORD_DM_USERS"] = bot.owner_id
-        settings["DISCORD_WEBHOOK_MENTION_ROLE"] = await bot.alert_role() or ""
         await bot.set_online(True)
 
         run_dir.mkdir(parents=True)

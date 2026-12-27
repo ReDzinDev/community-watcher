@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 from aiohttp import web
 from discord.http import Route
-from scripts.live_test.__main__ import main, saver
+from scripts.live_test.__main__ import main, prepare, saver
 from scripts.live_test.helper_bot import (
     YES,
     ContentHidden,
@@ -60,7 +60,7 @@ def _run(tmp_path: Path, **world_options: Any) -> tuple[Report, World]:
     return _run_in(world), world
 
 
-def _run_in(world: World) -> Report:
+def _run_in(world: World, secrets: tuple[str, ...] = (SECRET, WEBHOOK_URL)) -> Report:
     async def _go() -> Report:
         bot = HelperBot(world, test_server=TEST_SERVER, webhook_url=WEBHOOK_URL)
         await bot.look_around()
@@ -69,7 +69,7 @@ def _run_in(world: World) -> Report:
             bot,
             world.watcher,
             Settings(WATCHER, "Beemo", BEEMO, BEEMO, has_slack=True, has_heartbeat=True),
-            secrets=[SECRET, WEBHOOK_URL],
+            secrets=list(secrets),
             run_dir=world.tmp_path,
             save=lambda _: None,
             clock=world.time.clock(),
@@ -88,7 +88,7 @@ def _changes_in_test_server(world: World) -> list[tuple[str, str]]:
     return [
         (method, path)
         for method, path in world.requests
-        if method != "GET" and ALERT_CHANNEL not in path
+        if method != "GET" and ALERT_CHANNEL not in path and not path.startswith("/users/@me")
     ]
 
 
@@ -108,7 +108,28 @@ def test_a_good_watcher_passes_every_check(tmp_path: Path) -> None:
     assert TEST_SERVER not in world.helper_servers
     assert "/setup people add" in world.steps[1]  # the first thing typed in Discord
     assert len(world.steps) == 16
-    assert world.time.now < 40 * 60
+    assert world.time.now < 45 * 60
+    # The bot stayed offline while Watcher could have reported it a second time.
+    said = {m["content"]: int(m["id"]) for m in world.messages}
+    start = next(i for text, i in said.items() if "Starting Watcher again" in text)
+    end = next(i for text, i in said.items() if "online again. One RESOLVED" in text)
+    assert end >= id_after(start, 300)
+
+
+def test_a_slow_audit_log_is_waited_for(tmp_path: Path) -> None:
+    report, _ = _run(tmp_path, audit_log_behind=12.0)
+    assert failed(report.results) == ["telegram"]
+
+
+def test_it_waits_for_its_role_in_the_alert_server(tmp_path: Path) -> None:
+    async def _prepare(role_after: float) -> str:
+        world = World(tmp_path, helper_has_role_after=role_after)
+        bot = HelperBot(world, test_server=TEST_SERVER, webhook_url=WEBHOOK_URL)
+        return await prepare(bot, world.time.sleep)
+
+    assert asyncio.run(_prepare(10)) == "9"
+    with pytest.raises(Refused, match="no role of its own"):
+        asyncio.run(_prepare(1000))
 
 
 def test_every_live_check_of_the_verify_skill_is_in_the_kit() -> None:
@@ -207,6 +228,20 @@ def test_nothing_passes_that_could_not_be_read(tmp_path: Path, moment: str) -> N
     }
 
 
+def test_the_run_ends_if_the_alerts_cannot_be_read_any_more(tmp_path: Path) -> None:
+    report, _ = _run(tmp_path, unreadable_after="Your second account left")
+    assert report.stopped_because == ""
+    assert _with(report, Status.COULD_NOT_LOOK) == {
+        "bot-offline",
+        "bot-online",
+        "person-left",
+        "person-while-down",
+        "post-while-down",
+        "restart-notice",
+        "restart-quiet",
+    }
+
+
 def test_hidden_alert_text_stops_the_run(tmp_path: Path) -> None:
     report, world = _run(tmp_path, content_visible=False)
     assert "Message Content Intent" in report.stopped_because
@@ -232,8 +267,8 @@ def test_watcher_that_stops_by_itself_ends_the_run(tmp_path: Path) -> None:
         ({"member_count": 9}, "9 members"),
         ({"member_count": None}, "didn't say how many"),
         ({"other_servers": ("400000000000000003",)}, "1 other server"),
-        ({"answers_no": ("Right server?",)}, "didn't confirm"),
-        ({"ignored_steps": ("Right server?",)}, "didn't confirm"),
+        ({"answers_no": ("This test will use",)}, "didn't confirm"),
+        ({"ignored_steps": ("This test will use",)}, "didn't confirm"),
     ],
 )
 def test_it_changes_nothing_in_a_server_it_refuses(
@@ -242,6 +277,7 @@ def test_it_changes_nothing_in_a_server_it_refuses(
     report, world = _run(tmp_path, **options)
     assert why in report.stopped_because
     assert _changes_in_test_server(world) == []
+    assert TEST_SERVER not in world.helper_servers  # it doesn't stay there either
 
 
 def test_it_refuses_alerts_inside_the_test_server_and_kicking_the_owner(tmp_path: Path) -> None:
@@ -311,6 +347,16 @@ def test_steps_nobody_does_are_not_run_and_the_rest_goes_on(tmp_path: Path) -> N
     assert report.results["post-while-down"].status is Status.PASSED
 
 
+def test_samples_nobody_asked_for_are_not_missing(tmp_path: Path) -> None:
+    report, _ = _run(tmp_path, ignored_steps=("Type `/setup test-alerts`",))
+    assert _with(report, Status.NOT_RUN) == {"setup-test-alerts", "telegram"}
+
+
+def test_the_person_sees_who_will_be_kicked(tmp_path: Path) -> None:
+    _, world = _run(tmp_path, answers_no=("This test will use",))
+    assert "It will kick **Second**" in next(s for s in world.steps if "This test will use" in s)
+
+
 def test_a_no_is_not_a_pass(tmp_path: Path) -> None:
     report, _ = _run(tmp_path, answers_no=("also arrive", "Did it?"), helper_low_rank=True)
     assert _with(report, Status.WRONG) == {"dm", "slack", "heartbeat"}
@@ -321,6 +367,11 @@ def test_a_secret_in_the_log_is_found(tmp_path: Path) -> None:
     report, _ = _run(tmp_path, secret_in_log=SECRET)
     assert report.results["secrets"].status is Status.WRONG
     assert SECRET not in report.results["secrets"].note
+
+
+def test_a_secret_that_cannot_be_searched_for_is_no_pass(tmp_path: Path) -> None:
+    report = _run_in(World(tmp_path), secrets=(SECRET, "https://ping.example.com/a"))
+    assert report.results["secrets"].status is Status.COULD_NOT_LOOK
 
 
 def test_the_saved_result_names_nobody(tmp_path: Path) -> None:
@@ -342,13 +393,13 @@ def test_the_saved_result_names_nobody(tmp_path: Path) -> None:
 
 START_ID = 1_400_000_000_000_000_000
 EXPECTED = Expectation(
-    START_ID, 10.0, words=("removed from", "42"), needs=("kicked by",), severity="HIGH",
-    mention=True,
+    START_ID, 10.0, words=("removed from", "42"), severity="HIGH", mention=True,
+    needs={"who did it": f"kicked by Z ({OWNER})"},
 )  # fmt: skip
 
 
 def _alert(
-    after: float, text: str = "X removed from Y\nX (42): kicked by Z", **changes: Any
+    after: float, text: str = f"X removed from Y\nX (42): kicked by Z ({OWNER})", **changes: Any
 ) -> SeenAlert:
     alert = SeenAlert(id_after(START_ID, after), "HIGH", False, True, text)
     return replace(alert, **changes)
@@ -373,6 +424,12 @@ def _alert(
 )
 def test_judging(alerts: list[SeenAlert], looked_for: float, status: Status) -> None:
     assert judge(EXPECTED, alerts, id_after(START_ID, looked_for)).status is status
+
+
+def test_what_an_alert_lacks_is_told_without_ids() -> None:
+    result = judge(EXPECTED, [_alert(3, "X removed from Y\nX (42)")], id_after(START_ID, 200))
+    assert result.status is Status.WRONG
+    assert "who did it" in result.note and OWNER not in result.note
 
 
 def test_an_alert_that_comes_too_early_is_wrong() -> None:
@@ -479,6 +536,7 @@ def test_watcher_process_runs_the_checkout_with_only_its_own_settings(
     watcher = WatcherProcess(tmp_path, {})
     code, out = asyncio.run(watcher.cli("permissions", "--application-id", WATCHER))
     assert code == 0 and "Permissions integer: 66688" in out
+    assert b"Permissions integer" in watcher.written()["watcher.log"]  # searched for secrets
 
     assert not watcher.stopped_by_itself
     watcher.start()  # no token among its settings: it stops before it connects anywhere
@@ -490,15 +548,17 @@ def test_watcher_process_runs_the_checkout_with_only_its_own_settings(
     assert not watcher.stopped_by_itself
 
 
-def test_secret_parts_leave_out_public_ids() -> None:
+def test_secret_parts() -> None:
     bot_part = base64.b64encode(WATCHER.encode()).decode().rstrip("=")
     token = f"{bot_part}.FAKE12.FAKE_dummy-part-that-is-secret"
     heartbeat = "https://hc-ping.example.com/fake-uuid-123"
-    assert secret_parts(["\ufeff" + token, WEBHOOK_URL, heartbeat]) == [
-        "FAKE_dummy-part-that-is-secret",
-        "FAKE_WEBHOOK_SECRET_VALUE",
-        "fake-uuid-123",
-    ]
+    # Public IDs are left out: Watcher may write those.
+    assert secret_parts("\ufeff" + token) == ["FAKE_dummy-part-that-is-secret"]
+    assert secret_parts(WEBHOOK_URL) == ["FAKE_WEBHOOK_SECRET_VALUE"]
+    assert secret_parts(heartbeat) == ["fake-uuid-123"]
+    assert secret_parts("https://ping.example.com/fake123456") == ["fake123456"]
+    assert "fake123" in secret_parts("https://ping.example.com/?t=fake123")
+    assert secret_parts("https://ping.example.com/") == []
     assert bot_id_from_token(token) == WATCHER
     with pytest.raises(ValueError, match="isn't a Discord bot token"):
         bot_id_from_token("FAKE")
@@ -506,8 +566,8 @@ def test_secret_parts_leave_out_public_ids() -> None:
 
 def test_bad_input_starts_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     part = base64.b64encode(WATCHER.encode()).decode().rstrip("=")
-    for name, text in (("token", f"{part}.FAKE.FAKE_SECRET"), ("webhook", WEBHOOK_URL)):
-        (tmp_path / name).write_text(text, encoding="utf-8")
+    (tmp_path / "token").write_text(f"{part}.FAKE.FAKE_SECRET", encoding="utf-16")  # PowerShell
+    (tmp_path / "webhook").write_text(WEBHOOK_URL, encoding="utf-8")
     args = ["--server", TEST_SERVER, "--watcher-token-file", str(tmp_path / "token")]
     args += ["--helper-token-file", str(tmp_path / "token"), "--alert-webhook-file"]
     assert main([*args, str(tmp_path / "webhook")]) == 2  # the same bot twice

@@ -15,16 +15,14 @@ You need a computer with Python and this repository installed as in CI (`.github
 5. **Heartbeat** (2 min, optional). At a service such as healthchecks.io, create a check that expects a ping every 3 minutes, with 1 minute of grace. Copy its ping link.
 6. **Slack and Telegram** (optional). A Slack webhook link, or a Telegram bot token and a chat ID.
 
-Put each token and link in a file of its own, outside the repository. Never paste one into a chat, a command or an issue.
+Put each token and link in a text file of its own, outside the repository, with nothing else in it. Never paste one into a chat, a command or an issue.
 
 ## Run it
 
 From the root of the repository:
 
-```bash
-python -m scripts.live_test --server <test server ID> \
-  --watcher-token-file <file> --helper-token-file <file> \
-  --alert-webhook-file <file> --heartbeat-file <file>
+```text
+python -m scripts.live_test --server ID --watcher-token-file FILE --helper-token-file FILE --alert-webhook-file FILE --heartbeat-file FILE
 ```
 
 For Slack, add `--slack-webhook-file`. For Telegram, add `--telegram-token-file` and `--telegram-chat`.
@@ -38,20 +36,20 @@ It first prints a link that adds the helper to the alert server. After that, eac
 | 1 | Add Watcher to the test server | Five `[TEST]` alerts, then "Watching ..." | 30 s |
 | 2 | `/setup people add`, pick your second account | "Watcher setup updated" | 20 s |
 | 3 | Add the helper bot to the test server | A HIGH alert about the new bot | 30 s |
-| 4 | Confirm the test server's name with ✅ | | 10 s |
-| 5 | Give your second account a role with Administrator | A HIGH alert | 1 min |
-| 6 | As your second account, `/setup status` | It answers that only the server owner can | 1 min |
-| 7 | Add the security bot (Beemo) | A LOW alert about the new bot | 30 s |
-| 8 | `/setup bot-detect` | "Watcher setup updated" | 10 s |
-| 9 | `/setup bot-add`, pick the helper bot | "Watcher setup updated" | 20 s |
+| 4 | Confirm the test server and who will be kicked with ✅ | | 10 s |
+| 5 | `/setup bot-add`, pick the helper bot | "Watcher setup updated" | 20 s |
+| 6 | Give your second account a role with Administrator | A HIGH alert | 1 min |
+| 7 | As your second account, `/setup status` | It answers that only the server owner can | 1 min |
+| 8 | Add the security bot (Beemo) | A LOW alert about the new bot | 30 s |
+| 9 | `/setup bot-detect` | "Watcher setup updated" | 10 s |
 | 10 | `/setup test-alerts` | Five `[TEST]` alerts | 10 s |
 | 11 | `/setup status` | The person and both bots, no token or link | 30 s |
 | 12 | Look for the same alert in your direct messages, Slack and Telegram | One copy in each | 30 s |
 | 13 | Add the security bot again | "... is back" within 6 minutes | 30 s |
 | 14 | Join again with your second account | "... is back" within 6 minutes | 30 s |
-| | Wait about 15 minutes for the offline check | One MEDIUM alert, then a restart | |
+| | Wait about 10 minutes for the offline check | One MEDIUM alert, then a restart | |
 | 15 | Leave the server with your second account | A MEDIUM alert within 6 minutes | 20 s |
-| | Wait about 15 minutes | One RESOLVED alert | |
+| | Wait about 20 minutes | One RESOLVED alert | |
 | 16 | Watcher is stopped: wait for your heartbeat service's warning | A warning within about 5 minutes | 5 min |
 
 If the helper's role is too low to kick, one more step asks you to drag it to the top.
@@ -81,6 +79,7 @@ Afterwards, reset both bot tokens, and delete the two servers or keep them for t
 
 - The helper changes things only in the server you name with `--server`. It refuses one with more than 8 members, one you don't own, and any run while it is in a third server. It asks you to confirm the server's name before its first change and counts the members again before each kick.
 - It never kicks you, the owner.
+- If you answer no at step 4, it changes nothing and leaves the server.
 - Its roles and its channel are called `cw-live-...`. It deletes them at the end, also after an error, and leaves the test server. If the program is killed, the next run deletes them.
 - Watcher gets only the settings it needs, not the rest of your environment.
 

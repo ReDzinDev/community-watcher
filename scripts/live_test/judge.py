@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 DISCORD_EPOCH_MS = 1_420_070_400_000
@@ -60,7 +60,8 @@ class Expectation:
     start_id: int  # Discord ID of the action, or of the message sent just before it
     within: float
     words: tuple[str, ...] = ()  # all of these identify the alert
-    needs: tuple[str, ...] = ()  # and it is wrong without these
+    # It is wrong without these. The key says what it is, for the result: the text can be an ID.
+    needs: Mapping[str, str] = field(default_factory=dict[str, str])
     severity: str | None = None
     mention: bool = False
     is_test: bool = False
@@ -140,7 +141,9 @@ def _faults(exp: Expectation, alert: SeenAlert) -> list[str]:
         faults.append(f"it is {alert.severity or 'unmarked'}, not {exp.severity}")
     if alert.mention != exp.mention:
         faults.append("it pings nobody" if exp.mention else "it pings somebody")
-    faults.extend(f"it doesn't say {need!r}" for need in exp.needs if need not in alert.text)
+    faults.extend(
+        f"it doesn't show {what}" for what, text in exp.needs.items() if text not in alert.text
+    )
     return faults
 
 

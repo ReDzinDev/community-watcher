@@ -122,6 +122,8 @@ class World:
     other_servers: tuple[str, ...] = ()
     watcher_dies_at: float | None = None
     helper_starts_in: tuple[str, ...] = (ALERT_SERVER,)
+    audit_log_behind: float = 0.0
+    helper_has_role_after: float = 0.0
 
     def __post_init__(self) -> None:
         self.helper_servers = [*self.helper_starts_in, *self.other_servers]
@@ -194,7 +196,13 @@ class World:
         self.guild.audit_log.append(entry)
         number = {"kick": 20, "member_role_update": 25, "bot_add": 28}[action]
         self.audit.append(
-            {"id": entry_id, "action_type": number, "target_id": target, "user_id": actor}
+            {
+                "id": entry_id,
+                "action_type": number,
+                "target_id": target,
+                "user_id": actor,
+                "at": self.time.now,
+            }
         )
         # Watcher itself waits 5 seconds before it reads a new bot's permissions.
         self.watcher.live(5.3 if action == "bot_add" else 0.3, entry)
@@ -277,7 +285,9 @@ class World:
         reaction = rf"{alerts}/([0-9]+)/reactions/([^/]+)"
         servers = [{"id": server} for server in self.helper_servers]
         hook = {"id": WEBHOOK, "guild_id": ALERT_SERVER, "channel_id": ALERT_CHANNEL}
-        alert_roles = [{"id": ALERT_SERVER}, {"id": "9", "tags": {"bot_id": HELPER}}]
+        alert_roles: list[dict[str, Any]] = [{"id": ALERT_SERVER}]
+        if self.time.now >= self.helper_has_role_after:
+            alert_roles.append({"id": "9", "tags": {"bot_id": HELPER}})
         channels = [{"id": cid, "name": c["name"]} for cid, c in self.channels.items()]
         return (
             ("GET", "/users/@me", _always({"id": HELPER})),
@@ -344,13 +354,19 @@ class World:
 
     def _get_audit_log(self, params: dict[str, Any], **_: Any) -> dict[str, Any]:
         kind = params["action_type"]
-        entries = [e for e in reversed(self.audit) if e["action_type"] == kind]
+        newest = self.time.now - self.audit_log_behind
+        entries = [
+            {k: v for k, v in e.items() if k != "at"}
+            for e in reversed(self.audit)
+            if e["action_type"] == kind and e["at"] <= newest
+        ]
         return {"audit_log_entries": entries[: params["limit"]]}
 
     def _get_member(self, uid: str, **_: Any) -> dict[str, Any]:
         if uid not in self.members:
             raise DiscordError(404)
-        return {"user": {"id": uid}, "roles": sorted(self.members[uid])}
+        user = {"id": uid, "username": NAMES[uid], "global_name": None}
+        return {"user": user, "roles": sorted(self.members[uid])}
 
     def _kick(self, uid: str, **_: Any) -> None:
         self._need(KICK)

@@ -49,6 +49,7 @@ HEARTBEAT_WAIT = 720.0
 
 READ_EVERY = 2.0
 PERSON_WAIT = 900.0
+AUDIT_LOG_WAIT = 30.0
 
 GAP = "The run ended before this check."
 SKIPPED = "Nobody did this step in time."
@@ -160,7 +161,7 @@ class LiveTest:
         self._bot = bot
         self._watcher = watcher
         self._set = settings
-        self._secrets = secret_parts(secrets)
+        self._secrets = {secret: secret_parts(secret) for secret in secrets}
         self._dir = run_dir
         self._save = save
         self._clock = clock or Clock()
@@ -180,6 +181,7 @@ class LiveTest:
         self._second_account = False
         self._bot_watched = False
         self._helper_watched = False
+        self._restarted_at = 0.0
         self._channel = ""
 
     # --- Reading and waiting ---
@@ -357,12 +359,15 @@ class LiveTest:
             self._scan_for_secrets()
             self._fill_in(report)
             self._save(report)
-            if self._confirmed:
-                try:
+            try:
+                if self._confirmed:
+                    report.left_behind = ["unknown"]
                     report.left_behind = await self._bot.clean_up()
-                except DiscordError:
-                    report.left_behind = ["unknown, because Discord didn't answer"]
-                self._save(report)
+                if not report.left_behind:
+                    await self._bot.leave_test_server()
+            except DiscordError as exc:
+                self._log(f"Cleaning up: {exc}.")
+            self._save(report)
         return report
 
     async def _try_the_commands(self) -> None:
@@ -429,6 +434,16 @@ class LiveTest:
             self._skip(SKIPPED, *PERSON_CHECKS, "setup-refused")
         await self._add_helper()
 
+        step = await self._step(
+            "Type `/setup bot-add`, choose `bot` and pick the helper bot. It goes offline for "
+            "one of the checks."
+        )
+        if await self._setup_change(step, "watched bot", self._bot.user_id):
+            self._helper_watched = True
+            await self._try(self._go_offline, "bot-offline")
+        else:
+            self._skip(SKIPPED, "bot-offline", "bot-online", "restart-notice", "restart-quiet")
+
         if self._second_account:
             await self._try(self._make_admin, "person-admin", "setup-refused")
         elif self._person:
@@ -438,19 +453,13 @@ class LiveTest:
             )
         await self._try(self._add_security_bot, "harmless-bot-added")
 
-        step = await self._step(
-            "Type `/setup bot-add`, choose `bot` and pick the helper bot. It goes offline for "
-            "one of the checks."
-        )
-        text = await self._setup_change(step, "watched bot", self._bot.user_id)
-        self._helper_watched = bool(text)
-        if not text:
-            self._skip(SKIPPED, "bot-offline", "bot-online", "restart-notice", "restart-quiet")
-
         step = await self._step("Type `/setup test-alerts`.")
         self._expected["test-alerts"] = replace(self._expected["test-alerts"], until_id=step)
         self._expected["setup-test-alerts"] = _samples(step, PERSON_WAIT)
         await self._wait_for("setup-test-alerts")
+        if not any(map(self._expected["setup-test-alerts"].matches, self._alerts)):
+            del self._expected["setup-test-alerts"]
+            self._skip("Nobody typed it, or nothing came.", "setup-test-alerts")
         await self._ask_check(
             "Type `/setup status`. Does it list the person and the bots you just added, and no "
             "token or webhook link?",
@@ -471,14 +480,16 @@ class LiveTest:
         if not await self._until(_joined):
             raise _Stop("The helper bot wasn't added to the test server.")
         name, members = await self._bot.check_test_server()
-        who = "your second account and " if self._second_account else ""
+        who = self._set.bot_name
+        if self._second_account:
+            who = f"**{await self._bot.name_of(self._person)}** (your second account?) and {who}"
         if not await self._ask(
-            f"This test will use the server **{name}** ({members} members). It will kick {who}"
-            f"{self._set.bot_name}, and create and delete roles and a channel. Right server?"
+            f"This test will use the server **{name}** ({members} members). It will kick {who}, "
+            "and create and delete roles and a channel. Is that right?"
         ):
             raise Refused("You didn't confirm the test server.")
         self._confirmed = True
-        await self._bot.clean_up(leave=False)  # what an interrupted run left behind
+        await self._bot.clean_up()  # what an interrupted run left behind
 
         async def _check() -> None:
             await self._bot_added("bot-added", self._bot.user_id, step)
@@ -486,44 +497,52 @@ class LiveTest:
         await self._try(_check, "bot-added")
 
     async def _bot_added(self, key: str, bot_id: str, step: int) -> None:
-        entry = await self._bot.audit_entry(AUDIT_BOT_ADD, bot_id)
-        if entry is None or entry[0] < step:
-            self._skip("The bot was in the server already. Remove it and run again.", key)
+        found = await self._audit_entry(AUDIT_BOT_ADD, bot_id, step, AUDIT_LOG_WAIT)
+        if found is None:
+            self._skip("The audit log doesn't show that the bot was added in this run.", key)
             return
-        start, actor = entry
+        start, actor = found
         powerful = key == "bot-added"
         permissions = ("Kick Members", "Ban Members", "Manage Roles") if powerful else ()
         self._expected[key] = Expectation(
             start - 1,
             LIVE,
             words=("Bot added to", f"ID: {bot_id}"),
-            needs=("Added by:", f"({actor})", *permissions),
+            needs={"who added it": f"({actor})", **{p: p for p in permissions}},
             severity="HIGH" if powerful else "LOW",
             mention=powerful,
         )
         await self._wait_for(key)
 
+    async def _audit_entry(
+        self, action: int, target: str, after: int, limit: float
+    ) -> tuple[int, str] | None:
+        """ID and actor of what just happened. The log can be a little behind."""
+        found: list[tuple[int, str]] = []
+
+        async def _logged() -> bool:
+            entry = await self._bot.audit_entry(action, target)
+            if entry is not None and entry[0] > after:
+                found.append(entry)
+            return bool(found)
+
+        await self._until(_logged, limit)
+        return found[0] if found else None
+
     async def _make_admin(self) -> None:
         step = await self._step(
             "Give your second account a new role with **Administrator** (Server Settings, Roles)."
         )
-        found: list[tuple[int, str]] = []
-
-        async def _changed() -> bool:
-            entry = await self._bot.audit_entry(AUDIT_ROLE_UPDATE, self._person)
-            if entry is not None and entry[0] > step:
-                found.append(entry)
-            return bool(found)
-
-        if not await self._until(_changed):
+        found = await self._audit_entry(AUDIT_ROLE_UPDATE, self._person, step, PERSON_WAIT)
+        if found is None:
             self._skip(SKIPPED, "person-admin", "setup-refused")
             return
-        start, actor = found[0]
+        start, actor = found
         self._expected["person-admin"] = Expectation(
             start - 1,
             LIVE,
             words=("Roles changed for", self._person, "Permissions: Administrator"),
-            needs=("Changed by:", actor),
+            needs={"who did it": f"({actor})"},
             severity="HIGH",
             mention=True,
         )
@@ -559,8 +578,6 @@ class LiveTest:
     # --- Checks while Watcher runs ---
 
     async def _live_checks(self) -> None:
-        if self._helper_watched:
-            await self._try(self._go_offline, "bot-offline")
         await self._try(self._make_channel, "post-bot", "post-webhook", "post-while-down")
         made_at = self._clock.now()
         if self._person:
@@ -601,7 +618,11 @@ class LiveTest:
                 start,
                 LIVE,
                 words=("Roles changed for", self._person, f"Roles {word}: cw-live-powerful"),
-                needs=("Changed by:", self._bot.user_id, "Kick Members", "Manage Roles"),
+                needs={
+                    "who did it": f"({self._bot.user_id})",
+                    "Kick Members": "Kick Members",
+                    "Manage Roles": "Manage Roles",
+                },
                 severity="HIGH",
                 mention=True,
             )
@@ -626,7 +647,7 @@ class LiveTest:
             start,
             LIVE,
             words=words,
-            needs=("kicked by", self._bot.user_id),
+            needs={"that it was a kick": "kicked by", "who did it": f"({self._bot.user_id})"},
             severity="HIGH",
             mention=True,
         )
@@ -693,7 +714,7 @@ class LiveTest:
             start,
             within,
             words=("Unusual sender in #cw-live-read-only", f"ID: {sender}"),
-            needs=(link, "Usual senders are"),
+            needs={"the link to the message": link, "the advice": "Usual senders are"},
             severity="HIGH",
             mention=True,
         )
@@ -707,6 +728,7 @@ class LiveTest:
         await self._try(self._act_while_down, "post-while-down", "person-while-down")
         start = await self._mark("Starting Watcher again.")
         self._watcher.start()
+        self._restarted_at = self._clock.now()
         self._should_run = True
         for key in ("post-while-down", "person-while-down"):
             if key in self._expected:
@@ -716,7 +738,10 @@ class LiveTest:
                 start,
                 STARTUP,
                 words=("Watching ", "Carried over from before restart"),
-                needs=("bot_offline", f"target={self._bot.user_id}"),
+                needs={
+                    "that a bot is offline": "bot_offline",
+                    "which bot": f"target={self._bot.user_id}",
+                },
                 severity="LOW",
             )
             self._expected["restart-quiet"] = Expectation(
@@ -748,17 +773,22 @@ class LiveTest:
             now,
             SWEEP,
             words=("Roles changed for", self._person, "Roles added: cw-live-plain"),
-            needs=("Changed by:", self._bot.user_id, "Found on catch-up"),
+            needs={
+                "who did it": f"({self._bot.user_id})",
+                "that it was found afterwards": "Found on catch-up",
+            },
             severity="LOW",
         )
 
     async def _back_online(self) -> None:
+        if self._second_account:
+            await self._try(self._person_leaves, "person-left")
         if self._arrived("bot-offline"):
+            # The bot must still be offline while Watcher has the chance to report it again.
+            await self._pause(self._restarted_at + QUIET - self._clock.now())
             await self._try(self._go_online, "bot-online")
         elif self._helper_watched:
             self._skip("It was never reported offline.", "bot-online")
-        if self._second_account:
-            await self._try(self._person_leaves, "person-left")
         await self._wait_for("person-left", "bot-online")
         await self._mark("Waiting a moment for alerts that shouldn't come.")
         await self._pause(DUPLICATE_WINDOW + 10)
@@ -812,22 +842,22 @@ class LiveTest:
 
     def _scan_for_secrets(self) -> None:
         written = self._watcher.written()
+        parts = [part for pieces in self._secrets.values() for part in pieces]
         found = {
             name
             for name, content in written.items()
-            if any(part.encode() in content for part in self._secrets)
+            if any(part.encode() in content for part in parts)
         }
-        if any(part in alert.text for part in self._secrets for alert in self._alerts):
+        if any(part in alert.text for part in parts for alert in self._alerts):
             found.add("alerts")
         if found:
             result = Result(Status.WRONG, f"Found in: {', '.join(sorted(found))}. Make new ones.")
         elif not (
-            written.get("watcher.log", b"").strip()
-            and written.get("watcher.db")
-            and self._alerts
-            and self._secrets
+            written.get("watcher.log", b"").strip() and written.get("watcher.db") and self._alerts
         ):
             result = Result(Status.COULD_NOT_LOOK, "The log, the database or the alerts are empty.")
+        elif not self._secrets or not all(self._secrets.values()):
+            result = Result(Status.COULD_NOT_LOOK, "A token or link is too short to search for.")
         else:
             result = Result(Status.PASSED)
         self._decided["secrets"] = result

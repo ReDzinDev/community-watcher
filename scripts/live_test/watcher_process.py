@@ -9,7 +9,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlparse
@@ -71,7 +71,7 @@ class WatcherProcess:
         return self._process is not None and self._process.poll() is not None
 
     async def cli(self, *args: str) -> tuple[int, str]:
-        """Exit code and standard output of one command. Errors go to the log."""
+        """Exit code and standard output of one command. The log gets both that and errors."""
         with self._log.open("ab") as log:
             process = await asyncio.create_subprocess_exec(
                 *self._command, *args, cwd=self._dir, env=self._env, stdout=-1, stderr=log
@@ -82,6 +82,7 @@ class WatcherProcess:
                 process.kill()
                 await process.wait()
                 return -1, ""
+            log.write(out)
         return process.returncode or 0, out.decode("utf-8", "replace")
 
     def written(self) -> dict[str, bytes]:
@@ -90,15 +91,16 @@ class WatcherProcess:
         return {p.name: p.read_bytes() for p in paths if p.is_file()}
 
 
-def secret_parts(secrets: Iterable[str]) -> list[str]:
-    """The pieces of each secret that must not turn up anywhere, longest first."""
-    parts: set[str] = set()
-    for secret in secrets:
-        text = secret.strip().lstrip("\ufeff").strip()
-        if text.startswith("https://"):
-            text = urlparse(text).path
-        parts.update(p for p in re.split(r"[/.:?=&]", text) if len(p) >= 12 and not _is_an_id(p))
-    return sorted(parts, key=len, reverse=True)
+def secret_parts(secret: str) -> list[str]:
+    """The pieces of a token or link that must not turn up anywhere. None: can't be searched."""
+    text = secret.strip().lstrip("\ufeff").strip()
+    if text.startswith("https://"):
+        url = urlparse(text)
+        text = f"{url.path}?{url.query}".strip("/?")
+    pieces = [p for p in re.split(r"[/.:?=&]", text) if p and not _is_an_id(p)]
+    # A short piece may be an ordinary word, so it only counts if there is nothing longer.
+    long = [p for p in pieces if len(p) >= 12]
+    return long or [p for p in dict.fromkeys((text, *pieces)) if len(p) >= 6]
 
 
 def _is_an_id(part: str) -> bool:

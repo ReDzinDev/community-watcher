@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 from typing import Any, Protocol, cast
 from urllib.parse import quote
 
@@ -243,6 +244,12 @@ class HelperBot:
             raise
         return True
 
+    async def name_of(self, user_id: str) -> str:
+        member = await self._api.call("GET", f"/guilds/{self.test_server}/members/{user_id}")
+        user = member["user"]
+        name = member.get("nick") or user.get("global_name") or user["username"]
+        return re.sub(r"[^\w .-]", "", str(name)) or "unnamed"
+
     async def outranks(self, user_id: str) -> bool:
         """Whether Discord lets the helper kick this member: its highest role must be higher."""
         guild = await self._api.call("GET", f"/guilds/{self.test_server}")
@@ -334,17 +341,17 @@ class HelperBot:
             if str(r["name"]).startswith(PREFIX) and not r.get("managed")
         ] + [f"/channels/{c['id']}" for c in channels if str(c["name"]).startswith(PREFIX)]
 
-    async def clean_up(self, *, leave: bool = True) -> list[str]:
-        """Delete what the kit created, then leave. Returns what is still there."""
+    async def clean_up(self) -> list[str]:
+        """Delete what the kit created. Returns what is still there."""
         for path in await self._leftovers():
             with contextlib.suppress(DiscordError):
                 await self._api.call("DELETE", path)
-        remaining = await self._leftovers()
-        if leave:
-            await self._api.set_online(False)
-            if not remaining:
-                await self._api.call("DELETE", f"/users/@me/guilds/{self.test_server}")
-        return remaining
+        return await self._leftovers()
+
+    async def leave_test_server(self) -> None:
+        """Nobody needs a bot that can kick there any longer."""
+        if self.test_server in await self.servers():
+            await self._api.call("DELETE", f"/users/@me/guilds/{self.test_server}")
 
 
 def bot_invite(app_id: str, permissions: int, server: str) -> str:
