@@ -433,6 +433,32 @@ def test_a_bots_role_that_was_weakened_before_catch_up_is_reported(tmp_path: Pat
     ]
 
 
+def test_catch_up_waits_before_it_grades_a_bot_that_just_joined(tmp_path: Path) -> None:
+    waits: list[float] = []
+
+    async def _sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    async def _story(world: _World) -> None:
+        world.runtime = WatcherRuntime(
+            config=world.config,
+            store=world.store,
+            backend=world.backend,
+            enqueue_alert=world.alerts.append,
+            utc_clock=lambda: world.now,
+            settle_delay_seconds=5.0,
+        )
+        for age, waited in ((1, [5.0]), (60, [5.0])):
+            world.entry("bot_add", target_id=BOT)
+            world.now += dt.timedelta(seconds=age)
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr("community_watcher.gateway.asyncio.sleep", _sleep)
+                await world.catch_up()
+            assert waits == waited
+
+    assert len(_run(tmp_path, _story).alerts) == 2
+
+
 # --- Once each ---
 
 

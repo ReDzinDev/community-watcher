@@ -2212,10 +2212,11 @@ class WatcherRuntime:
                 ):
                     completed = True
                     return
+                age = (self._utc_clock() - entry.created_at).total_seconds()
                 await self._grade_and_alert_bot_added(
                     server_id,
                     entry,
-                    settle=not catchup,
+                    settle=not catchup or age < self._settle_delay_seconds,
                     catchup=catchup,
                 )
                 if server_id not in self._servers_by_id:
