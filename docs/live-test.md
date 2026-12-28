@@ -2,7 +2,7 @@
 
 The live test shows that Watcher works on the real Discord. Run it before a release. It takes about 45 minutes, plus about 15 minutes to prepare the first time. Your own part is about 10 minutes of clicking and typing in 16 short steps. The rest is waiting.
 
-A small program does the work: it starts Watcher, and a second bot (the helper) changes roles, kicks, posts and goes offline. The program looks for Watcher's alert after each action and measures how long it took.
+A small program does the work: it starts Watcher, and a second bot (the helper) changes roles, creates webhooks, kicks, posts and goes offline. The program looks for Watcher's alert after each action and measures how long it took.
 
 ## Before you start
 
@@ -38,7 +38,7 @@ It first prints a link that adds the helper to the alert server. After that, eac
 | 3 | Add the helper bot to the test server | A HIGH alert about the new bot | 30 s |
 | 4 | Confirm the test server and who will be kicked with ✅ | | 10 s |
 | 5 | `/setup bot-add`, pick the helper bot | "Watcher setup updated" | 20 s |
-| 6 | Give your second account a role with Administrator | A HIGH alert | 1 min |
+| 6 | Give your second account a role with Administrator | A HIGH alert about the person, and one about the role if you just made it | 1 min |
 | 7 | As your second account, `/setup status` | It answers that only the server owner can | 1 min |
 | 8 | Add the security bot (Beemo) | A LOW alert about the new bot | 30 s |
 | 9 | `/setup bot-detect` | "Watcher setup updated" | 10 s |

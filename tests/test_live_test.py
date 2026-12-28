@@ -40,6 +40,7 @@ from tests.live_test_sim import (
     ALERT_CHANNEL,
     BEEMO,
     HELPER,
+    KIT_HOOK_TOKEN,
     NAMES,
     OWNER,
     SECOND,
@@ -135,18 +136,24 @@ def test_it_waits_for_its_role_in_the_alert_server(tmp_path: Path) -> None:
 def test_every_live_check_of_the_verify_skill_is_in_the_kit() -> None:
     section = SKILL.read_text(encoding="utf-8").partition("## 2. Live test-server checks")[2]
     listed = {int(n) for n in re.findall(r"^([0-9]+)\. \*\*", section, re.MULTILINE)}
-    assert listed == set(range(1, 13))
+    assert listed == set(range(1, 15))
     assert listed == {number for _, number, _, _ in CHECKS} - {0}
 
 
-# Words in an alert, and the check it belongs to.
+# Words in an alert as Discord gets it, and the checks it belongs to.
 PLANTED = {
-    "Beemo removed from": "bot-kicked",
-    "[bot\\]": "post-bot",
-    "Helper is offline in": "bot-offline",
-    "was removed by a prune": "person-left",
-    "Helper is back online in": "bot-online",
+    "Beemo removed from": {"bot-kicked"},
+    "[bot\\]\nAccount": {"post-bot"},
+    "Helper is offline in": {"bot-offline"},
+    "was removed by a prune": {"person-left"},
+    "Helper is back online in": {"bot-online"},
+    "Webhook created in": {"webhook-by-bot", "webhook-created", "webhook-while-down"},
+    "Webhook moved to": {"webhook-moved"},
+    '"cw\\-live\\-powerful"': {"role-created"},
+    '"cw\\-live\\-growing"': {"role-gained"},
+    '"cw\\-live\\-renamed"': {"role-while-down"},
 }
+SLOW = ("Helper is offline in", "was removed by a prune", "Helper is back online in")
 
 
 @pytest.mark.parametrize(
@@ -155,20 +162,21 @@ PLANTED = {
 )
 def test_planted_faults_are_caught(tmp_path: Path, delays: list[float], status: Status) -> None:
     late_by = [170.0] if status is Status.LATE else delays
-    faults = {
-        words: late_by if key in {"bot-kicked", "post-bot"} else delays
-        for words, key in PLANTED.items()
-    }
+    faults = {words: delays if words in SLOW else late_by for words in PLANTED}
     if status is Status.MISSING:
         # Without an offline alert there is nothing to restart with: tested below.
         del faults["Helper is offline in"]
     report, _ = _run(tmp_path, faults=faults)
 
-    wanted = {PLANTED[words] for words in faults}
+    wanted = {key for words in faults for key in PLANTED[words]}
+    silent = {"webhook-renamed", "role-harmless"}
     if status is Status.DUPLICATE:
-        wanted.add("restart-quiet")  # the second offline alert came after the restart
+        # The second alert came after the restart, or after the harmless change.
+        wanted |= {"restart-quiet"} | silent
+    could_not_look = silent if status is Status.MISSING else set[str]()  # nothing to go by
     assert _with(report, status) == wanted
-    assert set(failed(report.results)) == wanted | {"telegram"}
+    assert _with(report, Status.COULD_NOT_LOOK) == could_not_look
+    assert set(failed(report.results)) == wanted | could_not_look | {"telegram"}
 
 
 def test_without_an_offline_alert_the_restart_checks_are_not_passed(tmp_path: Path) -> None:
@@ -239,6 +247,8 @@ def test_the_run_ends_if_the_alerts_cannot_be_read_any_more(tmp_path: Path) -> N
         "post-while-down",
         "restart-notice",
         "restart-quiet",
+        "role-while-down",
+        "webhook-while-down",
     }
 
 
@@ -367,6 +377,11 @@ def test_a_secret_in_the_log_is_found(tmp_path: Path) -> None:
     report, _ = _run(tmp_path, secret_in_log=SECRET)
     assert report.results["secrets"].status is Status.WRONG
     assert SECRET not in report.results["secrets"].note
+
+
+def test_the_kits_own_webhooks_are_searched_for_too(tmp_path: Path) -> None:
+    report, _ = _run(tmp_path, secret_in_log=KIT_HOOK_TOKEN)
+    assert report.results["secrets"].status is Status.WRONG
 
 
 def test_a_secret_that_cannot_be_searched_for_is_no_pass(tmp_path: Path) -> None:

@@ -205,6 +205,7 @@ def _kind(title: str) -> str:
         "is back in", "is offline in", "on and off", "kicked from", "banned from", "left",
         "is gone", "can't be watched", "readable again", "Can't check", "check recovered",
         "View Audit Log", "Audit-log", "Fatal error", "Saved settings", "delivery",
+        "Webhook created", "Webhook moved", "dangerous permissions",
     ):  # fmt: skip
         if words in title:
             return f'"... {words} ..."'

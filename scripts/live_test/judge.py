@@ -6,7 +6,7 @@ All times come from Discord's message and audit-log IDs, so this PC's clock does
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -176,14 +176,13 @@ def judge_all(
     return results
 
 
-def unexpected(
-    expectations: Mapping[str, Expectation], alerts: Sequence[SeenAlert]
-) -> list[SeenAlert]:
+def unexpected(expectations: Iterable[Expectation], alerts: Sequence[SeenAlert]) -> list[SeenAlert]:
     """Alerts no check asked for, without the notices every change and start brings."""
+    expectations = tuple(expectations)
     routine = ("Watcher setup updated in", "Watching ")
     return [
         a
         for a in alerts
-        if not any(exp.matches(a) for exp in expectations.values())
+        if not any(exp.matches(a) for exp in expectations)
         and not (a.severity == "LOW" and a.title.startswith(routine))
     ]
