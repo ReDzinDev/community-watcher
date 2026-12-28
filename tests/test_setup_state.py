@@ -59,6 +59,7 @@ def test_zero_yaml_boots_with_only_discord_token_and_detects_env_destinations(
         assert cfg.modules.bot_added is True
         assert cfg.modules.channel_watch is True
         assert cfg.modules.people_watch is True
+        assert cfg.modules.access_watch is True
         assert cfg.servers == ()
         assert cfg.alerts == ()
 
@@ -68,6 +69,7 @@ def test_zero_yaml_boots_with_only_discord_token_and_detects_env_destinations(
             "WATCH_OFFLINE": "false",
             "WATCH_OFFLINE_AFTER": "15m",
             "WATCH_PEOPLE_WATCH": "false",
+            "WATCH_ACCESS_WATCH": "false",
             "WATCH_SERVERS": SERVER_1,
             "WATCH_BOTS": "wick,beemo",
             "SLACK_WEBHOOK_URL": "https://hooks.slack.com/services/T1/B1/SecretSlackEnv",
@@ -84,6 +86,7 @@ def test_zero_yaml_boots_with_only_discord_token_and_detects_env_destinations(
         assert cfg_full.modules.bot_watch.offline is False
         assert cfg_full.modules.bot_watch.offline_after_seconds == 900
         assert cfg_full.modules.people_watch is False
+        assert cfg_full.modules.access_watch is False
         assert len(cfg_full.servers) == 1
         assert cfg_full.servers[0].id == SERVER_1
         assert [b.preset_key for b in cfg_full.servers[0].bots] == ["wick", "beemo"]
@@ -325,6 +328,7 @@ def test_people_watch_add_remove_limit_ids_only_status_and_old_state_loads(
         store.set_setup_global(json.dumps({"bot_added": False}))
         old_cfg = load_zero_yaml_config(env=env, store=store)
         assert old_cfg.modules.people_watch is True
+        assert old_cfg.modules.access_watch is True
         assert old_cfg.servers[0].people == ()
 
         ctrl = SetupController(store=store, env=env)

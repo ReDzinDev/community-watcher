@@ -10,6 +10,7 @@ modules:
   bot_added: true
   channel_watch: true
   people_watch: true
+  access_watch: true
 
 custom_bots:
   "123456789012345678":

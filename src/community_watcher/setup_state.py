@@ -188,6 +188,7 @@ class SetupGlobalState:
     bot_added: bool | None = None
     channel_watch: bool | None = None
     people_watch: bool | None = None
+    access_watch: bool | None = None
     dm_users: tuple[str, ...] = ()
     dm_users_override: bool = False
     telegram_chat_id: str | None = None
@@ -208,6 +209,7 @@ class SetupGlobalState:
                 "bot_added": self.bot_added,
                 "channel_watch": self.channel_watch,
                 "people_watch": self.people_watch,
+                "access_watch": self.access_watch,
                 "dm_users": list(self.dm_users),
                 "dm_users_override": self.dm_users_override,
                 "telegram_chat_id": self.telegram_chat_id,
@@ -297,6 +299,7 @@ class SetupGlobalState:
             bot_added=_opt_bool("bot_added"),
             channel_watch=_opt_bool("channel_watch"),
             people_watch=_opt_bool("people_watch"),
+            access_watch=_opt_bool("access_watch"),
             dm_users=dm_users,
             dm_users_override=bool(d.get("dm_users_override", False)),
             telegram_chat_id=tg_chat,
@@ -518,6 +521,7 @@ def load_zero_yaml_config(
     env_ba = _parse_env_bool(resolved_env, "WATCH_BOT_ADDED", True)
     env_cw = _parse_env_bool(resolved_env, "WATCH_CHANNEL_WATCH", True)
     env_pw = _parse_env_bool(resolved_env, "WATCH_PEOPLE_WATCH", True)
+    env_aw = _parse_env_bool(resolved_env, "WATCH_ACCESS_WATCH", True)
 
     modules = ModulesConfig(
         bot_watch=BotWatchModuleConfig(
@@ -543,6 +547,9 @@ def load_zero_yaml_config(
         ),
         people_watch=(
             global_state.people_watch if global_state.people_watch is not None else env_pw
+        ),
+        access_watch=(
+            global_state.access_watch if global_state.access_watch is not None else env_aw
         ),
     )
 
@@ -875,6 +882,7 @@ class SetupController:
         bot_added: bool | None = None,
         channel_watch: bool | None = None,
         people_watch: bool | None = None,
+        access_watch: bool | None = None,
     ) -> tuple[AppConfig, str]:
         if offline_after_minutes is not None and not (4 <= offline_after_minutes <= 60):
             raise ValueError("offline_after_minutes must be between 4 and 60 minutes")
@@ -891,6 +899,7 @@ class SetupController:
             bot_added=bot_added if bot_added is not None else g_state.bot_added,
             channel_watch=(channel_watch if channel_watch is not None else g_state.channel_watch),
             people_watch=(people_watch if people_watch is not None else g_state.people_watch),
+            access_watch=(access_watch if access_watch is not None else g_state.access_watch),
         )
         self._store.set_setup_global(updated.to_json())
         cfg = self.current_config()
@@ -901,7 +910,8 @@ class SetupController:
             f"after={m.bot_watch.offline_after_seconds // 60}m), "
             f"bot_added={'on' if m.bot_added else 'off'}, "
             f"channel_watch={'on' if m.channel_watch else 'off'}, "
-            f"people_watch={'on' if m.people_watch else 'off'}."
+            f"people_watch={'on' if m.people_watch else 'off'}, "
+            f"access_watch={'on' if m.access_watch else 'off'}."
         )
         return cfg, summary
 
@@ -1313,6 +1323,7 @@ def format_config_status_summary(
     bot_added_active = active_modules.bot_added if active_modules is not None else None
     channel_watch_active = active_modules.channel_watch if active_modules is not None else None
     people_watch_active = active_modules.people_watch if active_modules is not None else None
+    access_watch_active = active_modules.access_watch if active_modules is not None else None
     safe_guild = escape_discord(_sanitize_label(guild_name))
     lines: list[str] = [
         f"**community-watcher setup — {safe_guild}** (`{server_id}`)",
@@ -1328,6 +1339,7 @@ def format_config_status_summary(
         f"- `bot_added`: {_module_state(m.bot_added, bot_added_active)}",
         f"- `channel_watch`: {_module_state(m.channel_watch, channel_watch_active)}",
         f"- `people_watch`: {_module_state(m.people_watch, people_watch_active)}",
+        f"- `access_watch`: {_module_state(m.access_watch, access_watch_active)}",
         "",
         "**Watched bots in this server**",
     ]

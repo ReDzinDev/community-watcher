@@ -172,6 +172,7 @@ def test_intents_and_permissions_match_exact_spec_matrix() -> None:
         bot_added=True,
         channel_watch=True,
         people_watch=True,
+        access_watch=True,
     )
     intents = build_intents(all_on)
     # Exact 4 intents: Guilds, Guild Moderation, Guild Presences, Guild Messages

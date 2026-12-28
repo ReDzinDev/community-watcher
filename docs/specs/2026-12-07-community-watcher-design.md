@@ -23,7 +23,7 @@ It asks only for the intents and permissions of the modules an owner turns on, a
 | One process, with state in a SQLite file. | maintainer | 7 Dec 2026 |
 | Prebuilt container image on GitHub Container Registry, plus docker-compose. | maintainer | 7 Dec 2026 |
 | Licence: Apache-2.0. | maintainer | 7 Dec 2026 |
-| Permission-change alerts are left for later. | maintainer | 7 Dec 2026 |
+| Permission-change alerts are left for later. (Added for roles on 27 Dec 2026, see "Changes during build".) | maintainer | 7 Dec 2026 |
 | Risk tier: **Full** (playbook conditions 2 and 5, see section 14). | Claude, from the playbook's tier rules | 7 Dec 2026 |
 
 ## 2. Modules and alerts
@@ -422,9 +422,8 @@ It has no HTTP entry point (condition 1). It isn't multi-tenant while each owner
 ## 16. Later, not designed
 
 - A hosted, multi-tenant version.
-- Permission-change alerts: a role gains Administrator or manage-level permissions, @everyone gains a dangerous permission, or a read-only channel is opened to everyone.
+- Permission-change alerts for a single channel: a read-only channel is opened to everyone. (Alerts for role permissions were added during the build, see below.)
 - Content-based phishing checks (would need Message Content).
-- Alerts when webhooks are created or changed.
 - Watching threads.
 - Slash commands or a web dashboard.
 
@@ -439,6 +438,8 @@ It has no HTTP entry point (condition 1). It isn't multi-tenant while each owner
 - **Trusted-server `/setup` boundary & Task 15 audit hardening (2026-12-13 – 2026-12-15):** Restricted `/setup`, command syncing, and Zero-YAML auto-enrollment to host-trusted servers (`WATCH_SERVERS` allowlist, or Discord app owner / accepted non-read-only team members when `WATCH_SERVERS` is unset), added 60 s cooldown on `/setup test-alerts`, enforced mention token allowlists, pre-change `bypass_min_severity=True` audit alerts, and added hash-pinned `requirements-build.lock` + `--no-build-isolation` in `Dockerfile` (omitting `VOLUME` for Railway compatibility).
 - **Signed tag verification in `release.yml` (Task 18, 2026-12-15):** `.github/workflows/release.yml` runs a `verify-tag` job (`contents: read`) verifying via the GitHub API that pushed `v*` tags are GitHub-verified annotated signed tags (`object.type == "tag"` and `verification.verified == true`) before the `publish` job builds and pushes multi-arch GHCR images with SPDX SBOM and `actions/attest-build-provenance`.
 - **People watch module (2026-12-23, maintainer-approved):** Added `people_watch` (on by default in Zero-YAML via `WATCH_PEOPLE_WATCH`; off in YAML unless `modules.people_watch: true`) with per-server `people:` user IDs and `/setup people add:<user> remove:<text>` (typed user IDs plus suggestions; non-members, bots, and a 26th person refused; at most 25 per server). Kicked/banned watched people alert HIGH with mention and actor attribution; an unreadable audit log says `gone; the audit log couldn't be read, so it may be a kick or a ban` (MEDIUM); leaving or pruning alerts MEDIUM without mention; role changes list added/removed roles and actor and take severity from `grade_bot_permissions` over changed-role permissions in either direction (no known changed-role permissions -> MEDIUM); returning to the server posts the usual `[RESOLVED]` message. A newer kick/ban audit entry replaces an open incident (including a posted left) and posts HIGH; the same or older entry stays silent. Catch-up alerts include the entry's `YYYY-MM-DD HH:MM UTC` time. It stores only watched user IDs in existing per-server `/setup` state (no new table/migration) and never puts watched people in the presence query; see `SECURITY-POLICY.md` section 4 for stored/not-watched details. Removing a person or disabling the module closes their open incident without a "back" message; deleting a role is not reported per person. It adds no new intents or permissions (still exactly 4 intents and integer `66688` with every module on).
-
-
-
+- **Access watch module (2026-12-27):** Added `access_watch` (on by default in Zero-YAML via `WATCH_ACCESS_WATCH`; off in YAML unless `modules.access_watch: true`; `/setup modules access_watch`), which takes two alerts out of "Later", so the owner hears of an attacker who is still setting up. It reads four more kinds of audit-log entry through the existing cursor, catch-up and retries: `role_create`, `role_update`, `webhook_create` and `webhook_update`. No new intent or permission (still exactly 4 intents and integer `66688`) and nothing new stored.
+  - Roles: alerts only when a role gains Administrator or a manage-level permission it couldn't use before. `grade_bot_permissions` grades everything the role can do afterwards, so permissions given one at a time weigh as much as the same ones at once. @everyone and the configured member role are always HIGH. A bot's own role at its creation is left to `bot_added` when that module is on.
+  - Webhooks: alerts when one is created or moved to another channel. HIGH in an announcement, read-only or included channel, otherwise MEDIUM by a person and LOW by a bot. Other changes to a webhook say nothing: whoever has its link can already post under any name and picture.
+  - Bursts: at most 4 alerts per 10 minutes for the same server, account, kind (webhook or role), @everyone or not, and severity; the fourth says that more aren't reported and until when. The count is in memory only, so a restart can bring more alerts, never fewer.
+  - The changes are taken from the audit entry as Discord sent it, and only the name, permissions, channel and type: a webhook's entry can hold its token. Names are quoted in the alert so they can't pass for the text around them.

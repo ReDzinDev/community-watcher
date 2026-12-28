@@ -38,6 +38,7 @@ class FakeGuildState:
     channel_history: dict[str, list[ChannelMessage]] = field(
         default_factory=dict[str, list[ChannelMessage]]
     )
+    bot_role_ids: set[str] = field(default_factory=set[str])
     audit_log: list[AuditEntry] = field(default_factory=list[AuditEntry])
     # IDs of entries Discord holds with no action type: discord.py drops them from a read
     # but counts them against the page it asked for.
@@ -87,6 +88,7 @@ class FakeDiscordBackend:
             everyone_role_id=g.everyone_role_id,
             role_permissions=dict(g.role_permissions),
             channels=tuple(g.channels),
+            bot_role_ids=frozenset(g.bot_role_ids),
         )
 
     def guild_name(self, server_id: str) -> str | None:

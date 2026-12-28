@@ -509,7 +509,9 @@ def test_audit_modules_turned_back_on_catch_up_even_when_applying_stops_halfway(
         ctrl = SetupController(store=store, env=ENV)
         ctrl.set_server_enabled(SERVER_ID, enabled=True)
         on = ctrl.current_config()
-        off, _ = ctrl.update_modules(bot_watch=False, bot_added=False, people_watch=False)
+        off, _ = ctrl.update_modules(
+            bot_watch=False, bot_added=False, people_watch=False, access_watch=False
+        )
         runtime = WatcherRuntime(
             config=off,
             store=store,
