@@ -395,6 +395,7 @@ def test_the_role_of_a_bot(
 ) -> None:
     async def _story(world: _World) -> None:
         world.guild.bot_by_role[ROLE] = BOT
+        world.guild.role_permissions[ROLE] = ADMINISTRATOR_BIT
         del world.guild.members[BOT]
         if joined_seconds_before is not None:
             joined = world.now + dt.timedelta(seconds=1 - joined_seconds_before)
@@ -409,6 +410,27 @@ def test_the_role_of_a_bot(
         bots = (WatchedBotConfig(BOT, "Proxy"),)
         config = replace(config, servers=(replace(config.servers[0], bots=bots),))
     _run(tmp_path, _story, config)
+
+
+def test_a_bots_role_that_was_weakened_before_catch_up_is_reported(tmp_path: Path) -> None:
+    async def _story(world: _World) -> None:
+        world.guild.bot_by_role[ROLE] = BOT
+        for permissions in (ADMINISTRATOR_BIT, 0):
+            world.guild.members[BOT] = replace(
+                _member(BOT, "Proxy", is_bot=True), joined_at=world.now, role_ids=(ROLE,)
+            )
+            world.guild.role_permissions[ROLE] = permissions
+            world.entry("bot_add", target_id=BOT)
+            world.entry("role_create", permissions_after=ADMINISTRATOR_BIT)
+            world.start()
+            await world.catch_up()
+
+    titles = [alert.title for alert in _run(tmp_path, _story).alerts]
+    assert titles == [
+        "Bot added to My Server",
+        "Bot added to My Server",
+        "New role with dangerous permissions in My Server",
+    ]
 
 
 # --- Once each ---

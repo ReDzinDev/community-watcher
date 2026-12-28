@@ -1842,7 +1842,12 @@ class WatcherRuntime:
 
         def _bot_id() -> str | None:
             guild = self._backend.get_guild(server_id)
-            return guild.bot_by_role.get(entry.target_id) if guild is not None else None
+            if guild is None:
+                return None
+            # bot_added grades what the bot can do now. If that is less by then, it isn't enough.
+            if entry.permissions_after & ~guild.role_permissions.get(entry.target_id, 0):
+                return None
+            return guild.bot_by_role.get(entry.target_id)
 
         guild = self._backend.get_guild(server_id)
         known = guild is not None and entry.target_id in guild.role_permissions
