@@ -49,7 +49,9 @@ Requires:
 - A test Discord server with at least one preset bot (e.g. Wick or Beemo), a read-only announcement/rules channel, and a second test account to act as kicker / bot-adder / unusual sender.
 - Real test alert destinations (Slack webhook, Telegram bot + group, Discord webhook in a *separate* server, Discord DM recipient in a shared unwatched server) and a dead-man's-switch URL (e.g. healthchecks.io).
 
-Run each check and record the observed timing and date in `docs/feature-map.md`:
+The [live test kit](../../../docs/live-test.md) runs these checks, does what a second person would have to do, and measures the times. It needs about 40 minutes and says which checks it can't do. Use it instead of doing the list by hand.
+
+Record the observed timings and the date in `docs/feature-map.md`:
 
 1. **Permissions & Invite:**
    - Run `community-watcher permissions --application-id <APP_ID>`.
@@ -83,3 +85,6 @@ Run each check and record the observed timing and date in `docs/feature-map.md`:
 11. **Zero-YAML & `/setup` sanity check (if using Zero-YAML mode):**
     - Boot with only `DISCORD_TOKEN` (+ optional alert env vars).
     - Confirm a non-owner admin is rejected by `/setup`, the trusted server owner can run `/setup status`, `/setup bot-detect`, and `/setup test-alerts` (rate-limited to 1/60s), changes survive restart, and no secret appears in Discord replies or SQLite.
+12. **Watched people:**
+    - Watch the second account with `/setup people add`.
+    - Change its roles, kick it, let it join again and leave. Confirm a HIGH alert for the kick and for a powerful role, naming who did it, one `[RESOLVED]` notice when it is back, and a MEDIUM alert when it leaves.
