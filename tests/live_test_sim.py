@@ -130,6 +130,7 @@ class World:
         self.helper_servers = [*self.helper_starts_in, *self.other_servers]
         self.roles = {TEST_SERVER: Role("@everyone", 1024 + 2048 + 65536, 0)}
         self.members: dict[str, set[str]] = {OWNER: set(), SECOND: set()}
+        self.joined: dict[str, dt.datetime] = {}
         self.channels: dict[str, dict[str, Any]] = {}
         self.messages: list[dict[str, Any]] = []
         self.hooks: dict[str, str] = {}
@@ -158,7 +159,8 @@ class World:
             uid: MemberDetails(
                 user_id=uid, username=NAMES[uid].lower(), display_name=NAMES[uid],
                 is_bot=uid.startswith("3") or uid == BEEMO, role_ids=tuple(roles),
-                role_names=tuple(self.roles[r].name for r in roles), joined_at=START,
+                role_names=tuple(self.roles[r].name for r in roles),
+                joined_at=self.joined.get(uid, START),
             )
             for uid, roles in self.members.items()
         }  # fmt: skip
@@ -242,7 +244,7 @@ class World:
             self.helper_servers.append(TEST_SERVER)
             permissions = int(re.findall(r"permissions=([0-9]+)", text)[0])
             self.roles["2"] = Role("Helper", permissions, 0 if self.helper_low_rank else 9, HELPER)
-            self.guild.bot_role_ids.add("2")
+            self.guild.bot_by_role["2"] = HELPER
             self.log_access("role_create", "2", "Helper", HELPER, permissions_after=permissions)
             self.join(HELPER, {"2"}, by=OWNER)
         elif "**Administrator**" in text:
@@ -275,6 +277,7 @@ class World:
 
     def join(self, user_id: str, roles: set[str], *, by: str) -> None:
         self.members[user_id] = roles
+        self.joined[user_id] = self.time.utc()
         self.log_audit("bot_add", user_id, by)
 
     # --- The helper bot's requests ---

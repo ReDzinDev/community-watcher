@@ -9,7 +9,7 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Literal, Protocol, cast
 from urllib.parse import urlparse
@@ -140,6 +140,8 @@ _WATCHED_AUDIT_ACTIONS: dict[discord.AuditLogAction, str] = {
     discord.AuditLogAction.webhook_update: "webhook_update",
 }
 _WEBHOOK_ACTIONS = ("webhook_create", "webhook_update")
+# Shorter than the 5 seconds bot_added waits, so it grades every role made this soon after joining.
+BOT_JOIN_WINDOW = dt.timedelta(seconds=3)
 _ACCESS_ACTIONS = ("role_create", "role_update", *_WEBHOOK_ACTIONS)
 _SETUP_STRIP_CHARS = " \t\r\n\ufeff"
 
@@ -233,7 +235,7 @@ class GuildSnapshot:
     everyone_role_id: str
     role_permissions: dict[str, int]
     channels: tuple[ChannelSnapshot, ...]
-    bot_role_ids: frozenset[str] = frozenset()  # roles Discord made for one bot
+    bot_by_role: dict[str, str] = field(default_factory=dict[str, str])  # roles made for one bot
 
 
 @dataclass(frozen=True, slots=True)
@@ -849,7 +851,8 @@ class WatcherRuntime:
                 lines=(
                     f"Server ID: {server_id}",
                     f"Failing since {since:%Y-%m-%d %H:%M} UTC; retried every poll.",
-                    "Bots added or removed while the watcher was disconnected may go unreported.",
+                    "Changes made while the watcher was disconnected, such as bots added or "
+                    "removed, may go unreported.",
                 ),
                 bypass_min_severity=True,
             )
@@ -1771,9 +1774,11 @@ class WatcherRuntime:
         def _wanted() -> bool:
             return self._config.modules.access_watch and server_id in self._servers_by_id
 
-        if entry.action == "role_create" and not catchup and self._settle_delay_seconds > 0:
-            await asyncio.sleep(self._settle_delay_seconds)  # the new role arrives separately
         if not _wanted():
+            return
+        if entry.action == "role_create" and await self._came_with_a_new_bot(
+            server_id, entry, settle=not catchup
+        ):
             return
         by_bot = entry.action in _WEBHOOK_ACTIONS and await self._actor_is_bot(
             server_id, entry.actor_id
@@ -1785,25 +1790,21 @@ class WatcherRuntime:
         if entry.action in _WEBHOOK_ACTIONS:
             alert = self._webhook_alert(server_id, entry, by_bot=by_bot)
         else:
-            guild = self._backend.get_guild(server_id)
-            if (
-                entry.action == "role_create"
-                and self._config.modules.bot_added
-                and guild is not None
-                and entry.target_id in guild.bot_role_ids
-            ):
-                return  # made by Discord for a bot that was added: bot_added grades that
             alert = self._role_alert(server_id, entry)
 
+        # Harmless-looking changes must not use up the alerts for a worse one: @everyone and the
+        # member role count apart, and a permission not told of yet is always reported.
+        everyones = (server_id, self._servers_by_id[server_id].channels.member_role)
         key = (
             server_id,
             entry.actor_id,
             entry.action in _WEBHOOK_ACTIONS,
-            entry.target_id == server_id,  # @everyone is never lost among other roles
+            entry.target_id if entry.target_id in everyones else None,
             alert.severity,
         )
-        sent, until = self._access_bursts.sent(key, entry.created_at)
-        if sent >= BURST_ALERTS:
+        gained = gained_permissions(entry.permissions_before, entry.permissions_after)
+        sent, told, until = self._access_bursts.sent(key, entry.created_at)
+        if sent >= BURST_ALERTS and not gained & ~told:
             logger.info(
                 "alert_not_sent reason=burst kind=%s server=%s target=%s",
                 entry.action,
@@ -1812,10 +1813,10 @@ class WatcherRuntime:
             )
             return
         lines = alert.lines
-        if sent == BURST_ALERTS - 1:
+        if sent >= BURST_ALERTS - 1:
             lines += (
-                f"This is alert {BURST_ALERTS} about changes like this by the same account. More "
-                f"of them aren't reported until {_entry_time_utc(until)} UTC. "
+                f"This is alert {sent + 1} about changes like this by the same account. More "
+                f"of the same aren't reported until {_entry_time_utc(until)} UTC. "
                 "Check the server's audit log.",
             )
         if catchup:
@@ -1828,7 +1829,39 @@ class WatcherRuntime:
             alert.severity.value,
         )
         self._enqueue_alert(replace(alert, lines=lines))
-        self._access_bursts.note(key, entry.created_at)
+        self._access_bursts.note(key, entry.created_at, gained)
+
+    async def _came_with_a_new_bot(
+        self, server_id: str, entry: AuditEntry, *, settle: bool
+    ) -> bool:
+        """Whether Discord made this role for a bot that just joined, which bot_added grades.
+
+        A bot that was here before can also get such a role, when somebody opens its invite link
+        again and allows it more. That is reported, and so is any case that can't be told.
+        """
+
+        def _bot_id() -> str | None:
+            guild = self._backend.get_guild(server_id)
+            return guild.bot_by_role.get(entry.target_id) if guild is not None else None
+
+        guild = self._backend.get_guild(server_id)
+        known = guild is not None and entry.target_id in guild.role_permissions
+        if settle and self._settle_delay_seconds > 0 and (not known or _bot_id()):
+            await asyncio.sleep(self._settle_delay_seconds)  # the role and the bot come separately
+        bot_id = _bot_id()
+        srv = self._servers_by_id.get(server_id)
+        if (
+            bot_id is None
+            or srv is None
+            or not self._config.modules.bot_added
+            or any(bot.user_id == bot_id for bot in srv.bots)  # bot_added skips watched bots
+        ):
+            return False
+        outcome = await self._safe_fetch_member(
+            server_id, bot_id, timeout_seconds=MEMBER_LOOKUP_TIMEOUT_SECONDS
+        )
+        joined = outcome.member.joined_at if outcome.member is not None else None
+        return joined is not None and abs(entry.created_at - joined) < BOT_JOIN_WINDOW
 
     async def _actor_is_bot(self, server_id: str, actor_id: str | None) -> bool:
         if not actor_id:
@@ -1851,7 +1884,7 @@ class WatcherRuntime:
             lines.append("Channel: unknown")
         else:
             channel = self._backend.channel_name(server_id, entry.channel_id)
-            shown = f"#{_sanitize_gateway_label(channel)}" if channel else "deleted or hidden"
+            shown = _quoted(f"#{channel}") if channel else "deleted or hidden"
             lines.append(f"Channel: {shown} (ID: {entry.channel_id})")
         lines.append(
             f"{'Created' if created else 'Moved there'} by: {self._actor_display(entry.actor_id)}"
@@ -4655,7 +4688,9 @@ class DiscordPyClient(discord.Client):
             everyone_role_id=str(guild.id),
             role_permissions=role_perms,
             channels=_convert_channel_snapshots(str(guild.id), guild.channels),
-            bot_role_ids=frozenset(str(r.id) for r in guild.roles if r.is_bot_managed()),
+            bot_by_role={
+                str(r.id): str(r.tags.bot_id) for r in guild.roles if r.tags and r.tags.bot_id
+            },
         )
 
     def guild_name(self, server_id: str) -> str | None:

@@ -32,6 +32,7 @@ from community_watcher.config import (
     Severity,
     SlackAlertConfig,
     TelegramAlertConfig,
+    WatchedBotConfig,
 )
 from community_watcher.core.channels import (
     ChannelKind,
@@ -42,6 +43,7 @@ from community_watcher.core.grading import (
     ADMINISTRATOR_BIT,
     BAN_MEMBERS_BIT,
     KICK_MEMBERS_BIT,
+    MANAGE_NICKNAMES_BIT,
     MANAGE_WEBHOOKS_BIT,
     MODERATE_MEMBERS_BIT,
 )
@@ -49,6 +51,7 @@ from community_watcher.gateway import (
     ROLE_NOTE,
     WEBHOOK_NOTE,
     AuditEntry,
+    DiscordPyClient,
     MemberDetails,
     WatcherRuntime,
     convert_audit_entry,
@@ -264,7 +267,7 @@ def _run(tmp_path: Path, story: Callable[[_World], Any], config: AppConfig | Non
             "Webhook created in My Server",
             (
                 f'Webhook: "Thing" (ID: {HOOK})',
-                f"Channel: #rules (ID: {NEWS})",
+                f'Channel: "#rules" (ID: {NEWS})',
                 f"Created by: Mallory ({HUMAN})",
                 "This is an announcement or read-only channel, where members trust posts.",
                 WEBHOOK_NOTE,
@@ -278,7 +281,7 @@ def _run(tmp_path: Path, story: Callable[[_World], Any], config: AppConfig | Non
             "Webhook created in My Server",
             (
                 f'Webhook: "Thing" (ID: {HOOK})',
-                f"Channel: #chat (ID: {CHAT})",
+                f'Channel: "#chat" (ID: {CHAT})',
                 f"Created by: Mallory ({HUMAN})",
                 "It follows an announcement channel, maybe another server's, and repeats its "
                 "posts.",
@@ -306,7 +309,7 @@ def _run(tmp_path: Path, story: Callable[[_World], Any], config: AppConfig | Non
             "Webhook moved to another channel in My Server",
             (
                 f'Webhook: "Thing" (ID: {HOOK})',
-                f"Channel: #rules (ID: {NEWS})",
+                f'Channel: "#rules" (ID: {NEWS})',
                 f"Moved there by: Proxy ({BOT}) [bot]",
                 "This is an announcement or read-only channel, where members trust posts.",
                 WEBHOOK_NOTE,
@@ -373,21 +376,39 @@ def test_nothing_is_said_while_the_module_is_off(tmp_path: Path) -> None:
     assert _run(tmp_path, _story, _config(access_watch=False)).alerts == []
 
 
-def test_a_bots_own_role_is_left_to_bot_added(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("joined_seconds_before", "bot_added", "watched", "alerts"),
+    [
+        pytest.param(0, True, False, 0, id="just joined: bot_added grades it"),
+        pytest.param(0, False, False, 1, id="bot_added is off"),
+        pytest.param(0, True, True, 1, id="bot_added skips watched bots"),
+        pytest.param(10, True, False, 1, id="here before: allowed more through its invite link"),
+        pytest.param(None, True, False, 1, id="the bot can't be looked up"),
+    ],
+)
+def test_the_role_of_a_bot(
+    tmp_path: Path,
+    joined_seconds_before: int | None,
+    bot_added: bool,
+    watched: bool,
+    alerts: int,
+) -> None:
     async def _story(world: _World) -> None:
-        world.guild.bot_role_ids.add(ROLE)
+        world.guild.bot_by_role[ROLE] = BOT
+        del world.guild.members[BOT]
+        if joined_seconds_before is not None:
+            joined = world.now + dt.timedelta(seconds=1 - joined_seconds_before)
+            world.guild.members[BOT] = replace(_member(BOT, "Proxy", is_bot=True), joined_at=joined)
         await world.live("role_create", permissions_after=ADMINISTRATOR_BIT)
-        if not world.config.modules.bot_added:
-            assert len(world.alerts) == 1
-            world.alerts.clear()
-        else:
-            assert world.alerts == []
+        assert len(world.alerts) == alerts
         await world.live("role_update", permissions_after=ADMINISTRATOR_BIT)
+        assert len(world.alerts) == alerts + 1
 
-    for bot_added in (True, False):
-        path = tmp_path / str(bot_added)
-        path.mkdir()
-        assert len(_run(path, _story, _config(bot_added=bot_added)).alerts) == 1
+    config = _config(bot_added=bot_added)
+    if watched:
+        bots = (WatchedBotConfig(BOT, "Proxy"),)
+        config = replace(config, servers=(replace(config.servers[0], bots=bots),))
+    _run(tmp_path, _story, config)
 
 
 # --- Once each ---
@@ -453,7 +474,7 @@ def test_a_burst_is_cut_short_without_hiding_worse_changes(tmp_path: Path) -> No
         assert len(world.alerts) == 4
         assert not any("reported until" in line for line in world.alerts[2].lines)
         assert world.alerts[3].lines[-1] == (
-            "This is alert 4 about changes like this by the same account. More of them aren't "
+            "This is alert 4 about changes like this by the same account. More of the same aren't "
             "reported until 2026-12-27 12:10 UTC. Check the server's audit log."
         )
         # The same bot in a read-only channel, another account, roles, and @everyone.
@@ -468,6 +489,28 @@ def test_a_burst_is_cut_short_without_hiding_worse_changes(tmp_path: Path) -> No
         world.now += dt.timedelta(minutes=10)
         await world.live("webhook_create", channel_id=CHAT, actor_id=BOT)
         assert len(world.alerts) == 12
+
+    _run(tmp_path, _story)
+
+
+def test_decoys_do_not_use_up_the_alerts_for_a_worse_change(tmp_path: Path) -> None:
+    nicknames = MANAGE_NICKNAMES_BIT
+
+    async def _story(world: _World) -> None:
+        for _ in range(6):
+            await world.live("role_create", permissions_after=ADMINISTRATOR_BIT)
+        assert len(world.alerts) == 4
+        await world.live("role_update", permissions_after=ADMINISTRATOR_BIT, target_id=MEMBER_ROLE)
+        assert "ordinary members have it" in world.alerts[4].lines[1]
+
+        for _ in range(6):
+            await world.live("role_update", permissions_after=nicknames, target_id=SERVER)
+        assert len(world.alerts) == 5 + 4
+        for _ in range(2):
+            await world.live("role_update", permissions_after=ADMINISTRATOR_BIT, target_id=SERVER)
+        assert len(world.alerts) == 10
+        assert "Administrator" in world.alerts[9].lines[2]
+        assert world.alerts[9].lines[-1].startswith("This is alert 5 ")
 
     _run(tmp_path, _story)
 
@@ -521,6 +564,30 @@ def test_names_cannot_break_or_fake_an_alert(tmp_path: Path) -> None:
 
 
 # --- Entries as discord.py reads them ---
+
+
+def test_the_bot_of_a_role_as_discord_py_reads_it() -> None:
+    def _role(role_id: str, **tags: Any) -> dict[str, Any]:
+        return {
+            "id": role_id, "name": "r", "permissions": "8", "position": 1, "color": 0,
+            "hoist": False, "managed": bool(tags), "mentionable": False, "tags": tags,
+        }  # fmt: skip
+
+    async def _read() -> dict[str, str]:
+        client = DiscordPyClient(config=_config())
+        roles = [
+            _role(SERVER),
+            _role(ROLE, bot_id=BOT),
+            _role(MEMBER_ROLE, premium_subscriber=None),
+        ]
+        cast(Any, client)._connection._add_guild_from_data(
+            {"id": SERVER, "name": "s", "unavailable": False, "roles": roles, "channels": []}
+        )
+        guild = client.get_guild(SERVER)
+        assert guild is not None
+        return guild.bot_by_role
+
+    assert asyncio.run(_read()) == {ROLE: BOT}
 
 
 def _real_entry(action: discord.AuditLogAction, *changes: dict[str, Any]) -> AuditEntry:
