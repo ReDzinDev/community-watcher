@@ -2,7 +2,7 @@
 # Regenerate the hash-pinned lock with:
 #   pip-compile --generate-hashes --output-file=requirements-dev.lock requirements-dev.in
 pytest==9.2.0
-hypothesis==6.173.4
+hypothesis==6.177.1
 ruff==0.17.7
 pyright==1.1.414
 types-PyYAML==6.0.12.20261206
