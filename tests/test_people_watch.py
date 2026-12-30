@@ -1456,6 +1456,7 @@ def test_setup_modules_enabling_people_watch_without_moderation_intent_needs_res
             "WATCH_BOT_ADDED": "false",
             "WATCH_CHANNEL_WATCH": "false",
             "WATCH_PEOPLE_WATCH": "false",
+            "WATCH_ACCESS_WATCH": "false",
         }
         with Store(tmp_path / "module-people.db") as store:
             ctrl = SetupController(store=store, env=env)

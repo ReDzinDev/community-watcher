@@ -45,7 +45,9 @@ _TOP_LEVEL_KEYS = frozenset(
         "heartbeat_url_env",
     }
 )
-_MODULES_KEYS = frozenset({"bot_watch", "bot_added", "channel_watch", "people_watch"})
+_MODULES_KEYS = frozenset(
+    {"bot_watch", "bot_added", "channel_watch", "people_watch", "access_watch"}
+)
 _BOT_WATCH_KEYS = frozenset({"enabled", "offline", "offline_after"})
 _CUSTOM_BOT_KEYS = frozenset({"name", "status_page"})
 _SERVER_KEYS = frozenset({"id", "bots", "channels", "people"})
@@ -143,11 +145,12 @@ class ModulesConfig:
     bot_added: bool = False
     channel_watch: bool = False
     people_watch: bool = False
+    access_watch: bool = False
 
     @property
     def needs_audit_log(self) -> bool:
         """True when any enabled module needs Guild Moderation and View Audit Log."""
-        return self.bot_watch.enabled or self.bot_added or self.people_watch
+        return self.bot_watch.enabled or self.bot_added or self.people_watch or self.access_watch
 
 
 @dataclass(frozen=True, slots=True)
@@ -410,11 +413,13 @@ def _parse_modules(raw: object) -> ModulesConfig:
     bot_added = _require_bool(mod_map.get("bot_added", False), "modules.bot_added")
     channel_watch = _require_bool(mod_map.get("channel_watch", False), "modules.channel_watch")
     people_watch = _require_bool(mod_map.get("people_watch", False), "modules.people_watch")
+    access_watch = _require_bool(mod_map.get("access_watch", False), "modules.access_watch")
     return ModulesConfig(
         bot_watch=bot_watch,
         bot_added=bot_added,
         channel_watch=channel_watch,
         people_watch=people_watch,
+        access_watch=access_watch,
     )
 
 

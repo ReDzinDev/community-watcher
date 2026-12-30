@@ -88,3 +88,11 @@ Record the observed timings and the date in `docs/feature-map.md`:
 12. **Watched people:**
     - Watch the second account with `/setup people add`.
     - Change its roles, kick it, let it join again and leave. Confirm a HIGH alert for the kick and for a powerful role, naming who did it, one `[RESOLVED]` notice when it is back, and a MEDIUM alert when it leaves.
+13. **Webhooks:**
+    - Create a webhook in an ordinary channel and one in a read-only channel, then move the first one there. Confirm one alert each, naming who did it and the channel (HIGH for the read-only channel), and never the webhook's link or token.
+    - Rename a webhook. Confirm no alert.
+    - Create one while the watcher is stopped, start it again, and confirm one alert marked "Found on catch-up".
+14. **Role permissions:**
+    - Create a role with Administrator, and give an existing role Kick Members, then more. Confirm one alert each, naming who did it, the role and the permissions gained.
+    - Change a role's name and colour, and take a permission away. Confirm no alert.
+    - Give a role a permission while the watcher is stopped, start it again, and confirm one alert marked "Found on catch-up".

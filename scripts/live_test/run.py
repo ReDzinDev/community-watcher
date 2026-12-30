@@ -111,8 +111,18 @@ CHECKS: tuple[tuple[str, int, str, str], ...] = (
         "",
     ),
     ("person-left", 12, "Watched person leaves: MEDIUM", ""),
+    ("webhook-created", 13, "Webhook made in a read-only channel: HIGH, says who did it", ""),
+    ("webhook-by-bot", 13, "Webhook made by a bot in an ordinary channel: LOW", ""),
+    ("webhook-moved", 13, "Webhook moved into a read-only channel: HIGH", ""),
+    ("webhook-renamed", 13, "Webhook renamed: no alert", ""),
+    ("webhook-while-down", 13, "Webhook made while Watcher was stopped: found after it starts", ""),
+    ("role-created", 14, "New role with dangerous permissions: HIGH, says who did it", ""),
+    ("role-gained", 14, "Role gains one such permission: MEDIUM, says which", ""),
+    ("role-harmless", 14, "Role renamed, and the permission taken away: no alert", ""),
+    ("role-while-down", 14, "Role gains one while Watcher was stopped: found after it starts", ""),
     ("kept-running", 0, "Watcher never stopped by itself", ""),
 )
+DOWN_CHECKS = ("post-while-down", "webhook-while-down", "role-while-down", "person-while-down")
 PERSON_CHECKS = tuple(key for key, *_ in CHECKS if key.startswith("person-"))
 
 
@@ -179,6 +189,8 @@ class LiveTest:
         self._confirmed = False  # the test server
         self._person = ""
         self._second_account = False
+        self._powerful = self._growing = ""  # roles
+        self._no_check: list[Expectation] = []  # alerts the steps bring that nothing is checked on
         self._bot_watched = False
         self._helper_watched = False
         self._restarted_at = 0.0
@@ -444,6 +456,10 @@ class LiveTest:
         else:
             self._skip(SKIPPED, "bot-offline", "bot-online", "restart-notice", "restart-quiet")
 
+        # Giving someone a new role with Administrator makes that role, too: no check of its own.
+        self._no_check = [
+            Expectation(step, 0, words=("dangerous permissions in", f"({self._bot.owner_id})"))
+        ]
         if self._second_account:
             await self._try(self._make_admin, "person-admin", "setup-refused")
         elif self._person:
@@ -580,6 +596,9 @@ class LiveTest:
     async def _live_checks(self) -> None:
         await self._try(self._make_channel, "post-bot", "post-webhook", "post-while-down")
         made_at = self._clock.now()
+        await self._try(self._change_webhooks, "webhook-by-bot", "webhook-moved", "webhook-renamed")
+        role_checks = ("role-created", "role-gained", "role-harmless", "role-while-down")
+        await self._try(self._change_permissions, *role_checks)
         if self._person:
             await self._try(self._change_roles, "person-role-added", "person-role-removed")
         if self._bot_watched:
@@ -588,7 +607,7 @@ class LiveTest:
             await self._try(self._kick_person, "person-kicked", "person-back")
         if self._channel:
             await self._pause(made_at + FIRST_LOOK - self._clock.now())
-            await self._try(self._post, "post-bot", "post-webhook")
+            await self._try(self._post, "post-bot", "post-webhook", "webhook-created")
         await self._wait_for("bot-back", "person-back", "bot-offline")
 
     async def _go_offline(self) -> None:
@@ -606,10 +625,90 @@ class LiveTest:
         )
 
     async def _make_channel(self) -> None:
-        self._channel = await self._bot.create_read_only_channel("read-only")
+        self._channel = await self._bot.create_channel("read-only", read_only=True)
+
+    async def _new_webhook(self, channel: str) -> tuple[str, str]:
+        hook, token = await self._bot.create_webhook(channel)
+        self._secrets[token] = secret_parts(token)  # Watcher may have been sent it
+        return hook, token
+
+    def _webhook_alert(
+        self, start: int, title: str, hook: str, severity: str, within: float = LIVE
+    ) -> Expectation:
+        return Expectation(
+            start,
+            within,
+            words=(f"Webhook {title}", f"(ID: {hook})"),
+            needs={"who did it": f"({self._bot.user_id}) [bot]"},
+            severity=severity,
+            mention=severity == "HIGH",
+        )
+
+    async def _change_webhooks(self) -> None:
+        chat = await self._bot.create_channel("chat", read_only=False)
+        start = await self._mark("Making a webhook, moving it and renaming it.")
+        hook, _ = await self._new_webhook(chat)
+        self._expected["webhook-by-bot"] = self._webhook_alert(start, "created in", hook, "LOW")
+        await self._wait_for("webhook-by-bot")
+        if not self._channel:
+            self._skip("There was no read-only channel.", "webhook-moved", "webhook-renamed")
+            return
+        start = await self._mark("Moving it into the read-only channel.")
+        await self._bot.edit_webhook(hook, channel_id=self._channel)
+        self._expected["webhook-moved"] = self._webhook_alert(start, "moved to", hook, "HIGH")
+        await self._wait_for("webhook-moved")
+        start = await self._mark("Renaming it. No alert should come.")
+        await self._bot.edit_webhook(hook, name="cw-live-renamed")
+        self._expected["webhook-renamed"] = Expectation(
+            start, SWEEP, words=("Webhook ", f"(ID: {hook})"), silent_if="webhook-moved"
+        )
+
+    def _role_gained(self, start: int, role: str, within: float) -> Expectation:
+        return Expectation(
+            start,
+            within,
+            words=("Role gained dangerous permissions in", f"(ID: {role})"),
+            needs={
+                "who did it": f"({self._bot.user_id})",
+                "which permission": "Permissions gained: Kick Members\n",
+            },
+            severity="MEDIUM",
+        )
+
+    async def _change_permissions(self) -> None:
+        start = await self._mark("Making a role with dangerous permissions.")
+        self._powerful = await self._bot.create_role("powerful", KICK | BAN | MANAGE_ROLES)
+        self._expected["role-created"] = Expectation(
+            start,
+            LIVE,
+            words=("New role with dangerous permissions in", f"(ID: {self._powerful})"),
+            needs={
+                "who did it": f"({self._bot.user_id})",
+                "the permissions": "gained: Kick Members, Ban Members, Manage Roles",
+            },
+            severity="HIGH",
+            mention=True,
+        )
+        self._growing = await self._bot.create_role("growing", 0)
+        start = await self._mark("Giving a harmless role one dangerous permission.")
+        await self._bot.edit_role(self._growing, permissions=str(KICK))
+        self._expected["role-gained"] = self._role_gained(start, self._growing, LIVE)
+        await self._wait_for("role-created", "role-gained")
+        start = await self._mark("Taking it away and renaming the role. No alert should come.")
+        await self._bot.edit_role(self._growing, permissions="0")
+        await self._bot.edit_role(self._growing, name="cw-live-renamed")
+        self._expected["role-harmless"] = Expectation(
+            start,
+            SWEEP,
+            words=("dangerous permissions in", f"(ID: {self._growing})"),
+            silent_if="role-gained",
+        )
 
     async def _change_roles(self) -> None:
-        role = await self._bot.create_role("powerful", KICK | BAN | MANAGE_ROLES)
+        role = self._powerful
+        if not role:
+            self._skip("The role wasn't made.", "person-role-added", "person-role-removed")
+            return
         for word in ("added", "removed"):
             key = f"person-role-{word}"
             start = await self._mark(f"Powerful role {word} for the watched person.")
@@ -704,9 +803,11 @@ class LiveTest:
         self._expected["post-bot"] = self._unusual(post, self._bot.user_id, post - 1, LIVE)
         # The second post of the same sender must not bring a second alert.
         await self._bot.post(self._channel, "Live test: second post of the same bot.")
-        post, hook = await self._bot.post_as_new_webhook(self._channel, "Live test: new webhook.")
+        hook, token = await self._new_webhook(self._channel)
+        self._expected["webhook-created"] = self._webhook_alert(post, "created in", hook, "HIGH")
+        post = await self._bot.post_as_webhook(hook, token, "Live test: new webhook.")
         self._expected["post-webhook"] = self._unusual(post, hook, post - 1, LIVE)
-        await self._wait_for("post-bot", "post-webhook")
+        await self._wait_for("post-bot", "webhook-created", "post-webhook")
 
     def _unusual(self, post: int, sender: str, start: int, within: float) -> Expectation:
         link = f"https://discord.com/channels/{self._bot.test_server}/{self._channel}/{post}"
@@ -725,12 +826,12 @@ class LiveTest:
         await self._mark("Stopping Watcher for a moment.")
         self._should_run = False
         self._watcher.stop()
-        await self._try(self._act_while_down, "post-while-down", "person-while-down")
+        await self._try(self._act_while_down, *DOWN_CHECKS)
         start = await self._mark("Starting Watcher again.")
         self._watcher.start()
         self._restarted_at = self._clock.now()
         self._should_run = True
-        for key in ("post-while-down", "person-while-down"):
+        for key in DOWN_CHECKS:
             if key in self._expected:
                 self._expected[key] = replace(self._expected[key], start_id=start)
         if self._arrived("bot-offline"):
@@ -753,15 +854,27 @@ class LiveTest:
         elif self._helper_watched:
             why = "There was no open problem to restart with."
             self._skip(why, "restart-notice", "restart-quiet")
-        await self._wait_for("restart-notice", "post-while-down", "person-while-down")
+        await self._wait_for("restart-notice", *DOWN_CHECKS)
 
     async def _act_while_down(self) -> None:
         now = self._newest[0]
         if self._channel:
-            post, hook = await self._bot.post_as_new_webhook(
-                self._channel, "Live test: posted while Watcher was stopped."
+            hook, token = await self._new_webhook(self._channel)
+            self._expected["webhook-while-down"] = _found_later(
+                self._webhook_alert(now, "created in", hook, "HIGH", SWEEP)
+            )
+            post = await self._bot.post_as_webhook(
+                hook, token, "Live test: posted while Watcher was stopped."
             )
             self._expected["post-while-down"] = self._unusual(post, hook, now, SWEEP)
+        if self._growing:
+            await self._bot.edit_role(self._growing, permissions=str(KICK))
+            self._expected["role-while-down"] = _found_later(
+                self._role_gained(now, self._growing, SWEEP)
+            )
+            for key in ("role-gained", "role-harmless"):  # what comes now isn't about these
+                if key in self._expected:
+                    self._expected[key] = replace(self._expected[key], until_id=now + 1)
         if not self._person:
             return
         if not await self._bot.is_member(self._person):
@@ -773,12 +886,10 @@ class LiveTest:
             now,
             SWEEP,
             words=("Roles changed for", self._person, "Roles added: cw-live-plain"),
-            needs={
-                "who did it": f"({self._bot.user_id})",
-                "that it was found afterwards": "Found on catch-up",
-            },
+            needs={"who did it": f"({self._bot.user_id})"},
             severity="LOW",
         )
+        self._expected["person-while-down"] = _found_later(self._expected["person-while-down"])
 
     async def _back_online(self) -> None:
         if self._second_account:
@@ -870,11 +981,15 @@ class LiveTest:
                 if why_not
                 else judged.get(key) or self._decided.get(key) or Result(Status.NOT_RUN, GAP)
             )
-        report.others = unexpected(self._expected, self._alerts)
+        report.others = unexpected([*self._expected.values(), *self._no_check], self._alerts)
 
 
 def _samples(start: int, within: float) -> Expectation:
     return Expectation(start, within, is_test=True, count=5)
+
+
+def _found_later(exp: Expectation) -> Expectation:
+    return replace(exp, needs={**exp.needs, "that it was found afterwards": "Found on catch-up"})
 
 
 def _just_before(message_id: int) -> int:

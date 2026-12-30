@@ -291,11 +291,17 @@ class HelperBot:
         path = f"/guilds/{self.test_server}/members/{user_id}/roles/{role_id}"
         await self._api.call("PUT" if on else "DELETE", path)
 
-    async def create_read_only_channel(self, name: str) -> str:
+    async def edit_role(self, role_id: str, **changes: str) -> None:
+        path = f"/guilds/{self.test_server}/roles/{role_id}"
+        await self._api.call("PATCH", path, json=changes)
+
+    async def create_channel(self, name: str, *, read_only: bool) -> str:
         overwrites = [
             {"id": self.test_server, "type": 0, "allow": "0", "deny": str(SEND)},
             {"id": self.user_id, "type": 1, "allow": str(VIEW | SEND), "deny": "0"},
         ]
+        if not read_only:
+            overwrites = [{"id": self.test_server, "type": 0, "allow": str(SEND), "deny": "0"}]
         channel = await self._api.call(
             "POST",
             f"/guilds/{self.test_server}/channels",
@@ -309,16 +315,24 @@ class HelperBot:
         )
         return int(message["id"])
 
-    async def post_as_new_webhook(self, channel_id: str, text: str) -> tuple[int, str]:
-        """Message ID and webhook ID."""
+    async def create_webhook(self, channel_id: str) -> tuple[str, str]:
+        """ID and token."""
         hook = await self._api.call(
             "POST", f"/channels/{channel_id}/webhooks", json={"name": PREFIX + "webhook"}
         )
-        path = f"/webhooks/{hook['id']}/{hook['token']}"
+        return str(hook["id"]), str(hook["token"])
+
+    async def edit_webhook(self, webhook_id: str, **changes: str) -> None:
+        await self._api.call("PATCH", f"/webhooks/{webhook_id}", json=changes)
+
+    async def post_as_webhook(self, webhook_id: str, token: str, text: str) -> int:
         message = await self._api.call(
-            "POST", path, json={"content": text}, params={"wait": "true"}
+            "POST",
+            f"/webhooks/{webhook_id}/{token}",
+            json={"content": text},
+            params={"wait": "true"},
         )
-        return int(message["id"]), str(hook["id"])
+        return int(message["id"])
 
     async def create_invite(self, channel_id: str) -> str:
         invite = await self._api.call(

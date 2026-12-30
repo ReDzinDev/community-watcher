@@ -52,6 +52,7 @@ WATCHER, HELPER, BEEMO = "300000000000000001", "300000000000000002", "5150676620
 TEST_SERVER, ALERT_SERVER = "400000000000000001", "400000000000000002"
 ALERT_CHANNEL, WEBHOOK = "500000000000000001", "111111111111111111"
 WEBHOOK_URL = f"https://discord.com/api/webhooks/{WEBHOOK}/FAKE_WEBHOOK_SECRET_VALUE"
+KIT_HOOK_TOKEN = "FAKE_KIT_HOOK_TOKEN"  # of the webhooks the kit makes
 START = dt.datetime(2026, 12, 7, 12, 0, tzinfo=dt.UTC)
 NAMES = {OWNER: "Owner", SECOND: "Second", WATCHER: "Watcher", HELPER: "Helper", BEEMO: "Beemo"}
 ADMINISTRATOR, KICK, MANAGE_ROLES, SEND = 1 << 3, 1 << 1, 1 << 28, 1 << 11
@@ -129,6 +130,7 @@ class World:
         self.helper_servers = [*self.helper_starts_in, *self.other_servers]
         self.roles = {TEST_SERVER: Role("@everyone", 1024 + 2048 + 65536, 0)}
         self.members: dict[str, set[str]] = {OWNER: set(), SECOND: set()}
+        self.joined: dict[str, dt.datetime] = {}
         self.channels: dict[str, dict[str, Any]] = {}
         self.messages: list[dict[str, Any]] = []
         self.hooks: dict[str, str] = {}
@@ -157,7 +159,8 @@ class World:
             uid: MemberDetails(
                 user_id=uid, username=NAMES[uid].lower(), display_name=NAMES[uid],
                 is_bot=uid.startswith("3") or uid == BEEMO, role_ids=tuple(roles),
-                role_names=tuple(self.roles[r].name for r in roles), joined_at=START,
+                role_names=tuple(self.roles[r].name for r in roles),
+                joined_at=self.joined.get(uid, START),
             )
             for uid, roles in self.members.items()
         }  # fmt: skip
@@ -207,6 +210,16 @@ class World:
         # Watcher itself waits 5 seconds before it reads a new bot's permissions.
         self.watcher.live(5.3 if action == "bot_add" else 0.3, entry)
 
+    def log_access(self, action: str, target: str, name: str, actor: str, **changes: Any) -> None:
+        """A role or a webhook was made or changed."""
+        self.sync()
+        entry = AuditEntry(
+            entry_id=str(self.time.new_id()), action=action, target_id=target, target_name=name,
+            created_at=self.time.utc(), actor_id=actor, **changes,
+        )  # fmt: skip
+        self.guild.audit_log.append(entry)
+        self.watcher.live(5.3 if action == "role_create" else 0.3, entry)
+
     # --- The person ---
 
     def person_reads(self, message_id: str, text: str) -> None:
@@ -231,9 +244,12 @@ class World:
             self.helper_servers.append(TEST_SERVER)
             permissions = int(re.findall(r"permissions=([0-9]+)", text)[0])
             self.roles["2"] = Role("Helper", permissions, 0 if self.helper_low_rank else 9, HELPER)
+            self.guild.bot_by_role["2"] = HELPER
+            self.log_access("role_create", "2", "Helper", HELPER, permissions_after=permissions)
             self.join(HELPER, {"2"}, by=OWNER)
         elif "**Administrator**" in text:
             self.roles["3"] = Role("Admin", ADMINISTRATOR, 1)
+            self.log_access("role_create", "3", "Admin", OWNER, permissions_after=ADMINISTRATOR)
             self.members[SECOND].add("3")
             self.log_audit("member_role_update", SECOND, OWNER, added="3")
         elif "Add Beemo, the security bot" in text:
@@ -261,6 +277,7 @@ class World:
 
     def join(self, user_id: str, roles: set[str], *, by: str) -> None:
         self.members[user_id] = roles
+        self.joined[user_id] = self.time.utc()
         self.log_audit("bot_add", user_id, by)
 
     # --- The helper bot's requests ---
@@ -304,6 +321,7 @@ class World:
             ("PUT", rf"{test}/members/([0-9]+)/roles/([0-9]+)", self._add_role),
             ("DELETE", rf"{test}/members/([0-9]+)/roles/([0-9]+)", self._remove_role),
             ("POST", f"{test}/roles", self._create_role),
+            ("PATCH", rf"{test}/roles/([0-9]+)", self._edit_role),
             ("DELETE", rf"{test}/roles/([0-9]+)", self._delete_role),
             ("POST", f"{test}/channels", self._create_channel),
             ("DELETE", r"/channels/([0-9]+)", self._delete_channel),
@@ -314,7 +332,8 @@ class World:
             ("POST", r"/channels/([0-9]+)/messages", self._post),
             ("POST", r"/channels/([0-9]+)/webhooks", self._create_webhook),
             ("POST", r"/channels/([0-9]+)/invites", _always({"code": "abc"})),
-            ("POST", r"/webhooks/([0-9]+)/([a-z]+)", self._run_webhook),
+            ("PATCH", r"/webhooks/([0-9]+)", self._edit_webhook),
+            ("POST", r"/webhooks/([0-9]+)/([A-Za-z_]+)", self._run_webhook),
         )
 
     def _need(self, permission: int) -> None:
@@ -387,9 +406,21 @@ class World:
     def _create_role(self, body: dict[str, Any], **_: Any) -> dict[str, Any]:
         self._need(MANAGE_ROLES)
         role_id = str(self.time.new_id())
-        self.roles[role_id] = Role(body["name"], int(body["permissions"]))
-        self.sync()
+        role = self.roles[role_id] = Role(body["name"], int(body["permissions"]))
+        self.log_access(
+            "role_create", role_id, role.name, HELPER, permissions_after=role.permissions
+        )
         return {"id": role_id}
+
+    def _edit_role(self, role_id: str, body: dict[str, Any], **_: Any) -> None:
+        self._need(MANAGE_ROLES)
+        role = self.roles[role_id]
+        role.name = body.get("name", role.name)
+        before, role.permissions = role.permissions, int(body.get("permissions", role.permissions))
+        changes = {"permissions_before": before, "permissions_after": role.permissions}
+        self.log_access(
+            "role_update", role_id, role.name, HELPER, **changes if "permissions" in body else {}
+        )
 
     def _delete_role(self, role_id: str, **_: Any) -> None:
         del self.roles[role_id]
@@ -410,7 +441,14 @@ class World:
         self._need(1 << 29)
         hook = str(self.time.new_id())
         self.hooks[hook] = channel
-        return {"id": hook, "token": "abc"}
+        self.log_access("webhook_create", hook, "cw-live-webhook", HELPER, channel_id=channel)
+        return {"id": hook, "token": KIT_HOOK_TOKEN}
+
+    def _edit_webhook(self, hook: str, body: dict[str, Any], **_: Any) -> None:
+        self._need(1 << 29)
+        moved_to = body.get("channel_id")
+        self.hooks[hook] = moved_to or self.hooks[hook]
+        self.log_access("webhook_update", hook, "", HELPER, channel_id=moved_to)
 
     def _run_webhook(self, hook: str, _token: str, **_: Any) -> dict[str, Any]:
         return self._post(self.hooks[hook], hook=hook)

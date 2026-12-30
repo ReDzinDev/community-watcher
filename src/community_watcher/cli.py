@@ -115,6 +115,7 @@ _DEFAULT_ALL_MODULES = ModulesConfig(
     bot_added=True,
     channel_watch=True,
     people_watch=True,
+    access_watch=True,
 )
 
 
@@ -472,6 +473,7 @@ def render_discovered_config(
             "bot_added": True,
             "channel_watch": True,
             "people_watch": True,
+            "access_watch": True,
         },
     }
     if custom_bots:

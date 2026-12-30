@@ -9,7 +9,7 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Literal, Protocol, cast
 from urllib.parse import urlparse
@@ -29,6 +29,7 @@ from community_watcher.config import (
     Severity,
     WatchedBotConfig,
 )
+from community_watcher.core.bursts import BURST_ALERTS, BurstLimiter
 from community_watcher.core.channels import (
     READ_MESSAGE_HISTORY_BIT,
     SWEEP_MAX_MESSAGES,
@@ -48,7 +49,11 @@ from community_watcher.core.channels import (
     watcher_can_read_channel,
     watcher_has_audit_log,
 )
-from community_watcher.core.grading import combine_role_permissions, grade_bot_permissions
+from community_watcher.core.grading import (
+    combine_role_permissions,
+    gained_permissions,
+    grade_bot_permissions,
+)
 from community_watcher.core.incidents import (
     PERSON_LEFT_DETAIL,
     PERSON_LEFT_UNAVAILABLE_DETAIL,
@@ -106,6 +111,16 @@ UNUSUAL_SENDER_NOTE = (
     "and the audit log for new webhooks or role changes."
 )
 
+WEBHOOK_NOTE = (
+    "Anyone who has a webhook's link can post through it, under any name. "
+    "If this isn't expected, delete the webhook (Server Settings, Integrations), "
+    "then check the account that did this."
+)
+ROLE_NOTE = (
+    "If this isn't expected, take the permissions away, then check the account that did this "
+    "and who has the role."
+)
+
 _REMOVAL_ACTIONS = ("kick", "ban", "integration_delete")
 _FIRST_START_META_PREFIX = "audit_first_start:"
 SETUP_NOT_ACTIVE_YET = (
@@ -119,7 +134,15 @@ _WATCHED_AUDIT_ACTIONS: dict[discord.AuditLogAction, str] = {
     discord.AuditLogAction.bot_add: "bot_add",
     discord.AuditLogAction.integration_delete: "integration_delete",
     discord.AuditLogAction.member_role_update: "member_role_update",
+    discord.AuditLogAction.role_create: "role_create",
+    discord.AuditLogAction.role_update: "role_update",
+    discord.AuditLogAction.webhook_create: "webhook_create",
+    discord.AuditLogAction.webhook_update: "webhook_update",
 }
+_WEBHOOK_ACTIONS = ("webhook_create", "webhook_update")
+# Shorter than the 5 seconds bot_added waits, so it grades every role made this soon after joining.
+BOT_JOIN_WINDOW = dt.timedelta(seconds=3)
+_ACCESS_ACTIONS = ("role_create", "role_update", *_WEBHOOK_ACTIONS)
 _SETUP_STRIP_CHARS = " \t\r\n\ufeff"
 
 
@@ -212,6 +235,7 @@ class GuildSnapshot:
     everyone_role_id: str
     role_permissions: dict[str, int]
     channels: tuple[ChannelSnapshot, ...]
+    bot_by_role: dict[str, str] = field(default_factory=dict[str, str])  # roles made for one bot
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,6 +261,12 @@ class AuditEntry:
     account_id: str | None = None
     roles_added: tuple[AuditRoleChange, ...] = ()
     roles_removed: tuple[AuditRoleChange, ...] = ()
+    # A role's permissions, when the entry changes them.
+    permissions_before: int = 0
+    permissions_after: int = 0
+    # The channel a webhook was made in or moved to, if it was.
+    channel_id: str | None = None
+    follows_channel: bool = False
     # discord.py failed on its details: only the ID, action and time are known.
     unreadable: bool = False
 
@@ -356,16 +386,19 @@ def mask_config_for_intents(config: AppConfig, intents: object) -> AppConfig:
         bot_watch = replace(bot_watch, offline=False)
     bot_added = modules.bot_added
     people_watch = modules.people_watch
-    if (bot_watch.enabled or bot_added or people_watch) and not intents.moderation:
+    access_watch = modules.access_watch
+    if modules.needs_audit_log and not intents.moderation:
         bot_watch = replace(bot_watch, enabled=False)
         bot_added = False
         people_watch = False
+        access_watch = False
     channel_watch = modules.channel_watch and bool(intents.guild_messages)
     masked = ModulesConfig(
         bot_watch=bot_watch,
         bot_added=bot_added,
         channel_watch=channel_watch,
         people_watch=people_watch,
+        access_watch=access_watch,
     )
     return config if masked == modules else replace(config, modules=masked)
 
@@ -466,6 +499,19 @@ def _format_role_refs(roles: Sequence[AuditRoleChange]) -> str:
     return ", ".join(labels)
 
 
+def _quoted(name: str) -> str:
+    """Whoever picks the name must not be able to continue the line after it."""
+    safe = _sanitize_gateway_label(name).replace('"', "'")
+    return f'"{safe}"' if safe else "name unknown"  # a live webhook change doesn't tell it
+
+
+def _changes_access(entry: AuditEntry) -> bool:
+    """Whether a role gained a graded permission, or a webhook was made or moved."""
+    if entry.action in _WEBHOOK_ACTIONS:
+        return entry.action == "webhook_create" or entry.channel_id is not None
+    return bool(gained_permissions(entry.permissions_before, entry.permissions_after))
+
+
 def _entry_time_utc(value: dt.datetime) -> str:
     if value.tzinfo is None:
         value = value.replace(tzinfo=dt.UTC)
@@ -542,6 +588,8 @@ class WatcherRuntime:
         self._guild_names: dict[str, str] = {}
         self._audit_locks: dict[str, asyncio.Lock] = {}
         self._seen_audit_ids: dict[str, None] = {}
+        self._access_bursts = BurstLimiter()
+        self._bot_accounts: dict[str, bool] = {}
         self._inflight_audit_ids: dict[str, set[int]] = {}
         self._failed_audit_ids: dict[str, set[int]] = {}
         self._deferred_audit_cursor: dict[str, tuple[int, dt.datetime]] = {}
@@ -672,14 +720,16 @@ class WatcherRuntime:
 
     def watched_channel_count_for(self, server_id: str) -> int:
         """Return currently computed watched channel count for `server_id`."""
-        if not self._config.modules.channel_watch:
-            return 0
+        return (
+            len(self._watched_channel_ids(server_id)) if self._config.modules.channel_watch else 0
+        )
+
+    def _watched_channel_ids(self, server_id: str) -> frozenset[str]:
+        """Announcement, read-only and included channels, whether or not channel_watch is on."""
         srv = self._servers_by_id.get(server_id)
-        if srv is None:
-            return 0
         snap = self._backend.get_guild(server_id)
-        if snap is None or not snap.available:
-            return 0
+        if srv is None or snap is None or not snap.available:
+            return frozenset()
         everyone_perms = snap.role_permissions.get(snap.everyone_role_id, 0)
         mr_perms = (
             snap.role_permissions.get(srv.channels.member_role)
@@ -693,7 +743,7 @@ class WatcherRuntime:
             member_role_permissions=mr_perms,
             config=srv.channels,
         )
-        return len(res.watched)
+        return frozenset(ch.channel_id for ch in res.watched)
 
     def clear_readable_channels(
         self,
@@ -801,7 +851,8 @@ class WatcherRuntime:
                 lines=(
                     f"Server ID: {server_id}",
                     f"Failing since {since:%Y-%m-%d %H:%M} UTC; retried every poll.",
-                    "Bots added or removed while the watcher was disconnected may go unreported.",
+                    "Changes made while the watcher was disconnected, such as bots added or "
+                    "removed, may go unreported.",
                 ),
                 bypass_min_severity=True,
             )
@@ -1334,19 +1385,18 @@ class WatcherRuntime:
                 if post.resolved
                 else "Watcher lost View Audit Log permission"
             )
+            unseen = "bots added and who removed a bot"
+            if self._config.modules.people_watch:
+                unseen += ", kicks, bans and role changes of watched people"
+            if self._config.modules.access_watch:
+                unseen += ", new webhooks, and roles gaining permissions"
             for item in post.items:
                 srv_name = self._server_label(item.key.server_id)
                 if post.resolved:
                     lines.append(f"{srv_name} ({item.key.server_id}): View Audit Log restored.")
-                elif self._config.modules.people_watch:
-                    lines.append(
-                        f"{srv_name} ({item.key.server_id}): bots added, who removed a bot, "
-                        "and kicks, bans and role changes of watched people can't be seen "
-                        "until View Audit Log is granted."
-                    )
                 else:
                     lines.append(
-                        f"{srv_name} ({item.key.server_id}): bots added and who removed a bot "
+                        f"{srv_name} ({item.key.server_id}): {unseen} "
                         "can't be seen until View Audit Log is granted."
                     )
         elif post.kind is IncidentKind.BOT_OFFLINE:
@@ -1716,6 +1766,188 @@ class WatcherRuntime:
         )
         self._enqueue_alert(alert)
 
+    async def _alert_access_changed(
+        self, server_id: str, entry: AuditEntry, *, catchup: bool
+    ) -> None:
+        """A role gained dangerous permissions, or a webhook was made or moved."""
+
+        def _wanted() -> bool:
+            return self._config.modules.access_watch and server_id in self._servers_by_id
+
+        if not _wanted():
+            return
+        if entry.action == "role_create" and await self._came_with_a_new_bot(
+            server_id, entry, settle=not catchup
+        ):
+            return
+        by_bot = entry.action in _WEBHOOK_ACTIONS and await self._actor_is_bot(
+            server_id, entry.actor_id
+        )
+        await self._resolve_actor_name(server_id, entry)
+        if not _wanted():
+            return
+
+        if entry.action in _WEBHOOK_ACTIONS:
+            alert = self._webhook_alert(server_id, entry, by_bot=by_bot)
+        else:
+            alert = self._role_alert(server_id, entry)
+
+        # Harmless-looking changes must not use up the alerts for a worse one: @everyone and the
+        # member role count apart, and a permission not told of yet is always reported.
+        everyones = (server_id, self._servers_by_id[server_id].channels.member_role)
+        key = (
+            server_id,
+            entry.actor_id,
+            entry.action in _WEBHOOK_ACTIONS,
+            entry.target_id if entry.target_id in everyones else None,
+            alert.severity,
+        )
+        gained = gained_permissions(entry.permissions_before, entry.permissions_after)
+        sent, told, until = self._access_bursts.sent(key, entry.created_at)
+        if sent >= BURST_ALERTS and not gained & ~told:
+            logger.info(
+                "alert_not_sent reason=burst kind=%s server=%s target=%s",
+                entry.action,
+                server_id,
+                entry.target_id,
+            )
+            return
+        lines = alert.lines
+        if sent >= BURST_ALERTS - 1:
+            lines += (
+                f"This is alert {sent + 1} about changes like this by the same account. More "
+                f"of the same aren't reported until {_entry_time_utc(until)} UTC. "
+                "Check the server's audit log.",
+            )
+        if catchup:
+            lines += (f"Found on catch-up; happened {_entry_time_utc(entry.created_at)} UTC.",)
+        logger.info(
+            "alert_enqueued kind=%s server=%s target=%s severity=%s",
+            entry.action,
+            server_id,
+            entry.target_id,
+            alert.severity.value,
+        )
+        self._enqueue_alert(replace(alert, lines=lines))
+        self._access_bursts.note(key, entry.created_at, gained)
+
+    async def _came_with_a_new_bot(
+        self, server_id: str, entry: AuditEntry, *, settle: bool
+    ) -> bool:
+        """Whether Discord made this role for a bot that just joined, which bot_added grades.
+
+        A bot that was here before can also get such a role, when somebody opens its invite link
+        again and allows it more. That is reported, and so is any case that can't be told.
+        """
+
+        def _bot_id() -> str | None:
+            guild = self._backend.get_guild(server_id)
+            if guild is None:
+                return None
+            # bot_added grades what the bot can do now. If that is less by then, it isn't enough.
+            if entry.permissions_after & ~guild.role_permissions.get(entry.target_id, 0):
+                return None
+            return guild.bot_by_role.get(entry.target_id)
+
+        guild = self._backend.get_guild(server_id)
+        known = guild is not None and entry.target_id in guild.role_permissions
+        if settle and self._settle_delay_seconds > 0 and (not known or _bot_id()):
+            await asyncio.sleep(self._settle_delay_seconds)  # the role and the bot come separately
+        bot_id = _bot_id()
+        srv = self._servers_by_id.get(server_id)
+        if (
+            bot_id is None
+            or srv is None
+            or not self._config.modules.bot_added
+            or any(bot.user_id == bot_id for bot in srv.bots)  # bot_added skips watched bots
+        ):
+            return False
+        outcome = await self._safe_fetch_member(
+            server_id, bot_id, timeout_seconds=MEMBER_LOOKUP_TIMEOUT_SECONDS
+        )
+        joined = outcome.member.joined_at if outcome.member is not None else None
+        return joined is not None and abs(entry.created_at - joined) < BOT_JOIN_WINDOW
+
+    async def _actor_is_bot(self, server_id: str, actor_id: str | None) -> bool:
+        if not actor_id:
+            return False
+        if actor_id not in self._bot_accounts:
+            outcome = await self._safe_fetch_member(
+                server_id, actor_id, timeout_seconds=MEMBER_LOOKUP_TIMEOUT_SECONDS
+            )
+            if outcome.member is None:
+                return False
+            if len(self._bot_accounts) >= 1_000:
+                self._bot_accounts.clear()
+            self._bot_accounts[actor_id] = outcome.member.is_bot
+        return self._bot_accounts[actor_id]
+
+    def _webhook_alert(self, server_id: str, entry: AuditEntry, *, by_bot: bool) -> Alert:
+        created = entry.action == "webhook_create"
+        lines = [f"Webhook: {_quoted(entry.target_name)} (ID: {entry.target_id})"]
+        if entry.channel_id is None:
+            lines.append("Channel: unknown")
+        else:
+            channel = self._backend.channel_name(server_id, entry.channel_id)
+            shown = _quoted(f"#{channel}") if channel else "deleted or hidden"
+            lines.append(f"Channel: {shown} (ID: {entry.channel_id})")
+        lines.append(
+            f"{'Created' if created else 'Moved there'} by: {self._actor_display(entry.actor_id)}"
+            + (" [bot]" if by_bot else "")
+        )
+        if entry.follows_channel:
+            lines.append(
+                "It follows an announcement channel, maybe another server's, and repeats its posts."
+            )
+        severity = Severity.LOW if by_bot else Severity.MEDIUM
+        if entry.channel_id in self._watched_channel_ids(server_id):
+            severity = Severity.HIGH
+            lines.append("This is an announcement or read-only channel, where members trust posts.")
+        lines.append(WEBHOOK_NOTE)
+        return Alert(
+            severity=severity,
+            title=(
+                f"Webhook {'created' if created else 'moved to another channel'} "
+                f"in {self._server_label(server_id)}"
+            ),
+            lines=tuple(lines),
+            mention=severity is Severity.HIGH,
+        )
+
+    def _role_alert(self, server_id: str, entry: AuditEntry) -> Alert:
+        created = entry.action == "role_create"
+        # Graded like a bot or a person's role: by all it can do now, so permissions given one
+        # at a time weigh as much as the same ones given at once.
+        now = grade_bot_permissions(entry.permissions_after)
+        gained = grade_bot_permissions(
+            gained_permissions(entry.permissions_before, entry.permissions_after)
+        )
+        severity = now.severity
+        if entry.target_id == server_id:
+            severity = Severity.HIGH
+            lines = ["Role: @everyone, which every member has"]
+        else:
+            lines = [f"Role: {_quoted(entry.target_name)} (ID: {entry.target_id})"]
+            if entry.target_id == self._servers_by_id[server_id].channels.member_role:
+                severity = Severity.HIGH
+                lines.append("This is the member role, so ordinary members have it.")
+        lines.append(
+            f"{'Created' if created else 'Changed'} by: {self._actor_display(entry.actor_id)}"
+        )
+        lines.append(f"Permissions gained: {', '.join(gained.matched_permissions)}")
+        if now.matched_permissions != gained.matched_permissions:
+            lines.append(f"With those it had: {', '.join(now.matched_permissions)}")
+        lines.append(ROLE_NOTE)
+        return Alert(
+            severity=severity,
+            title=(
+                f"{'New role with' if created else 'Role gained'} dangerous permissions "
+                f"in {self._server_label(server_id)}"
+            ),
+            lines=tuple(lines),
+            mention=severity is Severity.HIGH,
+        )
+
     def _persist_audit_cursor_if_newer(
         self, server_id: str, entry_id: int, utc_now: dt.datetime
     ) -> None:
@@ -1782,6 +2014,8 @@ class WatcherRuntime:
         modules = self._config.modules
         if entry.action == "bot_add":
             return modules.bot_added
+        if entry.action in _ACCESS_ACTIONS:
+            return modules.access_watch
         if entry.action in _REMOVAL_ACTIONS and modules.bot_watch.enabled and srv.bots:
             return True
         return entry.action != "integration_delete" and modules.people_watch and bool(srv.people)
@@ -1791,6 +2025,8 @@ class WatcherRuntime:
         if self._may_hide_an_alert(srv, entry):
             return False
         modules = self._config.modules
+        if entry.action in _ACCESS_ACTIONS:
+            return not (modules.access_watch and _changes_access(entry))
         if (
             entry.action in _REMOVAL_ACTIONS
             and modules.bot_watch.enabled
@@ -1976,12 +2212,21 @@ class WatcherRuntime:
                 ):
                     completed = True
                     return
+                age = (self._utc_clock() - entry.created_at).total_seconds()
                 await self._grade_and_alert_bot_added(
                     server_id,
                     entry,
-                    settle=not catchup,
+                    settle=not catchup or age < self._settle_delay_seconds,
                     catchup=catchup,
                 )
+                if server_id not in self._servers_by_id:
+                    self._seen_audit_ids.pop(entry.entry_id, None)
+                    return
+                completed = True
+                return
+
+            if entry.action in _ACCESS_ACTIONS and _changes_access(entry):
+                await self._alert_access_changed(server_id, entry, catchup=catchup)
                 if server_id not in self._servers_by_id:
                     self._seen_audit_ids.pop(entry.entry_id, None)
                     return
@@ -2916,6 +3161,26 @@ def _convert_watched_audit_entry(entry: discord.AuditLogEntry, action_name: str)
         roles_added = _extract_audit_roles(entry.after)
         roles_removed = _extract_audit_roles(entry.before)
 
+    permissions_before = permissions_after = 0
+    channel_id: str | None = None
+    follows_channel = False
+    if action_name in _ACCESS_ACTIONS:
+        # As Discord sent them, and only these: discord.py builds all changes or none, so an odd
+        # colour would hide a permission, and a webhook's changes can hold its token.
+        changes = {str(change["key"]): change for change in cast(Any, entry)._changes}
+        if not target_name:
+            target_name = str(changes.get("name", {}).get("new_value") or "")
+        permissions = changes.get("permissions", {})
+        permissions_before = int(permissions.get("old_value") or 0)
+        permissions_after = int(permissions.get("new_value") or 0)
+        if action_name in _WEBHOOK_ACTIONS:
+            raw_channel = changes.get("channel_id", {}).get("new_value")
+            channel_id = str(raw_channel) if raw_channel else None
+            follows_channel = (
+                changes.get("type", {}).get("new_value")
+                == discord.WebhookType.channel_follower.value
+            )
+
     return AuditEntry(
         entry_id=str(entry.id),
         action=action_name,
@@ -2928,6 +3193,10 @@ def _convert_watched_audit_entry(entry: discord.AuditLogEntry, action_name: str)
         created_at=entry.created_at.astimezone(dt.UTC),
         roles_added=roles_added,
         roles_removed=roles_removed,
+        permissions_before=permissions_before,
+        permissions_after=permissions_after,
+        channel_id=channel_id,
+        follows_channel=follows_channel,
     )
 
 
@@ -3294,6 +3563,7 @@ class _SetupGroup(app_commands.Group):
         bot_added="Alert when any new bot is added to the server",
         channel_watch="Alert on unusual senders in read-only/announcement channels",
         people_watch="Alert on watched people kicked, banned, leaving, or having roles changed",
+        access_watch="Alert on new or moved webhooks and roles gaining dangerous permissions",
         this_server="Monitor this server (set false in a backup DM-only server)",
     )
     async def modules(
@@ -3305,6 +3575,7 @@ class _SetupGroup(app_commands.Group):
         bot_added: bool | None = None,
         channel_watch: bool | None = None,
         people_watch: bool | None = None,
+        access_watch: bool | None = None,
         this_server: bool | None = None,
     ) -> None:
         ctx = await self._require_writable(interaction)
@@ -3320,13 +3591,14 @@ class _SetupGroup(app_commands.Group):
                 bot_added,
                 channel_watch,
                 people_watch,
+                access_watch,
                 this_server,
             )
         ):
             await interaction.response.send_message(
                 "Specify at least one module option (`bot_watch`, `offline`, "
                 "`offline_after_minutes`, `bot_added`, `channel_watch`, `people_watch`, "
-                "or `this_server`).",
+                "`access_watch`, or `this_server`).",
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -3344,6 +3616,7 @@ class _SetupGroup(app_commands.Group):
                     bot_added,
                     channel_watch,
                     people_watch,
+                    access_watch,
                 )
             ):
                 new_cfg, msg = controller.update_modules(
@@ -3353,6 +3626,7 @@ class _SetupGroup(app_commands.Group):
                     bot_added=bot_added,
                     channel_watch=channel_watch,
                     people_watch=people_watch,
+                    access_watch=access_watch,
                 )
                 summaries.append(msg)
             if this_server is not None:
@@ -4420,6 +4694,9 @@ class DiscordPyClient(discord.Client):
             everyone_role_id=str(guild.id),
             role_permissions=role_perms,
             channels=_convert_channel_snapshots(str(guild.id), guild.channels),
+            bot_by_role={
+                str(r.id): str(r.tags.bot_id) for r in guild.roles if r.tags and r.tags.bot_id
+            },
         )
 
     def guild_name(self, server_id: str) -> str | None:

@@ -1,4 +1,4 @@
-"""Permission grading for newly added bots (pure core, no discord.py dependency)."""
+"""Permission grading for bots and roles (pure core, no discord.py dependency)."""
 
 from __future__ import annotations
 
@@ -58,6 +58,16 @@ def combine_role_permissions(role_bitfields: Iterable[int]) -> int:
             raise ValueError("role permission bitfield must be a non-negative integer")
         combined |= bits
     return combined
+
+
+def gained_permissions(before: int, after: int) -> int:
+    """Administrator and manage-level bits a role has after a change and hadn't before."""
+    if before & ADMINISTRATOR_BIT:  # it could do everything already
+        return 0
+    graded = ADMINISTRATOR_BIT
+    for _, bit in MANAGE_LEVEL_BITS:
+        graded |= bit
+    return after & ~before & graded
 
 
 def grade_bot_permissions(permissions: int | None) -> GradeResult:
