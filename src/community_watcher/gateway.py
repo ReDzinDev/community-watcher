@@ -148,6 +148,7 @@ CHANNEL_HIDDEN_REASON = (
     "hidden from the watcher, so posts in it aren't checked. Give the watcher View Channel "
     "there, or exclude the channel if it is private on purpose"
 )
+AUDIT_LOG_MISSING = "not running: View Audit Log is missing"
 # Shorter than the 5 seconds bot_added waits, so it grades every role made this soon after joining.
 BOT_JOIN_WINDOW = dt.timedelta(seconds=3)
 _ACCESS_ACTIONS = ("role_create", "role_update", *_WEBHOOK_ACTIONS)
@@ -597,6 +598,8 @@ class WatcherRuntime:
         self._channel_names: dict[str, str] = {}  # Discord blanks the name of a hidden one
         # Per server, the watched channels that the last poll couldn't read.
         self._unwatchable_channel_ids: dict[str, frozenset[str]] = {}
+        # And those it may not view, also if Discord hasn't sent the stand-in for them yet.
+        self._unviewable_channel_ids: dict[str, frozenset[str]] = {}
         self._servers_without_audit_log: set[str] = set()
         self._audit_locks: dict[str, asyncio.Lock] = {}
         self._seen_audit_ids: dict[str, None] = {}
@@ -790,7 +793,7 @@ class WatcherRuntime:
             else None
         )
         return compute_watched_channels(
-            snap.channels,
+            _hide_channels(snap.channels, self._unviewable_channel_ids.get(server_id, ())),
             everyone_role_id=snap.everyone_role_id,
             everyone_permissions=everyone_perms,
             member_role_permissions=mr_perms,
@@ -894,7 +897,7 @@ class WatcherRuntime:
         if not self._config.modules.needs_audit_log or server_id not in self._servers_by_id:
             return None
         if server_id in self._servers_without_audit_log:
-            return "not running: View Audit Log is missing"
+            return AUDIT_LOG_MISSING
         return "not finished yet" if server_id in self._catchup_pending else None
 
     def _note_catchup_result(self, server_id: str, *, ok: bool) -> None:
@@ -1512,18 +1515,27 @@ class WatcherRuntime:
                 lines.append(f"Discord status: {discord_status}")
                 _add_link("Discord Status", DISCORD_STATUS_URL)
         else:
-            title = (
-                "Channel(s) no longer watched" if post.resolved else "Channel(s) can't be watched"
-            )
-            for item in post.items:
+            back = [
+                item.key.target_id in self._watched_channel_ids(item.key.server_id)
+                for item in post.items
+            ]
+            if not post.resolved:
+                title = "Channel(s) can't be watched"
+            elif all(back):
+                title = "Watched channel(s) readable again"
+            elif any(back):
+                title = "Channel(s) readable again or no longer watched"
+            else:
+                title = "Channel(s) no longer watched"
+            for item, is_back in zip(post.items, back, strict=True):
                 srv_label = self._server_label(item.key.server_id)
                 ch_label = self._channel_label(item.key.server_id, item.key.target_id)
                 if post.resolved:
-                    if item.key.target_id in self._watched_channel_ids(item.key.server_id):
-                        title = "Watched channel(s) readable again"
-                        state = "readable again."
-                    else:
-                        state = "no longer watched (deleted, excluded or not read-only any more)."
+                    state = (
+                        "readable again."
+                        if is_back
+                        else "no longer watched (deleted, excluded or not read-only any more)."
+                    )
                     lines.append(f"#{ch_label} ({item.key.target_id}) in {srv_label}: {state}")
                 else:
                     reason = item.detail or "missing View Channel or Read Message History"
@@ -2782,13 +2794,30 @@ class WatcherRuntime:
                 if srv.channels.member_role is not None
                 else None
             )
+            watched_before = self._channels_watched_before(srv.id)
+            # A role change can take the view away before Discord sends the stand-in.
+            unviewable = frozenset(
+                ch.channel_id
+                for ch in guild.channels
+                if ch.channel_id in watched_before
+                and not watcher_can_read_channel(
+                    ch,
+                    watcher_user_id=self._backend.watcher_user_id,
+                    watcher_role_ids=self_member.role_ids,
+                    everyone_role_id=guild.everyone_role_id,
+                    role_permissions=guild.role_permissions,
+                    is_owner=self_member.is_owner,
+                    needed=VIEW_CHANNEL_BIT,
+                )
+            )
+            self._unviewable_channel_ids[srv.id] = unviewable
             watched_res = compute_watched_channels(
-                guild.channels,
+                _hide_channels(guild.channels, unviewable),
                 everyone_role_id=guild.everyone_role_id,
                 everyone_permissions=everyone_perms,
                 member_role_permissions=mr_perms,
                 config=srv.channels,
-                watched_before=self._channels_watched_before(srv.id),
+                watched_before=watched_before,
             )
             active_ch_ids = {c.channel_id for c in watched_res.watched}
             self._channel_watcher.reconcile_watched_channels(srv.id, active_ch_ids, now=utc_now)
@@ -3309,6 +3338,12 @@ def convert_member_details(member: discord.Member) -> MemberDetails:
     )
 
 
+def _hide_channels(
+    channels: Sequence[ChannelSnapshot], hidden_ids: Collection[str]
+) -> tuple[ChannelSnapshot, ...]:
+    return tuple(replace(ch, hidden=True) if ch.channel_id in hidden_ids else ch for ch in channels)
+
+
 def _convert_channel_snapshots(
     guild_id: str,
     raw_channels: Sequence[discord.abc.GuildChannel],
@@ -3614,6 +3649,8 @@ class _SetupGroup(app_commands.Group):
         all_catchup_failing = runtime.catchup_failing() if runtime is not None else ()
         catchup_failing = tuple((s, ts) for s, ts in all_catchup_failing if s == sid)
         audit_log_problem = runtime.audit_log_problem(sid) if runtime else "not running yet"
+        if audit_log_problem == AUDIT_LOG_MISSING:
+            catchup_failing = ()  # this is why
         ctrl = self._client.setup_controller
         if ctrl is not None:
             text = ctrl.format_status_summary(

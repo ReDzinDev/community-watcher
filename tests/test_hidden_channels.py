@@ -130,6 +130,10 @@ class _World:
         """An event as it comes in over discord.py's connection."""
         cast(Any, self.client)._connection.parsers[event](data)
 
+    def everyone(self, permissions: int) -> None:
+        role = {"id": SERVER, "name": "@everyone", "permissions": str(permissions)}
+        self.discord("GUILD_ROLE_UPDATE", {"guild_id": SERVER, "role": role})
+
     async def wait(self, minutes: int) -> None:
         for _ in range(minutes // 2):
             self.now += dt.timedelta(minutes=2)
@@ -222,6 +226,32 @@ def test_watched_channel_that_becomes_hidden_is_reported_until_it_is_back(tmp_pa
     _run(tmp_path, _story)
 
 
+def test_role_change_that_takes_the_view_away_is_reported(tmp_path: Path) -> None:
+    async def _story(w: _World) -> None:
+        w.post(STAFF, days_ago=3)
+        await w.start(_read_only())
+        w.everyone(SEND | HISTORY | AUDIT_LOG)
+        await w.wait(2)  # a look before Discord sends the stand-in
+        assert "can't be read: 1." in await w.status()
+        w.discord("CHANNEL_UPDATE", _hidden())
+        await w.wait(10)
+        assert w.titles() == [LOST]
+
+        w.discord("CHANNEL_UPDATE", _read_only())
+        w.everyone(VIEW | SEND | HISTORY | AUDIT_LOG)
+        await w.wait(10)
+        assert w.titles() == [LOST, "Watched channel(s) readable again"]
+
+        w.everyone(SEND | HISTORY | AUDIT_LOG)  # and if Discord sends nothing about the channel
+        await w.wait(12)
+        assert w.titles()[2:] == [LOST]
+        await w.start(_hidden())
+        await w.wait(20)
+        assert w.titles()[3:] == []
+
+    _run(tmp_path, _story)
+
+
 def test_channel_hidden_while_the_watcher_was_off_is_reported(tmp_path: Path) -> None:
     async def _story(w: _World) -> None:
         await w.start(_read_only())
@@ -281,6 +311,21 @@ def test_hidden_channel_that_is_excluded_or_deleted_is_no_longer_watched(tmp_pat
     _run(tmp_path, _story)
 
 
+def test_one_message_about_a_channel_back_and_one_excluded_says_both(tmp_path: Path) -> None:
+    async def _story(w: _World) -> None:
+        await w.start(_read_only(), _read_only(OTHER, "news"))
+        w.discord("CHANNEL_UPDATE", _hidden())
+        w.discord("CHANNEL_UPDATE", _hidden(OTHER))
+        await w.wait(10)
+        w.discord("CHANNEL_UPDATE", _read_only())
+        w.watch(ChannelWatchConfig(exclude=(OTHER,)))
+        w.runtime.update_config(w.config)
+        await w.wait(14)
+        assert w.titles() == [LOST, "Channel(s) readable again or no longer watched"]
+
+    _run(tmp_path, _story)
+
+
 def test_status_counts_only_channels_it_can_read(tmp_path: Path) -> None:
     async def _story(w: _World) -> None:
         unreadable = _channel(OTHER, "news", deny=SEND | HISTORY)
@@ -296,12 +341,18 @@ def test_status_says_so_when_the_audit_log_cannot_be_read(tmp_path: Path) -> Non
     async def _story(w: _World) -> None:
         await w.start(_read_only())
         assert "Audit-log catch-up: ok" in await w.status()
-        role = {"id": SERVER, "name": "@everyone", "permissions": str(VIEW | HISTORY)}
-        w.discord("GUILD_ROLE_UPDATE", {"guild_id": SERVER, "role": role})
+        w.everyone(VIEW | HISTORY)
         await w.wait(2)
         status = await w.status()
         assert "Audit-log catch-up: ok" not in status
         assert "not running: View Audit Log is missing" in status
+
+        async def _refuse(*_: Any, **__: Any) -> Any:
+            raise RuntimeError("403")
+
+        cast(Any, w.backend).fetch_audit_logs = _refuse
+        await w.runtime.run_audit_catchup(SERVER)
+        assert "not running: View Audit Log is missing" in await w.status()
 
     _run(tmp_path, _story)
 

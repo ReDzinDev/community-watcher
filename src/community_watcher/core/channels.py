@@ -85,7 +85,7 @@ class ChannelSnapshot:
     kind: ChannelKind
     overwrites: tuple[PermissionOverwrite, ...] = ()
     last_message_id: str | None = None
-    # The watcher can't view it, so Discord sent a stand-in: only its ID and kind are real.
+    # The watcher can't view it. Discord then sends a stand-in: only its ID and kind are real.
     hidden: bool = False
 
 
@@ -327,6 +327,7 @@ def watcher_can_read_channel(
     everyone_role_id: str,
     role_permissions: Mapping[str, int],
     is_owner: bool = False,
+    needed: int = VIEW_CHANNEL_BIT | READ_MESSAGE_HISTORY_BIT,
 ) -> bool:
     """Compute whether the watcher has View Channel + Read Message History on `channel`."""
     if channel.kind not in {ChannelKind.TEXT, ChannelKind.ANNOUNCEMENT} or channel.hidden:
@@ -366,7 +367,7 @@ def watcher_can_read_channel(
     if mem_ow is not None:
         perms = (perms & ~mem_ow.deny) | mem_ow.allow
 
-    return bool((perms & VIEW_CHANNEL_BIT) and (perms & READ_MESSAGE_HISTORY_BIT))
+    return perms & needed == needed
 
 
 def should_continue_first_read(
