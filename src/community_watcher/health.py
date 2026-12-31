@@ -46,6 +46,7 @@ def build_startup_notice(
     channel_count: int,
     server_count: int,
     carried_over: Sequence[str] = (),
+    channel_gaps: Sequence[str] = (),
 ) -> Alert:
     """Build the LOW startup notice summarizing watched counts and carried-over incidents."""
     title = f"Watching {bot_count} bots and {channel_count} channels in {server_count} servers"
@@ -56,7 +57,7 @@ def build_startup_notice(
     return Alert(
         severity=Severity.LOW,
         title=title,
-        lines=lines,
+        lines=(*channel_gaps, *lines),
         mention=False,
     )
 

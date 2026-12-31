@@ -35,6 +35,7 @@ from community_watcher.core.channels import (
     SWEEP_MAX_MESSAGES,
     VIEW_AUDIT_LOG_BIT,
     VIEW_CHANNEL_BIT,
+    ChannelCounts,
     ChannelKind,
     ChannelMessage,
     ChannelSnapshot,
@@ -44,6 +45,7 @@ from community_watcher.core.channels import (
     PermissionOverwrite,
     SenderKind,
     UnusualSenderFinding,
+    WatchedChannelsResult,
     compute_watched_channels,
     should_continue_first_read,
     watcher_can_read_channel,
@@ -140,6 +142,12 @@ _WATCHED_AUDIT_ACTIONS: dict[discord.AuditLogAction, str] = {
     discord.AuditLogAction.webhook_update: "webhook_update",
 }
 _WEBHOOK_ACTIONS = ("webhook_create", "webhook_update")
+# Discord sets this on channels the watcher can't view and blanks nearly everything else.
+CHANNEL_OBFUSCATED_FLAG = 1 << 17
+CHANNEL_HIDDEN_REASON = (
+    "hidden from the watcher, so posts in it aren't checked. Give the watcher View Channel "
+    "there, or exclude the channel if it is private on purpose"
+)
 # Shorter than the 5 seconds bot_added waits, so it grades every role made this soon after joining.
 BOT_JOIN_WINDOW = dt.timedelta(seconds=3)
 _ACCESS_ACTIONS = ("role_create", "role_update", *_WEBHOOK_ACTIONS)
@@ -586,6 +594,10 @@ class WatcherRuntime:
         # swept them before the change, so it must not make them readable again.
         self._cleared_since_poll: dict[str, set[str | None]] = {}
         self._guild_names: dict[str, str] = {}
+        self._channel_names: dict[str, str] = {}  # Discord blanks the name of a hidden one
+        # Per server, the watched channels that the last poll couldn't read.
+        self._unwatchable_channel_ids: dict[str, frozenset[str]] = {}
+        self._servers_without_audit_log: set[str] = set()
         self._audit_locks: dict[str, asyncio.Lock] = {}
         self._seen_audit_ids: dict[str, None] = {}
         self._access_bursts = BurstLimiter()
@@ -718,32 +730,86 @@ class WatcherRuntime:
             self.mark_catchup_pending(new_servers)
         self.trigger_poll()
 
-    def watched_channel_count_for(self, server_id: str) -> int:
-        """Return currently computed watched channel count for `server_id`."""
-        return (
-            len(self._watched_channel_ids(server_id)) if self._config.modules.channel_watch else 0
+    def channel_counts(self, server_id: str) -> ChannelCounts:
+        """What the last poll could read of the channels that should be watched."""
+        if not self._config.modules.channel_watch:
+            return ChannelCounts()
+        found = self._find_watched_channels(server_id)
+        wanted = {ch.channel_id for ch in found.watched} | set(found.invalid_included)
+        unreadable = self._unwatchable_channel_ids.get(server_id)
+        if unreadable is None:
+            return ChannelCounts(unchecked=len(wanted), hidden_unknown=len(found.hidden_unknown))
+        bad = wanted & (unreadable | {ch.channel_id for ch in found.watched if ch.hidden})
+        return ChannelCounts(
+            readable=len(wanted - bad),
+            unreadable=len(bad),
+            hidden_unknown=len(found.hidden_unknown),
+        )
+
+    async def channel_counts_at_startup(self, server_id: str) -> ChannelCounts:
+        """The same before the first poll, going by permissions alone."""
+        counts = self.channel_counts(server_id)
+        guild = self._backend.get_guild(server_id)
+        if guild is None or not counts.unchecked:
+            return counts
+        try:
+            me = await asyncio.wait_for(
+                self._backend.fetch_self_member(server_id), MEMBER_LOOKUP_TIMEOUT_SECONDS
+            )
+        except Exception as exc:
+            logger.warning("self_member_fetch server=%s error=%s", server_id, type(exc).__name__)
+            return counts
+        readable = sum(
+            watcher_can_read_channel(
+                ch,
+                watcher_user_id=self._backend.watcher_user_id,
+                watcher_role_ids=me.role_ids,
+                everyone_role_id=guild.everyone_role_id,
+                role_permissions=guild.role_permissions,
+                is_owner=me.is_owner,
+            )
+            for ch in self._find_watched_channels(server_id).watched
+        )
+        return replace(
+            counts, readable=readable, unreadable=counts.unchecked - readable, unchecked=0
         )
 
     def _watched_channel_ids(self, server_id: str) -> frozenset[str]:
         """Announcement, read-only and included channels, whether or not channel_watch is on."""
+        return frozenset(ch.channel_id for ch in self._find_watched_channels(server_id).watched)
+
+    def _find_watched_channels(self, server_id: str) -> WatchedChannelsResult:
         srv = self._servers_by_id.get(server_id)
         snap = self._backend.get_guild(server_id)
         if srv is None or snap is None or not snap.available:
-            return frozenset()
+            return WatchedChannelsResult(watched=(), invalid_included=())
         everyone_perms = snap.role_permissions.get(snap.everyone_role_id, 0)
         mr_perms = (
             snap.role_permissions.get(srv.channels.member_role)
             if srv.channels.member_role is not None
             else None
         )
-        res = compute_watched_channels(
+        return compute_watched_channels(
             snap.channels,
             everyone_role_id=snap.everyone_role_id,
             everyone_permissions=everyone_perms,
             member_role_permissions=mr_perms,
             config=srv.channels,
+            watched_before=self._channels_watched_before(server_id),
         )
-        return frozenset(ch.channel_id for ch in res.watched)
+
+    def _channels_watched_before(self, server_id: str) -> set[str]:
+        """Channels that were watched when last seen, or already reported as unreadable."""
+        stored = {
+            row.channel_id
+            for row in self._store.list_channels(server_id=server_id)
+            if row.unwatched_since is None
+        }
+        return stored | {
+            rec.key.target_id
+            for rec in self._tracker.active_records()
+            if rec.key.kind is IncidentKind.CHANNEL_UNWATCHABLE and rec.key.server_id == server_id
+        }
 
     def clear_readable_channels(
         self,
@@ -822,6 +888,14 @@ class WatcherRuntime:
                 if sid in self._servers_by_id
             )
         )
+
+    def audit_log_problem(self, server_id: str) -> str | None:
+        """Why this server's audit log isn't read right now, unless catch-up is failing."""
+        if not self._config.modules.needs_audit_log or server_id not in self._servers_by_id:
+            return None
+        if server_id in self._servers_without_audit_log:
+            return "not running: View Audit Log is missing"
+        return "not finished yet" if server_id in self._catchup_pending else None
 
     def _note_catchup_result(self, server_id: str, *, ok: bool) -> None:
         """Track a catch-up outage: one alert once it has lasted, one when it is over."""
@@ -1014,9 +1088,14 @@ class WatcherRuntime:
             return name
         return self._guild_names.get(server_id, server_id)
 
+    def _channel_name(self, server_id: str, channel_id: str) -> str | None:
+        """Its name, or the last one seen if it is hidden now."""
+        return self._backend.channel_name(server_id, channel_id) or self._channel_names.get(
+            channel_id
+        )
+
     def _channel_label(self, server_id: str, channel_id: str) -> str:
-        name = self._backend.channel_name(server_id, channel_id)
-        return channel_id if name is None else name
+        return self._channel_name(server_id, channel_id) or channel_id
 
     async def _safe_fetch_member(
         self, server_id: str, user_id: str, *, timeout_seconds: float | None = None
@@ -1434,17 +1513,18 @@ class WatcherRuntime:
                 _add_link("Discord Status", DISCORD_STATUS_URL)
         else:
             title = (
-                "Watched channel(s) readable again"
-                if post.resolved
-                else "Channel(s) can't be watched"
+                "Channel(s) no longer watched" if post.resolved else "Channel(s) can't be watched"
             )
             for item in post.items:
                 srv_label = self._server_label(item.key.server_id)
                 ch_label = self._channel_label(item.key.server_id, item.key.target_id)
                 if post.resolved:
-                    lines.append(
-                        f"#{ch_label} ({item.key.target_id}) in {srv_label}: readable again."
-                    )
+                    if item.key.target_id in self._watched_channel_ids(item.key.server_id):
+                        title = "Watched channel(s) readable again"
+                        state = "readable again."
+                    else:
+                        state = "no longer watched (deleted, excluded or not read-only any more)."
+                    lines.append(f"#{ch_label} ({item.key.target_id}) in {srv_label}: {state}")
                 else:
                     reason = item.detail or "missing View Channel or Read Message History"
                     lines.append(f"#{ch_label} ({item.key.target_id}) in {srv_label}: {reason}")
@@ -1461,6 +1541,7 @@ class WatcherRuntime:
     async def _search_removal_audit_log(self, server_id: str, bot: WatchedBotConfig) -> str:
         """Search latest 50 audit entries of each removal kind and pick the newest matching one."""
         newest: AuditEntry | None = None
+        failed = False
         for action in _REMOVAL_ACTIONS:
             try:
                 entries = await self._backend.fetch_audit_logs(
@@ -1469,6 +1550,7 @@ class WatcherRuntime:
                     limit=AUDIT_REMOVAL_SEARCH_LIMIT,
                 )
             except Exception as exc:
+                failed = True
                 logger.warning(
                     "audit_removal_search server=%s action=%s error=%s",
                     server_id,
@@ -1485,7 +1567,7 @@ class WatcherRuntime:
         if newest is not None:
             resolved = await self._resolve_actor_name(server_id, newest)
             return _format_removal_detail(resolved)
-        return "not found in the audit log"
+        return "the audit log couldn't be read" if failed else "not found in the audit log"
 
     async def _prepare_unusual_sender_alerts(
         self,
@@ -1726,17 +1808,11 @@ class WatcherRuntime:
         known_permissions = [
             role_permissions[role_id] for role_id in changed_ids if role_id in role_permissions
         ]
-        if known_permissions:
-            grade = grade_bot_permissions(combine_role_permissions(known_permissions))
-            severity = grade.severity
-            mention = grade.mention
-            matched = grade.matched_permissions
-            permissions_known = True
-        else:
+        grade = grade_bot_permissions(combine_role_permissions(known_permissions))
+        severity = grade.severity
+        permissions_known = len(known_permissions) == len(changed_ids) > 0
+        if severity is Severity.LOW and not permissions_known:
             severity = Severity.MEDIUM
-            mention = False
-            matched = ()
-            permissions_known = False
 
         srv_label = self._server_label(server_id)
         display = self._person_display(server_id, entry.target_id)
@@ -1746,17 +1822,18 @@ class WatcherRuntime:
             f"Roles added: {_format_role_refs(entry.roles_added)}",
             f"Roles removed: {_format_role_refs(entry.roles_removed)}",
         ]
-        if matched:
-            lines.append(f"Permissions: {', '.join(matched)}")
-        elif not permissions_known:
-            lines.append("Changed role permissions: unknown")
+        if grade.matched_permissions:
+            lines.append(f"Permissions: {', '.join(grade.matched_permissions)}")
+        if not permissions_known:
+            some = "some of them " if known_permissions else ""
+            lines.append(f"Changed role permissions: {some}unknown")
         if catchup:
             lines.append(f"Found on catch-up; happened {_entry_time_utc(entry.created_at)} UTC.")
         alert = Alert(
             severity=severity,
             title=f"Roles changed for {display} in {srv_label}",
             lines=tuple(lines),
-            mention=mention,
+            mention=grade.mention,
         )
         logger.info(
             "alert_enqueued kind=person_roles server=%s target=%s severity=%s",
@@ -1859,7 +1936,9 @@ class WatcherRuntime:
             bot_id is None
             or srv is None
             or not self._config.modules.bot_added
-            or any(bot.user_id == bot_id for bot in srv.bots)  # bot_added skips watched bots
+            # bot_added skips the watcher itself and watched bots
+            or bot_id == self._backend.watcher_user_id
+            or any(bot.user_id == bot_id for bot in srv.bots)
         ):
             return False
         outcome = await self._safe_fetch_member(
@@ -1888,7 +1967,7 @@ class WatcherRuntime:
         if entry.channel_id is None:
             lines.append("Channel: unknown")
         else:
-            channel = self._backend.channel_name(server_id, entry.channel_id)
+            channel = self._channel_name(server_id, entry.channel_id)
             shown = _quoted(f"#{channel}") if channel else "deleted or hidden"
             lines.append(f"Channel: {shown} (ID: {entry.channel_id})")
         lines.append(
@@ -1902,7 +1981,11 @@ class WatcherRuntime:
         severity = Severity.LOW if by_bot else Severity.MEDIUM
         if entry.channel_id in self._watched_channel_ids(server_id):
             severity = Severity.HIGH
-            lines.append("This is an announcement or read-only channel, where members trust posts.")
+            lines.append(
+                "This is a channel you chose to watch."
+                if entry.channel_id in self._servers_by_id[server_id].channels.include
+                else "This is an announcement or read-only channel, where members trust posts."
+            )
         lines.append(WEBHOOK_NOTE)
         return Alert(
             severity=severity,
@@ -2554,7 +2637,9 @@ class WatcherRuntime:
             is_owner=self_member.is_owner,
         )
         lost_audit_log = need_audit and not has_audit
+        self._servers_without_audit_log.discard(srv.id)
         if lost_audit_log:
+            self._servers_without_audit_log.add(srv.id)
             # Discord sends no live audit events without the permission, and the next one
             # after it returns would save the cursor past everything written meanwhile.
             self.mark_catchup_pending((srv.id,))
@@ -2703,6 +2788,7 @@ class WatcherRuntime:
                 everyone_permissions=everyone_perms,
                 member_role_permissions=mr_perms,
                 config=srv.channels,
+                watched_before=self._channels_watched_before(srv.id),
             )
             active_ch_ids = {c.channel_id for c in watched_res.watched}
             self._channel_watcher.reconcile_watched_channels(srv.id, active_ch_ids, now=utc_now)
@@ -2739,6 +2825,11 @@ class WatcherRuntime:
                 )
 
             for ch in watched_res.watched:
+                if ch.hidden:
+                    channels_unwatchable.append(ch.channel_id)
+                    channel_errors.append((ch.channel_id, CHANNEL_HIDDEN_REASON))
+                    continue
+                self._channel_names[ch.channel_id] = ch.name
                 if not watcher_can_read_channel(
                     ch,
                     watcher_user_id=self._backend.watcher_user_id,
@@ -2817,6 +2908,7 @@ class WatcherRuntime:
             else:
                 self._readable_channel_ids.pop(srv.id, None)
 
+            self._unwatchable_channel_ids[srv.id] = frozenset(channels_unwatchable)
             still_tracked_ids = active_ch_ids | set(watched_res.invalid_included)
             for rec in self._tracker.active_records():
                 if (
@@ -3220,6 +3312,7 @@ def convert_member_details(member: discord.Member) -> MemberDetails:
 def _convert_channel_snapshots(
     guild_id: str,
     raw_channels: Sequence[discord.abc.GuildChannel],
+    hidden_ids: Collection[int] = (),
 ) -> tuple[ChannelSnapshot, ...]:
     channels: list[ChannelSnapshot] = []
     for ch in raw_channels:
@@ -3246,6 +3339,7 @@ def _convert_channel_snapshots(
                 kind=_map_channel_kind(ch),
                 overwrites=tuple(overwrites),
                 last_message_id=None if last_msg_raw is None else str(last_msg_raw),
+                hidden=ch.id in hidden_ids,
             )
         )
     return tuple(channels)
@@ -3515,22 +3609,20 @@ class _SetupGroup(app_commands.Group):
         if guild is None:
             return
         sid = str(guild.id)
-        ch_count = (
-            self._client.runtime.watched_channel_count_for(sid)
-            if self._client.runtime is not None
-            else 0
-        )
-        all_catchup_failing = (
-            self._client.runtime.catchup_failing() if self._client.runtime is not None else ()
-        )
+        runtime = self._client.runtime
+        channels = runtime.channel_counts(sid) if runtime is not None else ChannelCounts()
+        all_catchup_failing = runtime.catchup_failing() if runtime is not None else ()
         catchup_failing = tuple((s, ts) for s, ts in all_catchup_failing if s == sid)
+        audit_log_problem = runtime.audit_log_problem(sid) if runtime else "not running yet"
         ctrl = self._client.setup_controller
         if ctrl is not None:
             text = ctrl.format_status_summary(
                 sid,
                 guild_name=guild.name,
-                watched_channel_count=ch_count,
+                watched_channel_count=channels.readable,
+                channel_gaps=channels.gaps(),
                 catchup_failing=catchup_failing,
+                audit_log_problem=audit_log_problem,
                 active_modules=self._client.current_config.modules,
             )
             view = _SetupStatusView(self._client, guild_id=guild.id)
@@ -3545,9 +3637,11 @@ class _SetupGroup(app_commands.Group):
                 self._client.current_config,
                 server_id=sid,
                 guild_name=guild.name,
-                watched_channel_count=ch_count,
+                watched_channel_count=channels.readable,
+                channel_gaps=channels.gaps(),
                 yaml_mode=True,
                 catchup_failing=catchup_failing,
+                audit_log_problem=audit_log_problem,
             )
             await interaction.response.send_message(
                 text,
@@ -4261,11 +4355,35 @@ class DiscordPyClient(discord.Client):
         self._enroll_retry_ids: set[int] = set()
         self._mono_clock: Callable[[], float] = time.monotonic
         self._last_test_alerts_at: float | None = None
+        self._hidden_channel_ids: set[int] = set()
+        self._note_hidden_channels()
 
         self.tree: app_commands.CommandTree[DiscordPyClient] = app_commands.CommandTree(self)
         self._setup_group = _SetupGroup(self)
         self.tree.add_command(self._setup_group)
         self.tree.on_error = self._on_app_command_error  # type: ignore[method-assign]
+
+    def _note_hidden_channels(self) -> None:
+        """Read the flag of channels the watcher can't view, before discord.py drops it.
+
+        discord.py 2.7 keeps no flags of a server's channels and has no event with the raw data,
+        so this wraps the three handlers of its event table that receive whole channels.
+        """
+
+        def _wrap(handler: Callable[[Any], None]) -> Callable[[Any], None]:
+            def _handle(data: Any) -> None:
+                for channel in data.get("channels", (data,)):
+                    if int(channel.get("flags") or 0) & CHANNEL_OBFUSCATED_FLAG:
+                        self._hidden_channel_ids.add(int(channel["id"]))
+                    else:
+                        self._hidden_channel_ids.discard(int(channel["id"]))
+                handler(data)
+
+            return _handle
+
+        parsers = cast(Any, self)._connection.parsers
+        for event in ("GUILD_CREATE", "CHANNEL_CREATE", "CHANNEL_UPDATE"):
+            parsers[event] = _wrap(parsers[event])
 
     @property
     def current_config(self) -> AppConfig:
@@ -4693,7 +4811,9 @@ class DiscordPyClient(discord.Client):
             # @everyone's role ID is always the guild ID; unavailable guilds carry no roles.
             everyone_role_id=str(guild.id),
             role_permissions=role_perms,
-            channels=_convert_channel_snapshots(str(guild.id), guild.channels),
+            channels=_convert_channel_snapshots(
+                str(guild.id), guild.channels, self._hidden_channel_ids
+            ),
             bot_by_role={
                 str(r.id): str(r.tags.bot_id) for r in guild.roles if r.tags and r.tags.bot_id
             },
@@ -4707,7 +4827,9 @@ class DiscordPyClient(discord.Client):
     def channel_name(self, server_id: str, channel_id: str) -> str | None:
         guild = super().get_guild(int(server_id))
         channel = None if guild is None else guild.get_channel(int(channel_id))
-        return None if channel is None else channel.name
+        if channel is None or channel.id in self._hidden_channel_ids:
+            return None
+        return channel.name
 
     async def shared_guild_ids_for_user(self, user_id: str) -> set[str]:
         """Return cached guild IDs where `user_id` is a member (checks unwatched guilds first)."""

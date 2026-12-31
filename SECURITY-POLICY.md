@@ -25,6 +25,8 @@ This document records the security policy enforced by `community-watcher`, deriv
      - `outbox`: expired and deleted 24 hours after queueing.
      - `incidents`: deleted once closed.
      - `audit_cursor`: deleted when a server leaves configuration.
+     - `/setup` settings in `meta`, including names given to bots: kept, also after a server leaves configuration.
+   - Deleted rows are overwritten (`PRAGMA secure_delete`). The `-wal` file can hold them until SQLite writes it back, and backups keep what was in them.
    - Logs write IDs and alert titles only — never member usernames or display names.
    - `people_watch` stores only the watched people's Discord user IDs inside the existing per-server `/setup` meta state (no new table or migration). It never stores what people write, their online status, or their names in `/setup` state or incident payloads, and watched people are never included in the presence query (reserved for watched bots). Names and role names may be looked up over REST or read from audit entries at alert/reply time and rendered with escaping; rendered alert text in the outbox follows the existing 24-hour retention, while `/setup` state, SQLite incident payloads (action, audit entry ID, actor ID, entry UTC time, and catch-up marker only), and logs do not store them. Deleting a role removes it from everyone without a per-person `member_role_update` entry, so that is not reported.
    - `access_watch` stores nothing of its own. From an audit-log entry about a webhook it takes only the ID, name, channel, type and who made the change. The entry can also hold the webhook's token, which is never read, logged, stored or put in an alert; an alert names a webhook by its name and ID only.

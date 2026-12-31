@@ -199,6 +199,7 @@ class Store:
             raise StoreError(f"failed to enable SQLite WAL mode (got {mode!r})")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA secure_delete=ON")  # overwrite what is deleted
 
     def _has_meta_table(self) -> bool:
         row = self._conn.execute(

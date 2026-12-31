@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import datetime as dt
 import weakref
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Literal
@@ -85,14 +85,54 @@ class ChannelSnapshot:
     kind: ChannelKind
     overwrites: tuple[PermissionOverwrite, ...] = ()
     last_message_id: str | None = None
+    # The watcher can't view it, so Discord sent a stand-in: only its ID and kind are real.
+    hidden: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class WatchedChannelsResult:
-    """Resolved watched channels plus any explicitly included IDs that are missing or wrong type."""
+    """Resolved watched channels plus any explicitly included IDs that are missing or wrong type.
+
+    `hidden_unknown` are the channels hidden from the watcher that weren't watched before: it
+    can't tell whether they are announcement or read-only channels, or simply private ones.
+    """
 
     watched: tuple[ChannelSnapshot, ...]
     invalid_included: tuple[str, ...]
+    hidden_unknown: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelCounts:
+    """How many channels are watched, and what the watcher knows it can't see."""
+
+    readable: int = 0
+    unreadable: int = 0
+    unchecked: int = 0
+    hidden_unknown: int = 0
+
+    def __add__(self, other: ChannelCounts) -> ChannelCounts:
+        return ChannelCounts(
+            self.readable + other.readable,
+            self.unreadable + other.unreadable,
+            self.unchecked + other.unchecked,
+            self.hidden_unknown + other.hidden_unknown,
+        )
+
+    def gaps(self) -> tuple[str, ...]:
+        """One sentence for each thing the number of readable channels leaves out."""
+        lines: list[str] = []
+        if self.unreadable:
+            lines.append(f"Channels that should be watched but can't be read: {self.unreadable}.")
+        if self.unchecked:
+            lines.append(f"Channels to watch that aren't checked yet: {self.unchecked}.")
+        if self.hidden_unknown:
+            lines.append(
+                f"Channels hidden from the watcher: {self.hidden_unknown}. It can't tell if any of "
+                "them is an announcement or read-only channel. To watch one, give the watcher "
+                "View Channel there."
+            )
+        return tuple(lines)
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,17 +249,28 @@ def compute_watched_channels(
     everyone_permissions: int,
     member_role_permissions: int | None,
     config: ChannelWatchConfig,
+    watched_before: Collection[str] = (),
 ) -> WatchedChannelsResult:
-    """Compute watched channels from the automatic set plus include/exclude overrides."""
+    """Compute watched channels from the automatic set plus include/exclude overrides.
+
+    A hidden channel stays in the automatic set if it is in `watched_before`.
+    """
     by_id = {ch.channel_id: ch for ch in channels}
     exclude_set = set(config.exclude)
     selected_ids: set[str] = set()
+    hidden_unknown: list[str] = []
 
     if config.auto:
         for ch in channels:
             if ch.channel_id in exclude_set:
                 continue
             if ch.kind not in {ChannelKind.TEXT, ChannelKind.ANNOUNCEMENT}:
+                continue
+            if ch.hidden:
+                if ch.channel_id in watched_before:
+                    selected_ids.add(ch.channel_id)
+                elif ch.channel_id not in config.include:
+                    hidden_unknown.append(ch.channel_id)
                 continue
             perms = _member_role_channel_perms(
                 ch,
@@ -245,7 +296,11 @@ def compute_watched_channels(
             selected_ids.add(inc_id)
 
     watched = tuple(ch for ch in channels if ch.channel_id in selected_ids)
-    return WatchedChannelsResult(watched=watched, invalid_included=tuple(invalid_included))
+    return WatchedChannelsResult(
+        watched=watched,
+        invalid_included=tuple(invalid_included),
+        hidden_unknown=tuple(hidden_unknown),
+    )
 
 
 def watcher_has_audit_log(
@@ -274,7 +329,7 @@ def watcher_can_read_channel(
     is_owner: bool = False,
 ) -> bool:
     """Compute whether the watcher has View Channel + Read Message History on `channel`."""
-    if channel.kind not in {ChannelKind.TEXT, ChannelKind.ANNOUNCEMENT}:
+    if channel.kind not in {ChannelKind.TEXT, ChannelKind.ANNOUNCEMENT} or channel.hidden:
         return False
     if is_owner:
         return True

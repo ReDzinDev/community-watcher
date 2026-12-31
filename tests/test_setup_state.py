@@ -544,3 +544,34 @@ def test_setup_escapes_markdown_links_and_isolates_custom_bot_names_per_guild(
         cfg, _ = ctrl.set_server_enabled(SERVER_1, enabled=False)
         assert [s.id for s in cfg.servers] == [server_2]
         assert cfg.servers[0].bots[0].name == "GuildTwoBot"
+
+
+@pytest.mark.parametrize(("token", "works"), [(VALID_TG_TOKEN, True), ("not-a-token", False)])
+def test_setup_says_when_the_telegram_token_cannot_work(
+    tmp_path: Path, token: str, works: bool
+) -> None:
+    env = {"DISCORD_TOKEN": "FAKE", "TELEGRAM_BOT_TOKEN": token, "WATCH_SERVERS": SERVER_1}
+    with Store(tmp_path / "telegram_token.db") as store:
+        ctrl = SetupController(store=store, env=env)
+        _, reply = ctrl.update_alert_options(telegram_chat_id="-1001234567890")
+        status = ctrl.format_status_summary(SERVER_1, guild_name="Test", watched_channel_count=0)
+    assert ("isn't a valid bot token" in reply) is not works
+    assert ("not a valid bot token: this destination is off" in status) is not works
+    assert token not in reply + status
+
+
+def test_long_status_shortens_the_lists_and_keeps_what_follows(tmp_path: Path) -> None:
+    env = {"DISCORD_TOKEN": "FAKE", "HEARTBEAT_URL": "https://example.com/hb"}
+    with Store(tmp_path / "long_status.db") as store:
+        ctrl = SetupController(store=store, env=env)
+        for i in range(18):
+            ctrl.add_bot(SERVER_1, ref=str(5 * 10**17 + i), custom_name=f"Security Protection {i}")
+        for i in range(25):
+            ctrl.add_person(SERVER_1, user_id=str(7 * 10**17 + i))
+        status = ctrl.format_status_summary(SERVER_1, guild_name="Test", watched_channel_count=0)
+    assert len(status) <= 1950
+    assert status.endswith("- Heartbeat (`HEARTBEAT_URL`): configured")
+    assert "**Alert destinations**" in status
+    bots, people = status.split("**Watched people in this server**")
+    assert bots.count("(`5000") == 18
+    assert f"- *…and {25 - people.count('- `7000')} more*" in people
