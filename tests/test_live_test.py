@@ -151,7 +151,7 @@ PLANTED = {
     "readable again": {"channel-back"},
     "Webhook created in": {"webhook-by-bot", "webhook-created", "webhook-while-down"},
     "Webhook moved to": {"webhook-moved"},
-    '"cw\\-live\\-powerful"': {"role-created"},
+    '"cw\\-live\\-powerful"': {"role-created", "role-given"},
     '"cw\\-live\\-growing"': {"role-gained"},
     '"cw\\-live\\-renamed"': {"role-while-down"},
 }

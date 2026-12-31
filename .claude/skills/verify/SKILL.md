@@ -94,6 +94,7 @@ Record the observed timings and the date in `docs/feature-map.md`:
     - Create one while the watcher is stopped, start it again, and confirm one alert marked "Found on catch-up".
 14. **Role permissions:**
     - Create a role with Administrator, and give an existing role Kick Members, then more. Confirm one alert each, naming who did it, the role and the permissions gained.
+    - Give the role with Administrator to somebody who isn't a watched person. Confirm one HIGH alert naming who got it, who gave it and the role.
     - Change a role's name and colour, and take a permission away. Confirm no alert.
     - Give a role a permission while the watcher is stopped, start it again, and confirm one alert marked "Found on catch-up".
 15. **Channel hidden from the watcher:**
