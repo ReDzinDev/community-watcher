@@ -34,6 +34,7 @@ from community_watcher.config import (
     TelegramAlertConfig,
     WatchedBotConfig,
 )
+from community_watcher.delivery.telegram import validate_telegram_token
 from community_watcher.presets import SNOWFLAKE_RE, load_presets, preset_by_user_id
 from community_watcher.store import Store
 from community_watcher.validation import (
@@ -496,34 +497,19 @@ def _resolve_bot_refs(
     return tuple(resolved)
 
 
-def load_zero_yaml_config(
-    *,
-    env: Mapping[str, str] | None = None,
-    store: Store | None = None,
-) -> AppConfig:
-    """Build an `AppConfig` purely from environment variables + persisted SQLite /setup state."""
-    resolved_env: Mapping[str, str] = os.environ if env is None else env
-    discord_token = _parse_env_secret(resolved_env, "DISCORD_TOKEN", required=True)
-    if discord_token is None:  # pragma: no cover - required=True raises above
-        raise ConfigError("DISCORD_TOKEN: environment variable is missing or empty")
-
-    global_state = (
-        SetupGlobalState.from_json(store.get_setup_global())
-        if store is not None
-        else SetupGlobalState()
-    )
-
-    env_bw = _parse_env_bool(resolved_env, "WATCH_BOT_WATCH", True)
-    env_off = _parse_env_bool(resolved_env, "WATCH_OFFLINE", True)
+def zero_yaml_modules(env: Mapping[str, str], global_state: SetupGlobalState) -> ModulesConfig:
+    """Modules without a config file: what `/setup` saved, otherwise the `WATCH_*` variables."""
+    env_bw = _parse_env_bool(env, "WATCH_BOT_WATCH", True)
+    env_off = _parse_env_bool(env, "WATCH_OFFLINE", True)
     env_off_after = _parse_env_duration_seconds(
-        resolved_env, "WATCH_OFFLINE_AFTER", DEFAULT_OFFLINE_AFTER_SECONDS
+        env, "WATCH_OFFLINE_AFTER", DEFAULT_OFFLINE_AFTER_SECONDS
     )
-    env_ba = _parse_env_bool(resolved_env, "WATCH_BOT_ADDED", True)
-    env_cw = _parse_env_bool(resolved_env, "WATCH_CHANNEL_WATCH", True)
-    env_pw = _parse_env_bool(resolved_env, "WATCH_PEOPLE_WATCH", True)
-    env_aw = _parse_env_bool(resolved_env, "WATCH_ACCESS_WATCH", True)
+    env_ba = _parse_env_bool(env, "WATCH_BOT_ADDED", True)
+    env_cw = _parse_env_bool(env, "WATCH_CHANNEL_WATCH", True)
+    env_pw = _parse_env_bool(env, "WATCH_PEOPLE_WATCH", True)
+    env_aw = _parse_env_bool(env, "WATCH_ACCESS_WATCH", True)
 
-    modules = ModulesConfig(
+    return ModulesConfig(
         bot_watch=BotWatchModuleConfig(
             enabled=(
                 global_state.bot_watch_enabled
@@ -552,6 +538,26 @@ def load_zero_yaml_config(
             global_state.access_watch if global_state.access_watch is not None else env_aw
         ),
     )
+
+
+def load_zero_yaml_config(
+    *,
+    env: Mapping[str, str] | None = None,
+    store: Store | None = None,
+) -> AppConfig:
+    """Build an `AppConfig` purely from environment variables + persisted SQLite /setup state."""
+    resolved_env: Mapping[str, str] = os.environ if env is None else env
+    discord_token = _parse_env_secret(resolved_env, "DISCORD_TOKEN", required=True)
+    if discord_token is None:  # pragma: no cover - required=True raises above
+        raise ConfigError("DISCORD_TOKEN: environment variable is missing or empty")
+
+    global_state = (
+        SetupGlobalState.from_json(store.get_setup_global())
+        if store is not None
+        else SetupGlobalState()
+    )
+
+    modules = zero_yaml_modules(resolved_env, global_state)
 
     parsed_env_bots = _parse_env_watch_bots(resolved_env)
     env_bot_refs: tuple[str, ...] = () if parsed_env_bots is None else parsed_env_bots
@@ -1254,6 +1260,13 @@ class SetupController:
         token_missing = not self._env.get("TELEGRAM_BOT_TOKEN", "").strip(_STRIP_CHARS)
         if next_tg_chat is not None and token_missing:
             message += ". TELEGRAM_BOT_TOKEN is not set; Telegram stays inactive until it is set"
+        elif next_tg_chat is not None and not validate_telegram_token(
+            self._env["TELEGRAM_BOT_TOKEN"]
+        ):
+            message += (
+                ". TELEGRAM_BOT_TOKEN isn't a valid bot token; Telegram stays inactive until "
+                "it is corrected"
+            )
         return self.current_config(), f"{message}."
 
     def format_status_summary(
@@ -1262,7 +1275,9 @@ class SetupController:
         *,
         guild_name: str,
         watched_channel_count: int,
+        channel_gaps: Sequence[str] = (),
         catchup_failing: Sequence[tuple[str, dt.datetime]] = (),
+        audit_log_problem: str | None = None,
         active_modules: ModulesConfig | None = None,
     ) -> str:
         """Render a concise, secret-free status overview for `/setup status`."""
@@ -1275,15 +1290,19 @@ class SetupController:
             watched_channel_count=watched_channel_count,
             yaml_mode=False,
             telegram_token_present=tg_tok_set,
+            channel_gaps=channel_gaps,
             catchup_failing=catchup_failing,
+            audit_log_problem=audit_log_problem,
             active_modules=active_modules,
         )
 
 
-def _format_catchup_health(catchup_failing: Sequence[tuple[str, dt.datetime]]) -> str:
+def _format_catchup_health(
+    catchup_failing: Sequence[tuple[str, dt.datetime]], problem: str | None
+) -> str:
     """One status line: servers (IDs only) whose audit-log catch-up is failing, and since when."""
     if not catchup_failing:
-        return "Audit-log catch-up: ok"
+        return f"Audit-log catch-up: **{problem}**" if problem else "Audit-log catch-up: ok"
     shown = ", ".join(
         f"`{sid}` since {since.astimezone(dt.UTC):%Y-%m-%d %H:%M} UTC"
         for sid, since in catchup_failing[:5]
@@ -1308,7 +1327,9 @@ def format_config_status_summary(
     watched_channel_count: int,
     yaml_mode: bool = False,
     telegram_token_present: bool = False,
+    channel_gaps: Sequence[str] = (),
     catchup_failing: Sequence[tuple[str, dt.datetime]] = (),
+    audit_log_problem: str | None = None,
     active_modules: ModulesConfig | None = None,
 ) -> str:
     """Render a secret-free status overview from any `AppConfig` (Zero-YAML or YAML mode)."""
@@ -1328,7 +1349,7 @@ def format_config_status_summary(
     lines: list[str] = [
         f"**community-watcher setup — {safe_guild}** (`{server_id}`)",
         f"Mode: `{mode_label}`",
-        _format_catchup_health(catchup_failing),
+        _format_catchup_health(catchup_failing, audit_log_problem),
         "",
         "**Modules**",
         (
@@ -1343,10 +1364,13 @@ def format_config_status_summary(
         "",
         "**Watched bots in this server**",
     ]
+    bots_at = people_at = len(lines)
+    bot_lines: list[str] = []
+    people_lines: list[str] = []
     if srv is not None and srv.bots:
         for bot in srv.bots:
             key_tag = f" `{bot.preset_key}`" if bot.preset_key else ""
-            lines.append(
+            bot_lines.append(
                 f"- {escape_discord(_sanitize_label(bot.name))}{key_tag} (`{bot.user_id}`)"
             )
     else:
@@ -1354,9 +1378,9 @@ def format_config_status_summary(
 
     lines.append("")
     lines.append("**Watched people in this server** *(user IDs only)*")
+    people_at = len(lines)
     if srv is not None and srv.people:
-        for person_id in srv.people:
-            lines.append(f"- `{person_id}`")
+        people_lines = [f"- `{person_id}`" for person_id in srv.people]
     else:
         lines.append("- *(none — run `/setup people add:@member`)*")
 
@@ -1366,8 +1390,9 @@ def format_config_status_summary(
         ch = srv.channels
         lines.append(
             f"- Auto read-only/announcement: {'on' if ch.auto else 'off'} "
-            f"({watched_channel_count} active)"
+            f"({watched_channel_count} readable)"
         )
+        lines.extend(f"- {gap}" for gap in channel_gaps)
         lines.append(f"- Member role: {f'`{ch.member_role}`' if ch.member_role else 'none'}")
         lines.append(
             f"- Include overrides: {len(ch.include)} | Exclude overrides: {len(ch.exclude)}"
@@ -1382,9 +1407,11 @@ def format_config_status_summary(
             if isinstance(dest, SlackAlertConfig):
                 lines.append(f"- Slack (`{dest.webhook_env}` set, min={dest.min_severity.value})")
             elif isinstance(dest, TelegramAlertConfig):
+                usable = validate_telegram_token(dest.token.get_secret_value()) is not None
                 lines.append(
-                    f"- Telegram (`{dest.token_env}` set, chat=`{dest.chat_id}`, "
-                    f"min={dest.min_severity.value})"
+                    f"- Telegram (`{dest.token_env}` "
+                    f"{'set' if usable else '**not a valid bot token: this destination is off**'}, "
+                    f"chat=`{dest.chat_id}`, min={dest.min_severity.value})"
                 )
             elif isinstance(dest, DiscordWebhookAlertConfig):
                 lines.append(
@@ -1406,4 +1433,23 @@ def format_config_status_summary(
     lines.append(
         f"- Heartbeat (`HEARTBEAT_URL`): {'configured' if cfg.heartbeat_url else 'not set'}"
     )
-    return "\n".join(lines)[:1950]
+    # Discord allows 2,000 characters: shorten the long lists, never what comes after them.
+    while True:
+        text = "\n".join(
+            [
+                *lines[:bots_at],
+                *_shortened(bot_lines, srv.bots if srv is not None else ()),
+                *lines[bots_at:people_at],
+                *_shortened(people_lines, srv.people if srv is not None else ()),
+                *lines[people_at:],
+            ]
+        )
+        longest = max(bot_lines, people_lines, key=len)
+        if len(text) <= 1950 or not longest:
+            return text if len(text) <= 1950 else f"{text[:1935]}\n*(cut short)*"
+        longest.pop()
+
+
+def _shortened(shown: Sequence[str], every: Sequence[object]) -> list[str]:
+    missing = len(every) - len(shown)
+    return [*shown, f"- *…and {missing} more*"] if missing else list(shown)

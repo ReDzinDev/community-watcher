@@ -1225,6 +1225,31 @@ def test_removal_audit_search_picks_newest_entry_and_skips_repeat_rest_polls(
     asyncio.run(_run())
 
 
+def test_removal_alert_says_when_the_audit_log_could_not_be_read(tmp_path: Path) -> None:
+    async def _run() -> None:
+        backend = FakeDiscordBackend()
+        backend.guilds[SERVER_ID] = _make_guild(include_wick=False)
+        emitted: list[Alert] = []
+
+        async def _fail(*_: Any, **__: Any) -> Any:
+            raise TimeoutError("simulated audit log outage")
+
+        cast(Any, backend).fetch_audit_logs = _fail
+        with Store(tmp_path / "removal_unread.db") as store:
+            rt = WatcherRuntime(
+                config=_make_config(offline=False, channel_watch=False),
+                store=store,
+                backend=backend,
+                enqueue_alert=emitted.append,
+            )
+            await rt.run_poll()
+        text = " ".join(emitted[0].lines)
+        assert "the audit log couldn't be read" in text
+        assert "not found in the audit log" not in text
+
+    asyncio.run(_run())
+
+
 def test_discord_py_client_on_ready_isolates_callback_errors_and_guards_dm_before_login() -> None:
     async def _run() -> None:
         cfg = _make_config(offline=False, channel_watch=False)
@@ -3798,16 +3823,13 @@ def test_setup_status_filters_catchup_failing_to_current_guild(tmp_path: Path) -
             client.operator_ids = frozenset({OPERATOR_ID})
             since = dt.datetime(2026, 12, 13, 9, 30, tzinfo=dt.UTC)
 
-            def _zero_channels(_sid: str) -> int:
-                return 0
-
-            client.runtime = cast(
-                Any,
-                SimpleNamespace(
-                    watched_channel_count_for=_zero_channels,
-                    catchup_failing=lambda: ((srv2, since),),
-                ),
+            client.runtime = WatcherRuntime(
+                config=ctrl.current_config(),
+                store=store,
+                backend=FakeDiscordBackend(),
+                enqueue_alert=lambda _alert: None,
             )
+            cast(Any, client.runtime).catchup_failing = lambda: ((srv2, since),)
             try:
                 grp = cast(Any, client.tree.get_command("setup"))
                 resp = _Resp()

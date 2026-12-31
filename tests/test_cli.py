@@ -227,7 +227,15 @@ def test_permissions_turning_each_module_off_drops_only_what_it_needed(tmp_path:
     assert "Guild Presences" not in out
     assert "permissions=66688" in out
 
-    # 5. Invalid application ID rejected with EX_CONFIG.
+    # 5. Without a config file, the WATCH_* variables decide, as they do for `run`.
+    off = {"WATCH_CHANNEL_WATCH": "false", "WATCH_OFFLINE": "false"}
+    code, out, err = _run_cli(["permissions"], env=off)
+    assert code == 0, err
+    assert "using the WATCH_* variables" in out
+    assert "Guild Presences" not in out
+    assert "permissions=128" in out
+
+    # 6. Invalid application ID rejected with EX_CONFIG.
     code, _, err = _run_cli(
         ["permissions", "--config", str(EXAMPLE_CONFIG), "--application-id", "not-a-snowflake"]
     )

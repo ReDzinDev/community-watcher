@@ -683,6 +683,12 @@ def test_person_role_changes_grade_both_directions_unknown_and_no_bot_wording(
             assert f"Roles added: Deleted Role ({DELETED_ROLE})" in unknown_text
             assert "Changed role permissions: unknown" in unknown_text
             assert "Permissions unknown (bot left or lookup failed)" not in unknown_text
+
+            partly = await _send(
+                entry_suffix=6, added=(color,), removed=(AuditRoleChange(DELETED_ROLE, "Gone"),)
+            )
+            assert partly.severity is Severity.MEDIUM
+            assert "Changed role permissions: some of them unknown" in partly.lines
             assert rt.tracker.active_records() == ()
 
     asyncio.run(_run())

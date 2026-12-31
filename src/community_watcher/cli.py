@@ -45,7 +45,7 @@ from community_watcher.core.channels import (
     READ_MESSAGE_HISTORY_BIT,
     VIEW_AUDIT_LOG_BIT,
     VIEW_CHANNEL_BIT,
-    compute_watched_channels,
+    ChannelCounts,
 )
 from community_watcher.delivery.base import (
     HTTP_TIMEOUT_SECONDS,
@@ -93,8 +93,10 @@ from community_watcher.health import (
 from community_watcher.presets import SNOWFLAKE_RE
 from community_watcher.setup_state import (
     SetupController,
+    SetupGlobalState,
     load_zero_yaml_config,
     zero_yaml_env_secrets,
+    zero_yaml_modules,
 )
 from community_watcher.store import Store, StoreError
 from community_watcher.validation import has_control_or_space, is_valid_https_url
@@ -667,7 +669,11 @@ def _cmd_permissions(
             print(f"Configuration error: {exc}", file=stderr)
             return EX_CONFIG
     else:
-        modules = _DEFAULT_ALL_MODULES
+        try:
+            modules = zero_yaml_modules(env, SetupGlobalState())
+        except ConfigError as exc:
+            print(f"Configuration error: {exc}", file=stderr)
+            return EX_CONFIG
         used_default = True
 
     intents = required_intent_names(modules)
@@ -677,7 +683,9 @@ def _cmd_permissions(
 
     if used_default:
         print(
-            "Using default module settings (all modules enabled; pass --config to customize).",
+            "Using default module settings (all modules enabled; pass --config to customize)."
+            if modules == _DEFAULT_ALL_MODULES
+            else "No config file found: using the WATCH_* variables of this environment.",
             file=stdout,
         )
     print("Required Discord Gateway Intents:", file=stdout)
@@ -858,6 +866,11 @@ async def _cmd_check(
     channel_count = (
         sum(g.watched_channel_count for g in report.guilds if g.present) if needs_channels else 0
     )
+    if needs_channels:
+        print(
+            "Channels that the watcher can't view aren't in this check: Discord leaves them out.",
+            file=stdout,
+        )
     print(
         f"OK: {len(config.servers)} server(s), {bot_count} watched bot(s), "
         f"{channel_count} watched channel(s), {len(config.alerts)} alert destination(s).",
@@ -1362,30 +1375,16 @@ async def _cmd_run(
                     if config.modules.bot_watch.enabled
                     else 0
                 )
-                channel_count = 0
-                if config.modules.channel_watch:
+                channels = ChannelCounts()
+                if runtime is not None:
                     for srv in config.servers:
-                        snap = ready_client.get_guild(srv.id)
-                        if snap is not None and snap.available:
-                            everyone_perms = snap.role_permissions.get(snap.everyone_role_id, 0)
-                            member_role_perms = (
-                                snap.role_permissions.get(srv.channels.member_role)
-                                if srv.channels.member_role is not None
-                                else None
-                            )
-                            ch_res = compute_watched_channels(
-                                snap.channels,
-                                everyone_role_id=snap.everyone_role_id,
-                                everyone_permissions=everyone_perms,
-                                member_role_permissions=member_role_perms,
-                                config=srv.channels,
-                            )
-                            channel_count += len(ch_res.watched)
+                        channels += await runtime.channel_counts_at_startup(srv.id)
                 notice = build_startup_notice(
                     bot_count=bot_count,
-                    channel_count=channel_count,
+                    channel_count=channels.readable,
                     server_count=len(config.servers),
                     carried_over=carried_over,
+                    channel_gaps=channels.gaps(),
                 )
                 logger.info("startup_notice title=%s", notice.title)
                 active_delivery.enqueue(notice)

@@ -34,6 +34,8 @@ from scripts.live_test.judge import (
 )
 from scripts.live_test.watcher_process import Watcher, secret_parts
 
+from community_watcher.health import EX_CONFIG
+
 # How long an alert may take, from section 13 of the spec. Watcher looks every 2 minutes, and
 # MEDIUM and "resolved" alerts wait for a quiet look, at most 4 minutes.
 LIVE = 10.0
@@ -41,6 +43,8 @@ SWEEP = 150.0
 AFTER_A_LOOK = 390.0
 OFFLINE_AFTER = 600.0
 OFFLINE_LATEST = OFFLINE_AFTER + AFTER_A_LOOK + 120.0
+HIDDEN_AFTER = 300.0
+HIDDEN_LATEST = HIDDEN_AFTER + AFTER_A_LOOK + 120.0
 QUIET = 300.0  # two looks and some
 STARTUP = 90.0
 LATE_BY = 180.0  # how much longer to wait, to tell a late alert from a missing one
@@ -120,6 +124,8 @@ CHECKS: tuple[tuple[str, int, str, str], ...] = (
     ("role-gained", 14, "Role gains one such permission: MEDIUM, says which", ""),
     ("role-harmless", 14, "Role renamed, and the permission taken away: no alert", ""),
     ("role-while-down", 14, "Role gains one while Watcher was stopped: found after it starts", ""),
+    ("channel-hidden", 15, "Watched channel hidden from Watcher: one MEDIUM, says why", ""),
+    ("channel-back", 15, "Watcher can view it again: one RESOLVED", ""),
     ("kept-running", 0, "Watcher never stopped by itself", ""),
 )
 DOWN_CHECKS = ("post-while-down", "webhook-while-down", "role-while-down", "person-while-down")
@@ -195,6 +201,8 @@ class LiveTest:
         self._helper_watched = False
         self._restarted_at = 0.0
         self._channel = ""
+        self._to_hide = ""  # another read-only channel, where nobody posts
+        self._to_hide_made_at = 0.0
 
     # --- Reading and waiting ---
 
@@ -391,23 +399,29 @@ class LiveTest:
             self._decided["permissions"] = Result(Status.WRONG, f"It ended with code {code}.")
             raise _Stop("`community-watcher permissions` failed. See watcher.log.")
 
+        self._decided["permissions"] = (
+            Result(Status.PASSED)
+            if sorted(intents) == sorted(wanted) and "Permissions integer: 66688" in out
+            else Result(Status.WRONG, "It asks for something else.")
+        )
+
         await self._step(f"Add Watcher to the test server: <{link[1]}>")
         config = ""
 
         async def _joined() -> bool:
             nonlocal config
             code, config = await self._watcher.cli("discover")
+            if code == EX_CONFIG:  # waiting won't help, as it does while it is in no server
+                raise _Stop(
+                    "`community-watcher discover` failed. Discord probably rejected Watcher's "
+                    "token. See watcher.log."
+                )
             return code == 0
 
         if not await self._until(_joined, every=10):
             raise _Stop("Watcher wasn't added to the test server.")
         if [str(s["id"]) for s in yaml.safe_load(config)["servers"]] != [self._bot.test_server]:
             raise Refused("Watcher must be in the test server and in no other server.")
-        self._decided["permissions"] = (
-            Result(Status.PASSED)
-            if sorted(intents) == sorted(wanted) and "Permissions integer: 66688" in out
-            else Result(Status.WRONG, "It asks for something else.")
-        )
 
         path = self._dir / "discovered.yaml"
         path.write_text(config, encoding="utf-8")
@@ -415,6 +429,8 @@ class LiveTest:
         self._decided["discover-check"] = (
             Result(Status.PASSED) if code == 0 else Result(Status.WRONG, f"It ended with {code}.")
         )
+        if code:
+            raise _Stop("`community-watcher check` failed. See watcher.log.")
         start = await self._mark("Sending 5 samples with `test-alerts`.")
         self._expected["test-alerts"] = _samples(start, 60)
         await self._watcher.cli("test-alerts", "--config", str(path))
@@ -501,7 +517,7 @@ class LiveTest:
             who = f"**{await self._bot.name_of(self._person)}** (your second account?) and {who}"
         if not await self._ask(
             f"This test will use the server **{name}** ({members} members). It will kick {who}, "
-            "and create and delete roles and a channel. Is that right?"
+            "and create and delete roles and channels. Is that right?"
         ):
             raise Refused("You didn't confirm the test server.")
         self._confirmed = True
@@ -511,6 +527,7 @@ class LiveTest:
             await self._bot_added("bot-added", self._bot.user_id, step)
 
         await self._try(_check, "bot-added")
+        await self._try(self._make_channel_to_hide, "channel-hidden", "channel-back")
 
     async def _bot_added(self, key: str, bot_id: str, step: int) -> None:
         found = await self._audit_entry(AUDIT_BOT_ADD, bot_id, step, AUDIT_LOG_WAIT)
@@ -594,6 +611,9 @@ class LiveTest:
     # --- Checks while Watcher runs ---
 
     async def _live_checks(self) -> None:
+        if self._to_hide:
+            await self._pause(self._to_hide_made_at + FIRST_LOOK - self._clock.now())
+            await self._try(self._hide_channel, "channel-hidden", "channel-back")
         await self._try(self._make_channel, "post-bot", "post-webhook", "post-while-down")
         made_at = self._clock.now()
         await self._try(self._change_webhooks, "webhook-by-bot", "webhook-moved", "webhook-renamed")
@@ -608,7 +628,7 @@ class LiveTest:
         if self._channel:
             await self._pause(made_at + FIRST_LOOK - self._clock.now())
             await self._try(self._post, "post-bot", "post-webhook", "webhook-created")
-        await self._wait_for("bot-back", "person-back", "bot-offline")
+        await self._wait_for("bot-back", "person-back", "bot-offline", "channel-hidden")
 
     async def _go_offline(self) -> None:
         start = await self._mark(
@@ -626,6 +646,37 @@ class LiveTest:
 
     async def _make_channel(self) -> None:
         self._channel = await self._bot.create_channel("read-only", read_only=True)
+
+    async def _make_channel_to_hide(self) -> None:
+        self._to_hide = await self._bot.create_channel("to-hide", read_only=True)
+        self._to_hide_made_at = self._clock.now()
+
+    async def _hide_channel(self) -> None:
+        start = await self._mark(
+            "Hiding a read-only channel from Watcher. One alert should come after 5 to 14 minutes."
+        )
+        await self._bot.hide_channel(self._to_hide, self._set.watcher_id, hidden=True)
+        self._expected["channel-hidden"] = Expectation(
+            start,
+            HIDDEN_LATEST,
+            words=("can't be watched", f"({self._to_hide})"),
+            needs={"why": "hidden from the watcher"},
+            severity="MEDIUM",
+            not_before=HIDDEN_AFTER,
+        )
+
+    async def _show_channel(self) -> None:
+        start = await self._mark(
+            "Watcher may view the channel again. One RESOLVED should come after 5 to 14 minutes."
+        )
+        await self._bot.hide_channel(self._to_hide, self._set.watcher_id, hidden=False)
+        self._expected["channel-back"] = Expectation(
+            start,
+            HIDDEN_LATEST,
+            words=(f"({self._to_hide})", "readable again"),
+            severity="RESOLVED",
+            not_before=HIDDEN_AFTER,
+        )
 
     async def _new_webhook(self, channel: str) -> tuple[str, str]:
         hook, token = await self._bot.create_webhook(channel)
@@ -900,7 +951,9 @@ class LiveTest:
             await self._try(self._go_online, "bot-online")
         elif self._helper_watched:
             self._skip("It was never reported offline.", "bot-online")
-        await self._wait_for("person-left", "bot-online")
+        if "channel-hidden" in self._expected:
+            await self._try(self._show_channel, "channel-back")
+        await self._wait_for("person-left", "bot-online", "channel-back")
         await self._mark("Waiting a moment for alerts that shouldn't come.")
         await self._pause(DUPLICATE_WINDOW + 10)
 

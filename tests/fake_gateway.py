@@ -98,7 +98,9 @@ class FakeDiscordBackend:
     def channel_name(self, server_id: str, channel_id: str) -> str | None:
         g = self.guilds.get(server_id)
         channels = () if g is None else g.channels
-        return next((ch.name for ch in channels if ch.channel_id == channel_id), None)
+        return next(
+            (ch.name for ch in channels if ch.channel_id == channel_id and not ch.hidden), None
+        )
 
     async def fetch_self_member(self, server_id: str) -> SelfMemberSnapshot:
         self.self_member_calls.append(server_id)

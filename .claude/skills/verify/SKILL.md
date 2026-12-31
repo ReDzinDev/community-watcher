@@ -96,3 +96,6 @@ Record the observed timings and the date in `docs/feature-map.md`:
     - Create a role with Administrator, and give an existing role Kick Members, then more. Confirm one alert each, naming who did it, the role and the permissions gained.
     - Change a role's name and colour, and take a permission away. Confirm no alert.
     - Give a role a permission while the watcher is stopped, start it again, and confirm one alert marked "Found on catch-up".
+15. **Channel hidden from the watcher:**
+    - Take View Channel away from the watcher in a read-only channel it watches. Confirm one MEDIUM alert after 5 to 14 minutes that says the channel is hidden, and none after a restart.
+    - Give it back. Confirm one `[RESOLVED]` notice after 5 to 14 minutes.

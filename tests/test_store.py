@@ -377,3 +377,11 @@ def test_purge_removed_servers_deletes_orphaned_first_start_meta_rows(tmp_path: 
         assert store.purge_removed_servers(set()) == 1
         assert store.get_meta("audit_first_start:111") is None
         assert store.get_meta("setup:global") == "{}"
+
+
+def test_deleted_rows_are_overwritten(tmp_path: Path) -> None:
+    path = tmp_path / "erased.db"
+    with Store(path) as store:
+        store.set_audit_cursor("222", "FAKE_ERASED_VALUE", dt.datetime(2026, 12, 7, tzinfo=UTC))
+        store.purge_removed_servers(set())
+    assert b"FAKE_ERASED_VALUE" not in path.read_bytes()

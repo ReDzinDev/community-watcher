@@ -34,6 +34,7 @@ from community_watcher.core.channels import (
 from community_watcher.gateway import (
     AuditEntry,
     AuditRoleChange,
+    DiscordAuthError,
     DiscoveredBot,
     DiscoveredGuild,
     DiscoveryReport,
@@ -122,6 +123,7 @@ class World:
     helper_low_rank: bool = False
     other_servers: tuple[str, ...] = ()
     watcher_dies_at: float | None = None
+    watcher_token_rejected: bool = False
     helper_starts_in: tuple[str, ...] = (ALERT_SERVER,)
     audit_log_behind: float = 0.0
     helper_has_role_after: float = 0.0
@@ -179,6 +181,8 @@ class World:
                 ),
                 last_message_id=c.get("last"),
             )
+            if WATCHER not in {o["id"] for o in c["permission_overwrites"]}
+            else ChannelSnapshot(cid, TEST_SERVER, "", ChannelKind.TEXT, hidden=True)
             for cid, c in self.channels.items()
         ]  # fmt: skip
 
@@ -325,6 +329,8 @@ class World:
             ("DELETE", rf"{test}/roles/([0-9]+)", self._delete_role),
             ("POST", f"{test}/channels", self._create_channel),
             ("DELETE", r"/channels/([0-9]+)", self._delete_channel),
+            ("PUT", r"/channels/([0-9]+)/permissions/([0-9]+)", self._set_overwrite),
+            ("DELETE", r"/channels/([0-9]+)/permissions/([0-9]+)", self._set_overwrite),
             ("POST", alerts, self._say),
             ("GET", alerts, self._read),
             ("PUT", rf"{reaction}/@me", _always(None)),
@@ -436,6 +442,15 @@ class World:
 
     def _delete_channel(self, channel_id: str, **_: Any) -> None:
         del self.channels[channel_id]
+
+    def _set_overwrite(
+        self, channel_id: str, target: str, body: dict[str, Any] | None, **_: Any
+    ) -> None:
+        self._need(MANAGE_ROLES)
+        channel = self.channels[channel_id]
+        others = [o for o in channel["permission_overwrites"] if o["id"] != target]
+        channel["permission_overwrites"] = [*others, {"id": target, **body}] if body else others
+        self.sync()
 
     def _create_webhook(self, channel: str, **_: Any) -> dict[str, Any]:
         self._need(1 << 29)
@@ -583,6 +598,8 @@ class SimWatcher:
             return 0, ""
 
         async def _discover(_token: str) -> DiscoveryReport:
+            if self._world.watcher_token_rejected:
+                raise DiscordAuthError("rejected")
             guild = DiscoveredGuild(
                 guild_id=TEST_SERVER, name="My Test Server", owner_id=OWNER,
                 preset_bots=(), other_bots=(DiscoveredBot(HELPER, "Helper", None),),

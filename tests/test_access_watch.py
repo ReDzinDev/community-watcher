@@ -745,3 +745,18 @@ def test_the_module_needs_moderation_events_and_can_be_switched(tmp_path: Path) 
         assert not ctrl.current_config().modules.access_watch  # another change keeps it off
         status = ctrl.format_status_summary(SERVER, guild_name="S", watched_channel_count=0)
         assert "- `access_watch`: off" in status
+
+
+def test_the_watchers_own_role_is_reported_too(tmp_path: Path) -> None:
+    """bot_added says nothing about the watcher itself, so nothing else would."""
+
+    async def _story(world: _World) -> None:
+        world.guild.bot_by_role[ROLE] = WATCHER
+        world.guild.role_permissions[ROLE] = ADMINISTRATOR_BIT
+        world.guild.members[WATCHER] = replace(
+            _member(WATCHER, "Watcher", is_bot=True), joined_at=world.now
+        )
+        await world.live("role_create", permissions_after=ADMINISTRATOR_BIT)
+
+    titles = [alert.title for alert in _run(tmp_path, _story).alerts]
+    assert titles == ["New role with dangerous permissions in My Server"]

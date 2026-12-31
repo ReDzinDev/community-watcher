@@ -27,6 +27,7 @@ from community_watcher.config import (
     Severity,
     SlackAlertConfig,
 )
+from community_watcher.core.channels import ChannelCounts
 from community_watcher.core.incidents import (
     IncidentKey,
     IncidentKind,
@@ -635,3 +636,14 @@ def test_saved_telegram_chat_without_token_warns_and_mentions_in_setup_reply(
             w.code == "telegram_half_configured" and "TELEGRAM_BOT_TOKEN" in w.message
             for w in warnings
         )
+
+
+def test_startup_notice_lists_channels_that_are_not_watched() -> None:
+    gaps = ChannelCounts(readable=5, unreadable=2, hidden_unknown=4).gaps()
+    notice = build_startup_notice(
+        bot_count=0, channel_count=5, server_count=1, carried_over=("Carried",), channel_gaps=gaps
+    )
+    assert notice.lines[0] == "Channels that should be watched but can't be read: 2."
+    assert notice.lines[1].startswith("Channels hidden from the watcher: 4.")
+    assert notice.lines[-1] == "Carried"
+    assert ChannelCounts(readable=5).gaps() == ()
