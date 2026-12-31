@@ -15,6 +15,7 @@ from community_watcher.gateway import (
     MemberLookupOutcome,
     MemberLookupStatus,
     PresenceState,
+    RoleSnapshot,
     SelfMemberSnapshot,
     utc_to_snowflake,
 )
@@ -76,6 +77,12 @@ class FakeDiscordBackend:
 
     def is_connected(self) -> bool:
         return self.connected
+
+    def role(self, server_id: str, role_id: str) -> RoleSnapshot | None:
+        g = self.guilds.get(server_id)
+        if g is None or role_id not in g.role_permissions:
+            return None
+        return RoleSnapshot(g.role_permissions[role_id], g.bot_by_role.get(role_id))
 
     def get_guild(self, server_id: str) -> GuildSnapshot | None:
         g = self.guilds.get(server_id)

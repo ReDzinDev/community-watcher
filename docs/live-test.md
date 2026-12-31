@@ -2,7 +2,7 @@
 
 The live test shows that Watcher works on the real Discord. Run it before a release. It takes about 45 minutes, plus about 15 minutes to prepare the first time. Your own part is about 10 minutes of clicking and typing in 16 short steps. The rest is waiting.
 
-A small program does the work: it starts Watcher, and a second bot (the helper) changes roles, creates webhooks, kicks, posts and goes offline. The program looks for Watcher's alert after each action and measures how long it took.
+A small program does the work: it starts Watcher, and a second bot (the helper) changes roles, gives Watcher a powerful one for a moment, creates webhooks, kicks, posts and goes offline. The program looks for Watcher's alert after each action and measures how long it took.
 
 ## Before you start
 

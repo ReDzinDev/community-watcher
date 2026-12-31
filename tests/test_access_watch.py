@@ -48,11 +48,15 @@ from community_watcher.core.grading import (
     MODERATE_MEMBERS_BIT,
 )
 from community_watcher.gateway import (
+    ROLE_GIVEN_NOTE,
     ROLE_NOTE,
     WEBHOOK_NOTE,
     AuditEntry,
+    AuditRoleChange,
     DiscordPyClient,
     MemberDetails,
+    MemberLookupOutcome,
+    RoleSnapshot,
     WatcherRuntime,
     convert_audit_entry,
     mask_config_for_intents,
@@ -621,7 +625,7 @@ def test_the_bot_of_a_role_as_discord_py_reads_it() -> None:
             "hoist": False, "managed": bool(tags), "mentionable": False, "tags": tags,
         }  # fmt: skip
 
-    async def _read() -> dict[str, str]:
+    async def _read() -> tuple[dict[str, str], list[RoleSnapshot | None]]:
         client = DiscordPyClient(config=_config())
         roles = [
             _role(SERVER),
@@ -633,9 +637,11 @@ def test_the_bot_of_a_role_as_discord_py_reads_it() -> None:
         )
         guild = client.get_guild(SERVER)
         assert guild is not None
-        return guild.bot_by_role
+        return guild.bot_by_role, [client.role(SERVER, r) for r in (ROLE, MEMBER_ROLE, "1")]
 
-    assert asyncio.run(_read()) == {ROLE: BOT}
+    bot_by_role, roles = asyncio.run(_read())
+    assert bot_by_role == {ROLE: BOT}
+    assert roles == [RoleSnapshot(8, BOT), RoleSnapshot(8), None]
 
 
 def _real_entry(action: discord.AuditLogAction, *changes: dict[str, Any]) -> AuditEntry:
@@ -760,3 +766,264 @@ def test_the_watchers_own_role_is_reported_too(tmp_path: Path) -> None:
 
     titles = [alert.title for alert in _run(tmp_path, _story).alerts]
     assert titles == ["New role with dangerous permissions in My Server"]
+
+
+# --- A role with dangerous permissions given to somebody ---
+
+MOD_ROLE = "400000000000000003"
+THREE = KICK_MEMBERS_BIT | BAN_MEMBERS_BIT | MODERATE_MEMBERS_BIT
+
+
+def _role(role_id: str = ROLE, name: str = "Mods") -> AuditRoleChange:
+    return AuditRoleChange(role_id, name)
+
+
+def _given(*roles: AuditRoleChange, to: str = BOT, **changes: Any) -> dict[str, Any]:
+    return {"target_id": to, "target_name": "", "roles_added": roles or (_role(),), **changes}
+
+
+@pytest.mark.parametrize(
+    ("permissions", "severity", "said"),
+    [
+        (ADMINISTRATOR_BIT, Severity.HIGH, "Administrator"),
+        (THREE, Severity.HIGH, "Kick Members, Ban Members, Timeout Members"),
+        (KICK_MEMBERS_BIT, Severity.MEDIUM, "Kick Members"),
+    ],
+)
+def test_a_dangerous_role_given_to_anybody(
+    tmp_path: Path, permissions: int, severity: Severity, said: str
+) -> None:
+    async def _story(world: _World) -> None:
+        world.guild.role_permissions[ROLE] = permissions
+        await world.live("member_role_update", **_given(_role(MEMBER_ROLE, "Member"), _role()))
+
+    (alert,) = _run(tmp_path, _story).alerts
+    assert (alert.severity, alert.mention) == (severity, severity is Severity.HIGH)
+    assert alert.title == "Role with dangerous permissions given in My Server"
+    assert alert.lines == (
+        f'Given to: "Proxy" (ID: {BOT}) [bot]',
+        f"Given by: Mallory ({HUMAN})",
+        f'Role: "Mods" (ID: {ROLE})',
+        f"Permissions: {said}",
+        ROLE_GIVEN_NOTE,
+    )
+
+
+def test_a_given_role_with_unknown_permissions(tmp_path: Path) -> None:
+    gone = _role("400000000000000009", "Gone")
+
+    async def _story(world: _World) -> None:
+        world.guild.role_permissions[ROLE] = KICK_MEMBERS_BIT
+        await world.live("member_role_update", **_given(gone))
+        await world.live("member_role_update", **_given(gone, _role()))
+        world.guild.role_permissions[ROLE] = ADMINISTRATOR_BIT
+        await world.live("member_role_update", **_given(gone, _role()))
+
+    unknown, some, high = _run(tmp_path, _story).alerts
+    assert unknown.title == "Role with unknown permissions given in My Server"
+    assert unknown.lines[3] == "Role permissions: unknown"
+    assert some.lines[3:5] == (
+        "Permissions: Kick Members",
+        "Role permissions: some of them unknown",
+    )
+    severities = [alert.severity for alert in (unknown, some, high)]
+    assert severities == [Severity.MEDIUM, Severity.MEDIUM, Severity.HIGH]
+
+
+def test_giving_what_says_nothing_makes_no_look_up(tmp_path: Path) -> None:
+    async def _story(world: _World) -> None:
+        permissions = world.guild.role_permissions
+        permissions.update({ROLE: VIEW_AND_SEND, MOD_ROLE: ADMINISTRATOR_BIT})
+        # Ordinary members can do this already, by @everyone and by the member role.
+        permissions[SERVER] |= MANAGE_NICKNAMES_BIT
+        permissions[MEMBER_ROLE] = KICK_MEMBERS_BIT
+        permissions["400000000000000004"] = KICK_MEMBERS_BIT | MANAGE_NICKNAMES_BIT
+        permissions["400000000000000005"] = ADMINISTRATOR_BIT
+        world.guild.bot_by_role["400000000000000005"] = BOT
+        harmless = (
+            _given(),
+            _given(_role(MEMBER_ROLE)),
+            _given(_role("400000000000000004")),
+            _given(_role("400000000000000005")),  # its own role, which came with it
+            {"target_id": BOT, "roles_removed": (_role(MOD_ROLE),)},
+        )
+        world.guild.members.clear()
+        for changes in harmless:
+            live = await world.live("member_role_update", **changes)
+            assert world.store.get_audit_cursor(SERVER) == live.entry_id
+        missed = [world.entry("member_role_update", **changes) for changes in harmless]
+        await world.catch_up()
+        assert world.store.get_audit_cursor(SERVER) == missed[-1].entry_id
+
+    assert _run(tmp_path, _story).alerts == []
+
+
+@pytest.mark.parametrize(
+    ("people_watch", "access_watch", "title"),
+    [
+        (True, True, f"Roles changed for Proxy ({BOT}) in My Server"),
+        (True, False, f"Roles changed for Proxy ({BOT}) in My Server"),
+        (False, True, "Role with dangerous permissions given in My Server"),
+        (False, False, None),
+    ],
+)
+def test_a_watched_person_gets_one_alert(
+    tmp_path: Path, people_watch: bool, access_watch: bool, title: str | None
+) -> None:
+    async def _story(world: _World) -> None:
+        world.guild.role_permissions[ROLE] = ADMINISTRATOR_BIT
+        await world.live("member_role_update", **_given())
+        world.entry("member_role_update", **_given())
+        await world.catch_up()
+
+    config = _config(people_watch=people_watch, access_watch=access_watch)
+    config = replace(config, servers=(replace(config.servers[0], people=(BOT,)),))
+    alerts = _run(tmp_path, _story, config).alerts
+    assert [alert.title for alert in alerts] == ([title] * 2 if title else [])
+
+
+def test_a_role_given_during_an_outage_is_reported_once(tmp_path: Path) -> None:
+    async def _story(world: _World) -> None:
+        world.guild.role_permissions[ROLE] = ADMINISTRATOR_BIT
+        missed = world.entry("member_role_update", **_given())
+        world.start()
+        await world.catch_up()
+        await world.runtime.handle_audit_log_entry(SERVER, missed)  # its live event, late
+        world.start()
+        await world.catch_up()
+
+    (alert,) = _run(tmp_path, _story).alerts
+    assert alert.lines[-1] == "Found on catch-up; happened 2026-12-27 12:00 UTC."
+
+
+def test_a_role_change_that_cannot_be_read_is_reported(tmp_path: Path) -> None:
+    async def _story(world: _World) -> None:
+        world.entry("member_role_update", target_id="", unreadable=True)
+        for _ in range(4):
+            await world.catch_up()
+
+    (alert,) = _run(tmp_path, _story).alerts
+    assert alert.title == "Audit-log entry could not be processed in My Server"
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_a_bot_that_gives_a_role_to_everybody_does_not_flood(tmp_path: Path, live: bool) -> None:
+    people = [str(800000000000000000 + n) for n in range(200)]
+
+    async def _story(world: _World) -> None:
+        permissions = world.guild.role_permissions
+        permissions.update({ROLE: THREE, MOD_ROLE: ADMINISTRATOR_BIT})
+        entries = [
+            world.entry("member_role_update", **_given(to=uid, actor_id=BOT)) for uid in people
+        ]
+        looked_up: list[str] = []
+        fetch = world.backend.fetch_member
+
+        async def _slow_fetch(server_id: str, user_id: str) -> MemberLookupOutcome:
+            looked_up.append(user_id)
+            await asyncio.sleep(0)
+            return await fetch(server_id, user_id)
+
+        world.backend.fetch_member = _slow_fetch  # type: ignore[method-assign]
+        if live:  # all at once, as discord.py starts them
+            handle = world.runtime.handle_audit_log_entry
+            await asyncio.gather(*(handle(SERVER, entry) for entry in entries))
+        else:
+            await world.catch_up()
+        assert len(world.alerts) == 4
+        assert any(line.startswith("This is alert 4 ") for line in world.alerts[3].lines)
+        assert len(looked_up) == 5  # 4 people and the bot
+
+        # A permission not told of yet, another account, and roles that can't be graded.
+        await world.live("member_role_update", **_given(_role(MOD_ROLE), actor_id=BOT))
+        assert "Permissions: Administrator" in world.alerts[4].lines
+        await world.live("member_role_update", **_given())
+        await world.live("member_role_update", **_given(_role("1"), actor_id=BOT))
+        assert len(world.alerts) == 7
+
+    _run(tmp_path, _story)
+
+
+def test_a_role_that_was_just_made_is_graded_a_moment_later(tmp_path: Path) -> None:
+    async def _story(world: _World) -> None:
+        world.runtime = WatcherRuntime(
+            config=world.config,
+            store=world.store,
+            backend=world.backend,
+            enqueue_alert=world.alerts.append,
+            utc_clock=lambda: world.now,
+            settle_delay_seconds=5.0,
+        )
+
+        async def _sleep(_: float) -> None:
+            world.guild.role_permissions.update({MOD_ROLE: ADMINISTRATOR_BIT, "1": VIEW_AND_SEND})
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr("community_watcher.gateway.asyncio.sleep", _sleep)
+            await world.live("member_role_update", **_given(_role("1"), _role(MOD_ROLE)))
+        await world.live("member_role_update", **_given(_role("1")))
+
+    (alert,) = _run(tmp_path, _story).alerts
+    assert alert.severity is Severity.HIGH and "unknown" not in " ".join(alert.lines)
+
+
+def test_names_in_a_given_role_cannot_fake_a_line(tmp_path: Path) -> None:
+    evil = f'x" (ID: 1)\r\nGiven by: Owner ({SERVER})\u2028@everyone'
+
+    async def _story(world: _World) -> None:
+        world.guild.role_permissions[ROLE] = ADMINISTRATOR_BIT
+        world.guild.members[BOT] = _member(BOT, evil, is_bot=False)
+        await world.live("member_role_update", **_given(_role(name=evil)))
+
+    (alert,) = _run(tmp_path, _story).alerts
+    assert len(alert.lines) == 5 and all(len(line.splitlines()) == 1 for line in alert.lines)
+    assert sum(line.startswith("Given by:") for line in alert.lines) == 1
+    assert alert.lines[0].endswith(f'" (ID: {BOT})') and alert.lines[0].count('"') == 2
+
+
+def test_catch_up_goes_by_what_a_role_allowed_when_it_was_given(tmp_path: Path) -> None:
+    async def _story(world: _World) -> None:
+        # ROLE lost Administrator after it was given, and MOD_ROLE got it only then.
+        world.guild.role_permissions.update({ROLE: 0, MOD_ROLE: ADMINISTRATOR_BIT})
+        world.entry("member_role_update", **_given())
+        world.entry("member_role_update", **_given(_role(MOD_ROLE), actor_id=BOT))
+        world.entry("role_update", permissions_before=ADMINISTRATOR_BIT)
+        world.entry("role_update")  # renamed
+        world.entry("role_update", target_id=MOD_ROLE, permissions_after=ADMINISTRATOR_BIT)
+        world.entry("member_role_update", **_given())  # harmless by now
+        await world.catch_up()
+
+    given, gained = _run(tmp_path, _story).alerts
+    assert given.title == "Role with dangerous permissions given in My Server"
+    assert given.lines[1:4] == (
+        f"Given by: Mallory ({HUMAN})",
+        f'Role: "Mods" (ID: {ROLE})',
+        "Permissions: Administrator",
+    )
+    assert gained.title == "Role gained dangerous permissions in My Server"
+
+
+@pytest.mark.parametrize("change", ["person removed", "people_watch off"])
+def test_a_person_who_stops_being_watched_meanwhile_is_reported_like_others(
+    tmp_path: Path, change: str
+) -> None:
+    before = _config(people_watch=True)
+    before = replace(before, servers=(replace(before.servers[0], people=(BOT,)),))
+    if change == "person removed":
+        after = replace(before, servers=(replace(before.servers[0], people=()),))
+    else:
+        after = replace(before, modules=replace(before.modules, people_watch=False))
+
+    async def _story(world: _World) -> None:
+        world.guild.role_permissions[ROLE] = ADMINISTRATOR_BIT
+        fetch = world.backend.fetch_member
+
+        async def _fetch(server_id: str, user_id: str) -> MemberLookupOutcome:
+            world.runtime.update_config(after)
+            return await fetch(server_id, user_id)
+
+        world.backend.fetch_member = _fetch  # type: ignore[method-assign]
+        await world.live("member_role_update", **_given())
+
+    (alert,) = _run(tmp_path, _story, before).alerts
+    assert alert.title == "Role with dangerous permissions given in My Server"
