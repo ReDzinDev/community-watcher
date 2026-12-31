@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 from aiohttp import web
 from discord.http import Route
-from scripts.live_test.__main__ import main, prepare, saver
+from scripts.live_test.__main__ import _version, main, prepare, saver  # pyright: ignore[reportPrivateUsage]
 from scripts.live_test.helper_bot import (
     YES,
     ContentHidden,
@@ -136,7 +136,7 @@ def test_it_waits_for_its_role_in_the_alert_server(tmp_path: Path) -> None:
 def test_every_live_check_of_the_verify_skill_is_in_the_kit() -> None:
     section = SKILL.read_text(encoding="utf-8").partition("## 2. Live test-server checks")[2]
     listed = {int(n) for n in re.findall(r"^([0-9]+)\. \*\*", section, re.MULTILINE)}
-    assert listed == set(range(1, 15))
+    assert listed == set(range(1, 16))
     assert listed == {number for _, number, _, _ in CHECKS} - {0}
 
 
@@ -147,13 +147,18 @@ PLANTED = {
     "Helper is offline in": {"bot-offline"},
     "was removed by a prune": {"person-left"},
     "Helper is back online in": {"bot-online"},
+    "can't be watched": {"channel-hidden"},
+    "readable again": {"channel-back"},
     "Webhook created in": {"webhook-by-bot", "webhook-created", "webhook-while-down"},
     "Webhook moved to": {"webhook-moved"},
     '"cw\\-live\\-powerful"': {"role-created"},
     '"cw\\-live\\-growing"': {"role-gained"},
     '"cw\\-live\\-renamed"': {"role-while-down"},
 }
-SLOW = ("Helper is offline in", "was removed by a prune", "Helper is back online in")
+SLOW = (
+    *("Helper is offline in", "was removed by a prune", "Helper is back online in"),
+    *("can't be watched", "readable again"),
+)
 
 
 @pytest.mark.parametrize(
@@ -242,6 +247,8 @@ def test_the_run_ends_if_the_alerts_cannot_be_read_any_more(tmp_path: Path) -> N
     assert _with(report, Status.COULD_NOT_LOOK) == {
         "bot-offline",
         "bot-online",
+        "channel-back",
+        "channel-hidden",
         "person-left",
         "person-while-down",
         "post-while-down",
@@ -266,6 +273,13 @@ def test_watcher_that_stops_by_itself_ends_the_run(tmp_path: Path) -> None:
     assert report.results["kept-running"].status is Status.WRONG
     assert "stopped by itself" in report.stopped_because
     assert report.results["person-left"].status is Status.NOT_RUN
+
+
+def test_a_rejected_watcher_token_ends_the_run_at_once(tmp_path: Path) -> None:
+    report, world = _run(tmp_path, watcher_token_rejected=True)
+    assert "rejected Watcher's token" in report.stopped_because
+    assert report.results["permissions"].status is Status.PASSED
+    assert world.time.now < 60
 
 
 # --- Where it refuses to run ---
@@ -590,6 +604,12 @@ def test_bad_input_starts_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[
     assert main([*args, str(tmp_path / "nothing")]) == 2
     err = capsys.readouterr().err
     assert "two different applications" in err and "FAKE" not in err
+    assert "given with --alert-webhook-file (FileNotFoundError)" in err
+
+
+def test_the_version_is_unknown_without_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PATH", "")
+    assert _version() == "unknown commit"
 
 
 def test_only_passes_and_what_no_bot_can_test_count_as_fine() -> None:

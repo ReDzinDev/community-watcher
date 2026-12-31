@@ -309,6 +309,14 @@ class HelperBot:
         )
         return str(channel["id"])
 
+    async def hide_channel(self, channel_id: str, user_id: str, *, hidden: bool) -> None:
+        """Take one member's View Channel away in one channel, or give it back."""
+        path = f"/channels/{channel_id}/permissions/{user_id}"
+        if hidden:
+            await self._api.call("PUT", path, json={"type": 1, "allow": "0", "deny": str(VIEW)})
+        else:
+            await self._api.call("DELETE", path)
+
     async def post(self, channel_id: str, text: str) -> int:
         message = await self._api.call(
             "POST", f"/channels/{channel_id}/messages", json={"content": text}

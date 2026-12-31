@@ -50,15 +50,20 @@ def _parse(argv: Sequence[str] | None) -> argparse.Namespace:
     return args
 
 
-def _read_secret(path: Path | None) -> str:
+def _read_secret(args: argparse.Namespace, name: str) -> str:
+    path: Path | None = getattr(args, f"{name}_file")
+    option = f"--{name.replace('_', '-')}-file"
     if path is None:
         return ""
-    raw = path.read_bytes()
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise Refused(f"Can't read the file given with {option} ({type(exc).__name__}).") from None
     utf_16 = raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))  # `>` in PowerShell 5
     try:
         return raw.decode("utf-16" if utf_16 else "utf-8-sig").strip()
     except UnicodeDecodeError:
-        raise Refused("One of the files isn't plain text.") from None
+        raise Refused(f"The file given with {option} isn't plain text.") from None
 
 
 async def prepare(bot: HelperBot, sleep: Callable[[float], Awaitable[None]] = asyncio.sleep) -> str:
@@ -81,13 +86,13 @@ async def prepare(bot: HelperBot, sleep: Callable[[float], Awaitable[None]] = as
 
 
 async def _run(args: argparse.Namespace) -> int:
-    helper_token = _read_secret(args.helper_token_file)
+    helper_token = _read_secret(args, "helper_token")
     settings = {
-        "DISCORD_TOKEN": _read_secret(args.watcher_token_file),
-        "DISCORD_ALERT_WEBHOOK": _read_secret(args.alert_webhook_file),
-        "HEARTBEAT_URL": _read_secret(args.heartbeat_file),
-        "SLACK_WEBHOOK_URL": _read_secret(args.slack_webhook_file),
-        "TELEGRAM_BOT_TOKEN": _read_secret(args.telegram_token_file),
+        "DISCORD_TOKEN": _read_secret(args, "watcher_token"),
+        "DISCORD_ALERT_WEBHOOK": _read_secret(args, "alert_webhook"),
+        "HEARTBEAT_URL": _read_secret(args, "heartbeat"),
+        "SLACK_WEBHOOK_URL": _read_secret(args, "slack_webhook"),
+        "TELEGRAM_BOT_TOKEN": _read_secret(args, "telegram_token"),
     }
     secrets = [helper_token, *settings.values()]
     settings["TELEGRAM_CHAT_ID"] = args.telegram_chat or ""
@@ -137,12 +142,15 @@ def _version() -> str:
     """The commit under test, so that the result says what it is about."""
 
     def _git(*args: str) -> str:
-        done = subprocess.run(  # noqa: S603
-            ["git", "-C", str(ROOT), *args],  # noqa: S607
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        try:
+            done = subprocess.run(  # noqa: S603
+                ["git", "-C", str(ROOT), *args],  # noqa: S607
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError:  # no Git here: a downloaded copy
+            return ""
         return done.stdout.strip()
 
     changed = " with uncommitted changes" if _git("status", "--porcelain", "--", "src") else ""
@@ -203,7 +211,8 @@ def _kind(title: str) -> str:
     for words in (
         "Bot added to", "Unusual sender", "Roles changed", "removed from", "is back online",
         "is back in", "is offline in", "on and off", "kicked from", "banned from", "left",
-        "is gone", "can't be watched", "readable again", "Can't check", "check recovered",
+        "is gone", "can't be watched", "readable again", "no longer watched",
+        "Can't check", "check recovered",
         "View Audit Log", "Audit-log", "Fatal error", "Saved settings", "delivery",
         "Webhook created", "Webhook moved", "dangerous permissions",
     ):  # fmt: skip
