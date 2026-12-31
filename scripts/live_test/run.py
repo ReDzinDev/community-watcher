@@ -121,7 +121,12 @@ CHECKS: tuple[tuple[str, int, str, str], ...] = (
     ("webhook-renamed", 13, "Webhook renamed: no alert", ""),
     ("webhook-while-down", 13, "Webhook made while Watcher was stopped: found after it starts", ""),
     ("role-created", 14, "New role with dangerous permissions: HIGH, says who did it", ""),
-    ("role-given", 14, "Someone who isn't watched gets that role: HIGH, says who gave it", ""),
+    (
+        "role-given",
+        14,
+        "Someone who isn't a watched person gets that role: HIGH, says who gave it",
+        "",
+    ),
     ("role-gained", 14, "Role gains one such permission: MEDIUM, says which", ""),
     ("role-harmless", 14, "Role renamed, and the permission taken away: no alert", ""),
     ("role-while-down", 14, "Role gains one while Watcher was stopped: found after it starts", ""),
@@ -747,12 +752,12 @@ class LiveTest:
             severity="HIGH",
             mention=True,
         )
-        start = await self._mark("Giving that role to someone who isn't watched, the helper.")
-        await self._bot.set_role(self._bot.user_id, self._powerful, on=True)
+        start = await self._mark("Giving that role to somebody who isn't a watched person.")
+        await self._bot.set_role(self._set.watcher_id, self._powerful, on=True)
         self._expected["role-given"] = Expectation(
             start,
             LIVE,
-            words=("Role with dangerous permissions given in", f"(ID: {self._bot.user_id})"),
+            words=("Role with dangerous permissions given in", f"(ID: {self._set.watcher_id})"),
             needs={
                 "who did it": f"({self._bot.user_id})",
                 "the role": f"(ID: {self._powerful})",
@@ -765,6 +770,7 @@ class LiveTest:
         await self._bot.edit_role(self._growing, permissions=str(KICK))
         self._expected["role-gained"] = self._role_gained(start, self._growing, LIVE)
         await self._wait_for("role-created", "role-given", "role-gained")
+        await self._bot.set_role(self._set.watcher_id, self._powerful, on=False)
         start = await self._mark("Taking it away and renaming the role. No alert should come.")
         await self._bot.edit_role(self._growing, permissions="0")
         await self._bot.edit_role(self._growing, name="cw-live-renamed")

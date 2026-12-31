@@ -55,6 +55,8 @@ from community_watcher.gateway import (
     AuditRoleChange,
     DiscordPyClient,
     MemberDetails,
+    MemberLookupOutcome,
+    RoleSnapshot,
     WatcherRuntime,
     convert_audit_entry,
     mask_config_for_intents,
@@ -623,7 +625,7 @@ def test_the_bot_of_a_role_as_discord_py_reads_it() -> None:
             "hoist": False, "managed": bool(tags), "mentionable": False, "tags": tags,
         }  # fmt: skip
 
-    async def _read() -> dict[str, str]:
+    async def _read() -> tuple[dict[str, str], list[RoleSnapshot | None]]:
         client = DiscordPyClient(config=_config())
         roles = [
             _role(SERVER),
@@ -635,9 +637,11 @@ def test_the_bot_of_a_role_as_discord_py_reads_it() -> None:
         )
         guild = client.get_guild(SERVER)
         assert guild is not None
-        return guild.bot_by_role
+        return guild.bot_by_role, [client.role(SERVER, r) for r in (ROLE, MEMBER_ROLE, "1")]
 
-    assert asyncio.run(_read()) == {ROLE: BOT}
+    bot_by_role, roles = asyncio.run(_read())
+    assert bot_by_role == {ROLE: BOT}
+    assert roles == [RoleSnapshot(8, BOT), RoleSnapshot(8), None]
 
 
 def _real_entry(action: discord.AuditLogAction, *changes: dict[str, Any]) -> AuditEntry:
@@ -834,6 +838,7 @@ def test_giving_what_says_nothing_makes_no_look_up(tmp_path: Path) -> None:
         permissions[SERVER] |= MANAGE_NICKNAMES_BIT
         permissions[MEMBER_ROLE] = KICK_MEMBERS_BIT
         permissions["400000000000000004"] = KICK_MEMBERS_BIT | MANAGE_NICKNAMES_BIT
+        permissions["400000000000000005"] = ADMINISTRATOR_BIT
         world.guild.bot_by_role["400000000000000005"] = BOT
         harmless = (
             _given(),
@@ -911,6 +916,15 @@ def test_a_bot_that_gives_a_role_to_everybody_does_not_flood(tmp_path: Path, liv
         entries = [
             world.entry("member_role_update", **_given(to=uid, actor_id=BOT)) for uid in people
         ]
+        looked_up: list[str] = []
+        fetch = world.backend.fetch_member
+
+        async def _slow_fetch(server_id: str, user_id: str) -> MemberLookupOutcome:
+            looked_up.append(user_id)
+            await asyncio.sleep(0)
+            return await fetch(server_id, user_id)
+
+        world.backend.fetch_member = _slow_fetch  # type: ignore[method-assign]
         if live:  # all at once, as discord.py starts them
             handle = world.runtime.handle_audit_log_entry
             await asyncio.gather(*(handle(SERVER, entry) for entry in entries))
@@ -918,6 +932,7 @@ def test_a_bot_that_gives_a_role_to_everybody_does_not_flood(tmp_path: Path, liv
             await world.catch_up()
         assert len(world.alerts) == 4
         assert any(line.startswith("This is alert 4 ") for line in world.alerts[3].lines)
+        assert len(looked_up) == 5  # 4 people and the bot
 
         # A permission not told of yet, another account, and roles that can't be graded.
         await world.live("member_role_update", **_given(_role(MOD_ROLE), actor_id=BOT))
@@ -964,3 +979,51 @@ def test_names_in_a_given_role_cannot_fake_a_line(tmp_path: Path) -> None:
     assert len(alert.lines) == 5 and all(len(line.splitlines()) == 1 for line in alert.lines)
     assert sum(line.startswith("Given by:") for line in alert.lines) == 1
     assert alert.lines[0].endswith(f'" (ID: {BOT})') and alert.lines[0].count('"') == 2
+
+
+def test_catch_up_goes_by_what_a_role_allowed_when_it_was_given(tmp_path: Path) -> None:
+    async def _story(world: _World) -> None:
+        # ROLE lost Administrator after it was given, and MOD_ROLE got it only then.
+        world.guild.role_permissions.update({ROLE: 0, MOD_ROLE: ADMINISTRATOR_BIT})
+        world.entry("member_role_update", **_given())
+        world.entry("member_role_update", **_given(_role(MOD_ROLE), actor_id=BOT))
+        world.entry("role_update", permissions_before=ADMINISTRATOR_BIT)
+        world.entry("role_update")  # renamed
+        world.entry("role_update", target_id=MOD_ROLE, permissions_after=ADMINISTRATOR_BIT)
+        world.entry("member_role_update", **_given())  # harmless by now
+        await world.catch_up()
+
+    given, gained = _run(tmp_path, _story).alerts
+    assert given.title == "Role with dangerous permissions given in My Server"
+    assert given.lines[1:4] == (
+        f"Given by: Mallory ({HUMAN})",
+        f'Role: "Mods" (ID: {ROLE})',
+        "Permissions: Administrator",
+    )
+    assert gained.title == "Role gained dangerous permissions in My Server"
+
+
+@pytest.mark.parametrize("change", ["person removed", "people_watch off"])
+def test_a_person_who_stops_being_watched_meanwhile_is_reported_like_others(
+    tmp_path: Path, change: str
+) -> None:
+    before = _config(people_watch=True)
+    before = replace(before, servers=(replace(before.servers[0], people=(BOT,)),))
+    if change == "person removed":
+        after = replace(before, servers=(replace(before.servers[0], people=()),))
+    else:
+        after = replace(before, modules=replace(before.modules, people_watch=False))
+
+    async def _story(world: _World) -> None:
+        world.guild.role_permissions[ROLE] = ADMINISTRATOR_BIT
+        fetch = world.backend.fetch_member
+
+        async def _fetch(server_id: str, user_id: str) -> MemberLookupOutcome:
+            world.runtime.update_config(after)
+            return await fetch(server_id, user_id)
+
+        world.backend.fetch_member = _fetch  # type: ignore[method-assign]
+        await world.live("member_role_update", **_given())
+
+    (alert,) = _run(tmp_path, _story, before).alerts
+    assert alert.title == "Role with dangerous permissions given in My Server"

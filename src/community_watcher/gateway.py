@@ -256,6 +256,15 @@ class AuditRoleChange:
 
     role_id: str
     role_name: str = ""
+    permissions: int | None = None  # when it was given, if catch-up reads that they changed since
+
+
+@dataclass(frozen=True, slots=True)
+class RoleSnapshot:
+    """What a cached role allows, and the bot Discord made it for."""
+
+    permissions: int
+    bot_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -292,6 +301,8 @@ class DiscordBackend(Protocol):
     def is_connected(self) -> bool: ...
 
     def get_guild(self, server_id: str) -> GuildSnapshot | None: ...
+
+    def role(self, server_id: str, role_id: str) -> RoleSnapshot | None: ...
 
     def guild_name(self, server_id: str) -> str | None: ...
 
@@ -517,6 +528,18 @@ def _quoted(name: str) -> str:
     return f'"{safe}"' if safe else "name unknown"  # a live webhook change doesn't tell it
 
 
+def _with_permissions_when_given(entries: Sequence[AuditEntry]) -> list[AuditEntry]:
+    """Note what each given role allowed then, where a later entry (oldest first) changed that."""
+    allowed: dict[str, int] = {}
+    noted: list[AuditEntry] = []
+    for entry in reversed(entries):
+        if entry.action == "role_update" and entry.permissions_before != entry.permissions_after:
+            allowed[entry.target_id] = entry.permissions_before
+        roles = tuple(replace(r, permissions=allowed.get(r.role_id)) for r in entry.roles_added)
+        noted.append(replace(entry, roles_added=roles) if roles else entry)
+    return noted[::-1]
+
+
 def _changes_access(entry: AuditEntry) -> bool:
     """Whether a role gained a graded permission, or a webhook was made or moved."""
     if entry.action in _WEBHOOK_ACTIONS:
@@ -607,6 +630,7 @@ class WatcherRuntime:
         self._audit_locks: dict[str, asyncio.Lock] = {}
         self._seen_audit_ids: dict[str, None] = {}
         self._access_bursts = BurstLimiter()
+        self._role_given_lock = asyncio.Lock()
         self._bot_accounts: dict[str, bool] = {}
         self._inflight_audit_ids: dict[str, set[int]] = {}
         self._failed_audit_ids: dict[str, set[int]] = {}
@@ -1944,31 +1968,30 @@ class WatcherRuntime:
 
     def _dangerous_roles_given(
         self, server_id: str, entry: AuditEntry
-    ) -> tuple[AuditRoleChange, ...]:
-        """The added roles that can do more than ordinary members can, or that can't be graded."""
-        guild = self._backend.get_guild(server_id)
-        if guild is None:
-            return entry.roles_added
-        permissions = guild.role_permissions
-        member_role = self._servers_by_id[server_id].channels.member_role
-        ordinary = permissions.get(server_id, 0) | permissions.get(member_role or "", 0)
-        return tuple(
-            role
-            for role in entry.roles_added
-            # A bot gets its own role when it is added, and that is reported already.
-            if guild.bot_by_role.get(role.role_id) != entry.target_id
-            and (
-                role.role_id not in permissions
-                or gained_permissions(ordinary, permissions[role.role_id])
+    ) -> list[tuple[AuditRoleChange, int | None]]:
+        """The added roles that allow more than ordinary members have, or that aren't known."""
+
+        def _allows(role_id: str | None) -> int:
+            role = self._backend.role(server_id, role_id) if role_id else None
+            return role.permissions if role is not None else 0
+
+        dangerous: list[tuple[AuditRoleChange, int | None]] = []
+        for given in entry.roles_added:
+            role = self._backend.role(server_id, given.role_id)
+            if role is not None and role.bot_id == entry.target_id:
+                continue  # a bot gets its own role when it is added, which is reported already
+            permissions = given.permissions
+            if permissions is None and role is not None:
+                permissions = role.permissions
+            ordinary = _allows(server_id) | _allows(
+                self._servers_by_id[server_id].channels.member_role
             )
-        )
+            if permissions is None or gained_permissions(ordinary, permissions):
+                dangerous.append((given, permissions))
+        return dangerous
 
     async def _alert_role_given(self, server_id: str, entry: AuditEntry, *, catchup: bool) -> None:
         """Somebody who isn't a watched person got a role with dangerous permissions."""
-
-        def _role_permissions() -> dict[str, int]:
-            guild = self._backend.get_guild(server_id)
-            return guild.role_permissions if guild is not None else {}
 
         def _wanted() -> bool:
             return self._config.modules.access_watch and server_id in self._servers_by_id
@@ -1976,58 +1999,61 @@ class WatcherRuntime:
         if (
             not catchup
             and self._settle_delay_seconds > 0
-            and any(role.role_id not in _role_permissions() for role in entry.roles_added)
+            and any(self._backend.role(server_id, r.role_id) is None for r in entry.roles_added)
         ):
             await asyncio.sleep(self._settle_delay_seconds)  # a new role can come a moment later
-        if not _wanted():
+        if not _wanted() or not self._dangerous_roles_given(server_id, entry):
             return
-        roles = self._dangerous_roles_given(server_id, entry)
-        if not roles:
-            return
-        permissions_by_role = _role_permissions()
-        known = [
-            permissions_by_role[role.role_id]
-            for role in roles
-            if role.role_id in permissions_by_role
-        ]
-        all_known = len(known) == len(roles)
-        permissions = gained_permissions(0, combine_role_permissions(known))
-        grade = grade_bot_permissions(permissions)
-        severity = Severity.MEDIUM if grade.severity is Severity.LOW else grade.severity
-        key = (server_id, entry.actor_id, entry.action, all_known, severity)
-        if self._is_burst(server_id, entry, key, permissions):
-            return  # before the look-ups: a bot can give a role to hundreds of people
+        # One at a time: a bot can give a role to hundreds of people at once, and the ones past
+        # the limit must not look up any names.
+        async with self._role_given_lock:
+            if not _wanted():
+                return
+            roles = self._dangerous_roles_given(server_id, entry)
+            known = [permissions for _, permissions in roles if permissions is not None]
+            all_known = len(known) == len(roles)
+            permissions = gained_permissions(0, combine_role_permissions(known))
+            grade = grade_bot_permissions(permissions)
+            severity = Severity.MEDIUM if grade.severity is Severity.LOW else grade.severity
+            key = (server_id, entry.actor_id, entry.action, all_known, severity)
+            if not roles or self._is_burst(server_id, entry, key, permissions):
+                return
 
-        outcome = await self._safe_fetch_member(
-            server_id, entry.target_id, timeout_seconds=MEMBER_LOOKUP_TIMEOUT_SECONDS
-        )
-        await self._resolve_actor_name(server_id, entry)
-        if not _wanted():
-            return
-        member = outcome.member
-        name = member.display_name or member.username if member is not None else entry.target_name
-        given = ", ".join(f"{_quoted(role.role_name)} (ID: {role.role_id})" for role in roles)
-        lines = [
-            f"Given to: {_quoted(name)} (ID: {entry.target_id})"
-            + (" [bot]" if member is not None and member.is_bot else ""),
-            f"Given by: {self._actor_display(entry.actor_id)}",
-            f"Role: {given}",
-        ]
-        if grade.matched_permissions:
-            lines.append(f"Permissions: {', '.join(grade.matched_permissions)}")
-        if not all_known:
-            lines.append(f"Role permissions: {'some of them ' if known else ''}unknown")
-        lines.append(ROLE_GIVEN_NOTE)
-        alert = Alert(
-            severity=severity,
-            title=(
-                f"Role with {'dangerous' if known else 'unknown'} permissions given "
-                f"in {self._server_label(server_id)}"
-            ),
-            lines=tuple(lines),
-            mention=severity is Severity.HIGH,
-        )
-        self._enqueue_access_alert(server_id, entry, alert, key, permissions, catchup=catchup)
+            outcome = await self._safe_fetch_member(
+                server_id, entry.target_id, timeout_seconds=MEMBER_LOOKUP_TIMEOUT_SECONDS
+            )
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(
+                    self._resolve_actor_name(server_id, entry), MEMBER_LOOKUP_TIMEOUT_SECONDS
+                )
+            if not _wanted():
+                return
+            member = outcome.member
+            name = member.display_name or member.username if member else entry.target_name
+            given = ", ".join(
+                f"{_quoted(role.role_name)} (ID: {role.role_id})" for role, _ in roles
+            )
+            lines = [
+                f"Given to: {_quoted(name)} (ID: {entry.target_id})"
+                + (" [bot]" if member is not None and member.is_bot else ""),
+                f"Given by: {self._actor_display(entry.actor_id)}",
+                f"Role: {given}",
+            ]
+            if grade.matched_permissions:
+                lines.append(f"Permissions: {', '.join(grade.matched_permissions)}")
+            if not all_known:
+                lines.append(f"Role permissions: {'some of them ' if known else ''}unknown")
+            lines.append(ROLE_GIVEN_NOTE)
+            alert = Alert(
+                severity=severity,
+                title=(
+                    f"Role with {'dangerous' if known else 'unknown'} permissions given "
+                    f"in {self._server_label(server_id)}"
+                ),
+                lines=tuple(lines),
+                mention=severity is Severity.HIGH,
+            )
+            self._enqueue_access_alert(server_id, entry, alert, key, permissions, catchup=catchup)
 
     async def _came_with_a_new_bot(
         self, server_id: str, entry: AuditEntry, *, settle: bool
@@ -2406,11 +2432,14 @@ class WatcherRuntime:
                 and entry.target_id in srv.people
             ):
                 await self._alert_person_roles_changed(server_id, entry, catchup=catchup)
-                if server_id not in self._servers_by_id:
+                srv_after = self._servers_by_id.get(server_id)
+                if srv_after is None:
                     self._seen_audit_ids.pop(entry.entry_id, None)
                     return
-                completed = True
-                return
+                if self._config.modules.people_watch and entry.target_id in srv_after.people:
+                    completed = True
+                    return
+                # Not watched any more, so nothing was sent: access_watch handles it like others.
 
             if entry.action == "member_role_update" and self._config.modules.access_watch:
                 await self._alert_role_given(server_id, entry, catchup=catchup)
@@ -2573,7 +2602,9 @@ class WatcherRuntime:
                             self._catchup_pending.add(server_id)
                         return
 
-                    ordered = sorted(entries, key=lambda e: int(e.entry_id))
+                    ordered = _with_permissions_when_given(
+                        sorted(entries, key=lambda e: int(e.entry_id))
+                    )
                     cursor_int = int(cursor) if cursor is not None else -1
                     routine: list[AuditEntry] = []
                     for entry in ordered:
@@ -4976,6 +5007,15 @@ class DiscordPyClient(discord.Client):
                 str(r.id): str(r.tags.bot_id) for r in guild.roles if r.tags and r.tags.bot_id
             },
         )
+
+    def role(self, server_id: str, role_id: str) -> RoleSnapshot | None:
+        """One role only, for the same reason as guild_name()."""
+        guild = super().get_guild(int(server_id))
+        role = None if guild is None else guild.get_role(int(role_id))
+        if role is None:
+            return None
+        bot_id = role.tags.bot_id if role.tags else None
+        return RoleSnapshot(role.permissions.value, str(bot_id) if bot_id else None)
 
     def guild_name(self, server_id: str) -> str | None:
         """Name only: get_guild() converts every role and channel overwrite of the server."""
